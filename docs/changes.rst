@@ -11,6 +11,14 @@ skops Changelog
 
 v0.17
 -----
+- Loading a ``scipy.sparse`` matrix or array from a skops file now checks that
+  the object ``scipy.sparse.load_npz`` builds is a sparse object of the type
+  the file declares. The abstract bases ``spmatrix`` and ``sparray`` are no
+  longer trusted by default for such a node, and a node whose declared type is
+  not a concrete ``scipy.sparse`` type is refused while the file is read. A
+  crafted file could otherwise declare one of those bases, or any type the
+  caller trusts, pass the audit, and have an unapproved concrete sparse object
+  with unvalidated index arrays materialised. :pr:`NNN` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of

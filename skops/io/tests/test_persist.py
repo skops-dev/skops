@@ -1545,6 +1545,60 @@ def test_sparse_array(call_has_canonical_format):
     assert_params_equal(x.__dict__, y.__dict__)
 
 
+def _sparse_dump_with_declared_type(module: str, class_name: str) -> bytes:
+    """Dump a csr sparse array, then rewrite the declared type in its schema."""
+    data = dumps(sparse.csr_array(np.eye(2)))
+    with ZipFile(io.BytesIO(data)) as src:
+        names = src.namelist()
+        files = {name: src.read(name) for name in names}
+    schema = json.loads(files["schema.json"])
+    schema["__module__"] = module
+    schema["__class__"] = class_name
+    files["schema.json"] = json.dumps(schema).encode()
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in names:
+            out.writestr(name, files[name])
+    return buffer.getvalue()
+
+
+def test_sparse_matrix_abstract_base_declaration_is_rejected():
+    # ``SparseMatrixNode._construct`` lets ``load_npz`` build whatever concrete
+    # format the npz names, ignoring the declared type. A file declaring the
+    # node as an abstract base (``spmatrix``/``sparray``) used to pass the audit
+    # with ``trusted=None`` because those bases were trusted by default, while
+    # an unaudited concrete type was materialised. Such a declaration is now
+    # refused while the file is read.
+    data = _sparse_dump_with_declared_type("scipy.sparse._matrix", "spmatrix")
+    msg = "Expected a concrete scipy.sparse type"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+def test_sparse_matrix_non_scipy_declaration_is_rejected():
+    # The same through a type the caller already trusts: a sparse node declaring
+    # an unrelated estimator is refused, since its declared type is not a
+    # concrete scipy.sparse type, even when that estimator is passed as trusted.
+    data = _sparse_dump_with_declared_type(
+        "sklearn.linear_model._logistic", "LogisticRegression"
+    )
+    with pytest.raises(ValueError, match="Expected a concrete scipy.sparse type"):
+        loads(data, trusted=["sklearn.linear_model._logistic.LogisticRegression"])
+
+
+def test_sparse_matrix_constructed_format_must_match_declared():
+    # A declaration that is a concrete scipy.sparse type but not the format the
+    # stored npz holds is refused when the object is constructed: the file here
+    # claims a csc_array while the npz holds the csr_array it was dumped from.
+    data = _sparse_dump_with_declared_type("scipy.sparse._csc", "csc_array")
+    with pytest.raises(
+        ValueError, match="Expected object of type scipy.sparse._csc.csc_array"
+    ):
+        loads(data, trusted=["scipy.sparse._csc.csc_array"])
+
+
 def test_trusted_bool_raises(tmp_path):
     """Make sure trusted=True is no longer accepted."""
     f_name = tmp_path / "file.skops"
