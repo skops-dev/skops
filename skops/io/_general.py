@@ -107,6 +107,17 @@ def _set_attrs(instance: Any, attrs: Node | None) -> None:
             setattr(instance, name, value)
 
 
+def _json_key(key: Any) -> Any:
+    """Return the key under which ``json.dumps`` writes a dict key."""
+    if isinstance(key, str):
+        return key
+    if key is None or isinstance(key, (bool, int, float)):
+        # the same conversion as ``json.dumps``, e.g. True -> "true", 1 -> "1"
+        return json.dumps(key)
+    # ``json.dumps`` refuses any other key when the file is written
+    return key
+
+
 def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     res = {
         "__class__": obj.__class__.__name__,
@@ -114,21 +125,100 @@ def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         "__loader__": "DictNode",
     }
 
-    key_types = get_state([type(key) for key in obj.keys()], save_context)
+    key_types = []
     content = {}
+    json_keys: dict[Any, Any] = {}
     for key, value in obj.items():
         if isinstance(value, property):
             continue
+        # one key type per saved entry; ``DictNode`` pairs them up on load
+        key_types.append(type(key))
+        original_key = key
         if np.isscalar(key) and hasattr(key, "item"):
             # convert numpy value to python object
             key = key.item()
+        # Keys are written as JSON strings, so e.g. 1 and "1", True and "true",
+        # or two NaN keys would be written as the same key, and only one of
+        # them read back, which ``DictNode`` refuses as a corrupted file.
+        json_key = _json_key(key)
+        if json_key in json_keys:
+            raise UnsupportedTypeException(
+                f"Cannot save a dict with the keys {json_keys[json_key]!r} and "
+                f"{original_key!r}, since both would be saved as the key "
+                f"{json_key!r}."
+            )
+        json_keys[json_key] = original_key
         content[key] = get_state(value, save_context)
     res["content"] = content
-    res["key_types"] = key_types
+    res["key_types"] = get_state(key_types, save_context)
     attrs = _get_attrs_state(obj, save_context)
     if attrs is not None:
         res["attrs"] = attrs
     return res
+
+
+def _check_dict_key_types(key_types: Node, n_entries: int) -> None:
+    """Check the key types of a dict while its file is read.
+
+    ``DictNode._construct`` pairs the key types with the entries through
+    ``zip`` and calls each key type on its key, so there has to be one
+    ``TypeNode`` per entry. Used by the ``DictNode`` of every protocol.
+    """
+    # A ``__id__`` can alias the key types to a list which is still being
+    # loaded, e.g. one that encloses the dict, and has no content yet.
+    content = getattr(key_types, "content", None)
+    if not isinstance(content, list):
+        raise ValueError(
+            "Expected a list of TypeNode as the key types of a dict, got a list "
+            "which is still being loaded. This is probably due to a corrupted or a "
+            "malicious file."
+        )
+    # The entries are the nodes ``get_tree`` handed back, so this also covers
+    # an entry aliased to another node through ``__id__``.
+    for key_type in content:
+        if not isinstance(key_type, TypeNode):
+            raise ValueError(
+                "Expected a list of TypeNode as the key types of a dict, got "
+                f"{type(key_type).__name__}. This is probably due to a corrupted "
+                "or a malicious file."
+            )
+    # ``zip`` would silently drop entries or types if their numbers differ.
+    if len(content) != n_entries:
+        raise ValueError(
+            "Expected one key type per entry of the dict, got "
+            f"{len(content)} key types for {n_entries} entries. This is probably "
+            "due to a corrupted or a malicious file."
+        )
+
+
+# The types of the keys ``dict_get_state`` can save: JSON only takes str, int,
+# float, bool and None keys, and numpy scalars are converted to those first.
+# ``np.str_`` and ``np.float64`` derive from ``str`` and ``float``.
+_DICT_KEY_TYPES = (str, int, float, np.bool_, np.number)
+
+
+def _construct_dict_key_types(key_types: Node) -> list[type]:
+    """Construct the key types of a dict and check them before any is called.
+
+    A ``TypeNode`` imports whatever it names, a function as well as a type,
+    since functions such as ``len`` are saved through it too, and several
+    types, such as ``tuple``, are trusted by default. A key type is called on
+    a key taken from the file, so a trusted function named there, e.g.
+    ``builtins.eval``, would be called on a string chosen by the file, and
+    ``tuple`` would turn a long key into a tuple of one string per character.
+    ``dict_get_state`` saves ``type(key)``, so a genuine file only holds the
+    types of keys it can save.
+    """
+    constructed = key_types.construct()
+    for k_type in constructed:
+        if not (isinstance(k_type, type) and issubclass(k_type, _DICT_KEY_TYPES)):
+            name = getattr(k_type, "__name__", type(k_type).__name__)
+            raise ValueError(
+                "Expected the type of a str, int, float or numpy scalar as the "
+                f"key type of a dict entry, got {name}. This is probably due to a "
+                "corrupted or a malicious file."
+            )
+    return constructed
 
 
 class DictNode(Node):
@@ -143,6 +233,7 @@ class DictNode(Node):
         self.key_types = get_tree(
             state["key_types"], load_context, trusted=trusted, allowed_types=(ListNode,)
         )
+        _check_dict_key_types(self.key_types, len(state["content"]))
         self.content = {
             key: get_tree(value, load_context, trusted=trusted)
             for key, value in state["content"].items()
@@ -162,7 +253,7 @@ class DictNode(Node):
         # ``Node.construct``.
         instance: Any = cls.__new__(cls)
         self._constructed = instance
-        key_types = self.key_types.construct()
+        key_types = _construct_dict_key_types(self.key_types)
         for k_type, (key, val) in zip(key_types, self.content.items()):
             instance[k_type(key)] = val.construct()
         _set_attrs(instance, self.attrs)

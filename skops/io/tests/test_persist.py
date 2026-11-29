@@ -3,6 +3,7 @@ import inspect
 import io
 import json
 import operator
+import re
 import struct
 import sys
 import warnings
@@ -1571,6 +1572,67 @@ def test_dictionary(cls):
     loaded_obj = loads(dumps(obj))
     assert obj == loaded_obj
     assert type(obj) is cls
+
+
+def test_dictionary_with_property_value():
+    # A ``property`` value is not saved, and the type of its key has to be
+    # dropped with it, otherwise the remaining key types are paired with the
+    # wrong keys on load, here giving the str key "1" instead of the int 1.
+    obj = {"skipped": property(), 1: 5}
+    loaded_obj = loads(dumps(obj))
+    assert loaded_obj == {1: 5}
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        {1: "a", "1": "b"},
+        {True: "a", "true": "b"},
+        {1.5: "a", "1.5": "b"},
+        {np.float64(1.0): "a", "1.0": "b"},
+        {np.int64(1): "a", "1": "b"},
+        {float("nan"): "a", float("nan"): "b"},
+        {float("inf"): "a", "Infinity": "b"},
+        OrderedDict({1: "a", "1": "b"}),
+        defaultdict(str, {1: "a", "1": "b"}),
+    ],
+    ids=[
+        "int",
+        "bool",
+        "float",
+        "numpy-float",
+        "numpy-int",
+        "nan",
+        "inf",
+        "ordered",
+        "default",
+    ],
+)
+def test_dictionary_with_keys_colliding_in_json_raises(obj):
+    # The keys of a dict are written as JSON strings, so these would be saved
+    # under the same key and only one entry read back. Loading refuses such a
+    # file, since its key types no longer match its entries, so it is refused
+    # when it is saved. The error names the keys as they are in the dict.
+    first_key = next(iter(obj))
+    msg = re.escape(f"the keys {first_key!r} and")
+    with pytest.raises(UnsupportedTypeException, match=msg):
+        dumps(obj)
+
+
+def test_dictionary_with_mixed_key_types():
+    # bool keys are left out: they are rebuilt with ``bool("false")``, which
+    # gives True, a separate issue
+    obj = {
+        1: "int",
+        "x": "str",
+        "2": "digit str",
+        2.5: "float",
+        np.int64(3): "numpy int",
+        np.float32(4.5): "numpy float",
+    }
+    loaded_obj = loads(dumps(obj))
+    assert loaded_obj == obj
+    assert [type(key) for key in loaded_obj] == [type(key) for key in obj]
 
 
 def test_datetime():

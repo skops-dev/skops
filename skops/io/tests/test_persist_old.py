@@ -253,9 +253,13 @@ def _tamper_v1_bit_generator_name(
 ) -> bytes:
     src = ZipFile(io.BytesIO(data))
     schema = json.loads(src.read("schema.json"))
-    entry = schema["content"]["bit_generator"]["content"]
+    bit_generator_state = schema["content"]["bit_generator"]
+    entry = bit_generator_state["content"]
     if drop:
+        # drop the key type as well so that the dict is otherwise consistent
+        index = list(entry).index("bit_generator")
         del entry["bit_generator"]
+        del bit_generator_state["key_types"]["content"][index]
     else:
         entry["bit_generator"]["content"] = json.dumps(new_name)
     buffer = io.BytesIO()

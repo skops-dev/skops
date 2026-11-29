@@ -117,6 +117,8 @@ class DictNode(_general.DictNode):
         self.key_types = get_tree(
             state["key_types"], load_context, trusted=trusted, allowed_types=(ListNode,)
         )
+        # the same checks as the current ``DictNode``
+        _general._check_dict_key_types(self.key_types, len(state["content"]))
         self.content = {
             key: get_tree(value, load_context, trusted=trusted)
             for key, value in state["content"].items()
@@ -128,7 +130,7 @@ class DictNode(_general.DictNode):
         # Make the dict available to children which refer back to it, see
         # ``Node.construct``.
         self._constructed = content
-        key_types = self.key_types.construct()
+        key_types = _general._construct_dict_key_types(self.key_types)
         for k_type, (key, val) in zip(key_types, self.content.items()):
             content[k_type(key)] = val.construct()
         return content
