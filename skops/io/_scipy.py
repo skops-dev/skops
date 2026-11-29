@@ -48,10 +48,25 @@ class SparseMatrixNode(Node):
     ) -> None:
         super().__init__(state, load_context, trusted)
         self.type = state["type"]
-        sparse_types: list[Any] = [spmatrix]
-        if _SPARRAY is not None:
-            sparse_types.append(_SPARRAY)
-        self.trusted = self._get_trusted(trusted, sparse_types)
+        # ``_construct`` ignores the declared type and lets ``scipy.sparse``
+        # build whatever concrete format the stored npz names, so the declared
+        # type is only meaningful as far as it is a concrete ``scipy.sparse``
+        # type. The abstract bases ``spmatrix`` and ``sparray`` used to be
+        # trusted by default here, which let a file declare one of them, pass
+        # the audit with ``trusted=None``, and still have an unaudited concrete
+        # type materialised. They are no longer trusted, and a declaration that
+        # is not a concrete ``scipy.sparse`` type is refused while the file is
+        # read, before the audit.
+        if not self.module_name.startswith("scipy.sparse.") or self.class_name in (
+            "spmatrix",
+            "sparray",
+        ):
+            raise ValueError(
+                "Expected a concrete scipy.sparse type, got "
+                f"{self.module_name}.{self.class_name}. This is probably due to a "
+                "corrupted or a malicious file."
+            )
+        self.trusted = self._get_trusted(trusted, [])
         if self.type != "scipy":
             raise TypeError(
                 f"Cannot load object of type {self.module_name}.{self.class_name}"
@@ -63,7 +78,22 @@ class SparseMatrixNode(Node):
     def _construct(self):
         # scipy load_npz uses numpy.save with allow_pickle=False under the
         # hood, so we're safe using it
-        return load_npz(self.content)
+        obj = load_npz(self.content)
+        # ``load_npz`` builds the format named inside the npz, which the audit
+        # never saw; the audited type is the one in schema.json. Confirm the
+        # result is a genuine scipy.sparse object of the declared format, so a
+        # file cannot have the audit approve one type and then build another.
+        # The class name is stable across scipy versions while its internal
+        # module is not, so the base classes, not the module string, decide
+        # whether the result is a sparse type.
+        sparse_bases = tuple(t for t in (spmatrix, _SPARRAY) if t is not None)
+        if not isinstance(obj, sparse_bases) or type(obj).__name__ != self.class_name:
+            raise ValueError(
+                f"Expected object of type {self.module_name}.{self.class_name}, got "
+                f"{get_module(type(obj))}.{type(obj).__name__}. This is probably due "
+                "to a corrupted or a malicious file."
+            )
+        return obj
 
 
 # tuples of type and function that gets the state of that type
