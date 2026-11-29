@@ -18,7 +18,7 @@ v0.17
   not a concrete ``scipy.sparse`` type is refused while the file is read. A
   crafted file could otherwise declare one of those bases, or any type the
   caller trusts, pass the audit, and have an unapproved concrete sparse object
-  with unvalidated index arrays materialised. :pr:`NNN` by `Adrin Jalali`_.
+  with unvalidated index arrays materialised. :pr:`572` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
