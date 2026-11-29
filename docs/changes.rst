@@ -18,7 +18,7 @@ v0.17
   an unrelated object, so ``getattr`` reached one of that object's attributes
   under the trusted name; a file accepted by the audit could then run code or
   write a file while it was loaded. This extends the fix for CVE-2025-54413,
-  which compared only the declared types. :pr:`NNN` by `Adrin Jalali`_.
+  which compared only the declared types. :pr:`571` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
