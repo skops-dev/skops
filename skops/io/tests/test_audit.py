@@ -38,6 +38,7 @@ from skops.io._general import (
     method_get_state,
     operator_func_get_state,
 )
+from skops.io._protocol import PROTOCOL
 from skops.io._utils import LoadContext, get_state, gettype
 from skops.io.tests._utils import make_load_context, make_save_context
 
@@ -679,12 +680,34 @@ def test_object_array_rows_sharing_a_list_are_rejected():
         loads(data)
 
 
-def test_dict_key_type_of_unexpected_node_type_is_rejected():
+def _with_protocol(data: bytes, protocol: int) -> bytes:
+    """Return a copy of a skops dump that states the given protocol."""
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    schema["protocol"] = protocol
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            else:
+                out.writestr(name, src.read(name))
+    return buffer.getvalue()
+
+
+# Files up to protocol 2 are read by the DictNode in skops.io.old, which has its
+# own copy of the key-type checks, so each check is tested in both readers.
+DICT_PROTOCOLS = pytest.mark.parametrize("protocol", [0, 1, 2, PROTOCOL])
+
+
+@DICT_PROTOCOLS
+def test_dict_key_type_of_unexpected_node_type_is_rejected(protocol):
     # ``DictNode._construct`` calls each entry of the key-type list on its key,
     # so the list has to hold nothing but types. The check above only makes
     # sure that the list itself is a ListNode, which accepts any node as an
     # entry.
     data = _replace_child(dumps({"a": 1}), ["key_types", "content", 0], SLICE_STATE)
+    data = _with_protocol(data, protocol)
     msg = "Expected a list of TypeNode as the key types of a dict, got SliceNode"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
@@ -692,7 +715,8 @@ def test_dict_key_type_of_unexpected_node_type_is_rejected():
         loads(data)
 
 
-def test_dict_key_type_aliased_to_earlier_node_is_rejected():
+@DICT_PROTOCOLS
+def test_dict_key_type_aliased_to_earlier_node_is_rejected(protocol):
     # The same through the memo: the entry claims to be a TypeNode, but its
     # __id__ is that of the estimator loaded earlier, so get_tree hands back
     # that ObjectNode, and that is what the check has to look at. The alias
@@ -709,6 +733,7 @@ def test_dict_key_type_aliased_to_earlier_node_is_rejected():
         "__id__": estimator_state["__id__"],
     }
     data = _replace_child(data, ["content", 1, "key_types", "content", 0], alias)
+    data = _with_protocol(data, protocol)
     msg = "Expected a list of TypeNode as the key types of a dict, got ObjectNode"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
@@ -716,8 +741,9 @@ def test_dict_key_type_aliased_to_earlier_node_is_rejected():
         loads(data)
 
 
+@DICT_PROTOCOLS
 @pytest.mark.parametrize("n_key_types", [0, 2], ids=["too-few", "too-many"])
-def test_dict_key_type_count_mismatch_is_rejected(n_key_types):
+def test_dict_key_type_count_mismatch_is_rejected(n_key_types, protocol):
     # ``DictNode._construct`` pairs key types with entries through ``zip``,
     # which silently truncates, so there has to be one key type per entry.
     data = dumps({"a": 1})
@@ -726,6 +752,7 @@ def test_dict_key_type_count_mismatch_is_rejected(n_key_types):
     data = _replace_child(
         data, ["key_types", "content"], [key_type_state] * n_key_types
     )
+    data = _with_protocol(data, protocol)
     msg = f"Expected one key type per entry of the dict, got {n_key_types} key types"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
