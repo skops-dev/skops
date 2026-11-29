@@ -738,6 +738,23 @@ class MethodNode(Node):
 
     def _construct(self):
         loaded_obj = self.obj.construct()
+        # ``__init__`` only compared the declared type of this node with the
+        # declared type of ``obj``. Several node kinds build an object whose
+        # type does not follow their declared name: an object ``NdArrayNode``
+        # builds an ndarray, a ``PartialNode`` a ``functools.partial``, and a
+        # ``TupleNode`` whose class is not a namedtuple a plain tuple. A file
+        # can therefore name a trusted owner here while ``obj`` builds an
+        # unrelated type, so ``getattr`` reaches one of that type's attributes.
+        # Check the constructed object against the declared type, the same way
+        # ``method_get_state`` records it, before the attribute access.
+        actual_module = get_module(type(loaded_obj))
+        actual_class = type(loaded_obj).__name__
+        if (actual_module, actual_class) != (self.module_name, self.class_name):
+            raise ValueError(
+                f"Expected object of type {self.module_name}.{self.class_name}, got"
+                f" {actual_module}.{actual_class}. This is probably due to a"
+                " corrupted or a malicious file."
+            )
         method = getattr(loaded_obj, self.func)
         return method
 

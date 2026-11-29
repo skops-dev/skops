@@ -11,6 +11,15 @@ skops Changelog
 
 v0.17
 -----
+- Loading a bound method from a skops file now checks that the object the
+  method is taken from is built as the type the file declares for it. A crafted
+  file could name a trusted type as the method's owner while a node that ignores
+  its declared type, such as an object array or a ``functools.partial``, built
+  an unrelated object, so ``getattr`` reached one of that object's attributes
+  under the trusted name; a file accepted by the audit could then run code or
+  write a file while it was loaded. Such a file is now refused with a
+  ``ValueError``. This extends the fix for CVE-2025-54413, which compared only
+  the declared types. :pr:`571` by `Adrin Jalali`_ and :user:`gistrec`.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of

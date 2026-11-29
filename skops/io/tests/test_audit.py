@@ -38,6 +38,7 @@ from skops.io._general import (
     method_get_state,
     operator_func_get_state,
 )
+from skops.io._protocol import PROTOCOL
 from skops.io._utils import LoadContext, get_state, gettype
 from skops.io.tests._utils import make_load_context, make_save_context
 
@@ -217,6 +218,138 @@ def test_method_node_invalid_state():
 
     with pytest.raises(ValueError, match="Expected object of type"):
         MethodNode(state, load_context, trusted=None)
+
+
+def test_method_node_rejects_obj_constructing_unexpected_type():
+    # ``__init__`` only checks that the declared type of the node equals the
+    # declared type of its ``obj``. Here ``obj`` declares the method owner's
+    # type, so that check passes, but it is a plain ``TupleNode`` and builds a
+    # tuple, not a ``FunctionTransformer``. Without the check in ``_construct``
+    # ``getattr`` would reach a tuple's attribute under a trusted-looking name;
+    # the constructed type is checked against the declared one, so it is
+    # refused instead.
+    state = method_get_state(FunctionTransformer().fit, make_save_context())
+    declared = state["content"]["obj"]
+    state["content"]["obj"] = {
+        "__class__": declared["__class__"],
+        "__module__": declared["__module__"],
+        "__loader__": "TupleNode",
+        "content": [],
+    }
+    # the declared types still match, so the tree builds without error
+    node = get_tree(state, make_load_context(), trusted=None)
+    msg = re.escape(
+        f"Expected object of type {declared['__module__']}.{declared['__class__']},"
+        " got builtins.tuple"
+    )
+    with pytest.raises(ValueError, match=msg):
+        node.construct()
+
+
+def test_method_node_rejects_object_array_owner_before_getattr(tmp_path):
+    # The vector from the advisory: ``obj`` is an object-array ``NdArrayNode``
+    # that declares a trusted owner but builds a numpy array, and ``func`` is
+    # ``tofile``. Without the check, ``getattr(ndarray, "tofile")`` followed by a
+    # call would write attacker-chosen bytes to disk. The check rejects the file
+    # before the attribute is even looked up, so nothing is written.
+    state = method_get_state(FunctionTransformer().fit, make_save_context())
+    declared = state["content"]["obj"]
+    target = tmp_path / "written_by_payload"
+    array_state = get_state(np.array([str(target)], dtype=object), make_save_context())
+    array_state["__class__"] = declared["__class__"]
+    array_state["__module__"] = declared["__module__"]
+    state["content"]["obj"] = array_state
+    state["content"]["func"] = "tofile"
+
+    node = get_tree(state, make_load_context(), trusted=None)
+    with pytest.raises(ValueError, match=r"got numpy\.ndarray"):
+        node.construct()
+    assert not target.exists()
+
+
+def test_method_node_loads_genuine_bound_method():
+    # The check in ``_construct`` does not get in the way of a real bound method,
+    # whose owner is constructed as its declared type.
+    data = dumps(FunctionTransformer().fit)
+    loaded = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded.__func__.__name__ == "fit"
+    assert isinstance(loaded.__self__, FunctionTransformer)
+
+
+def test_method_node_receiver_of_other_type_is_rejected(tmp_path):
+    # End to end through the public API: a crafted file whose audit lists the
+    # method under a trusted-looking owner is loaded with exactly that list
+    # trusted. A "json" NdArrayNode builds a numpy object array whatever module
+    # and class it declares, so the receiver below is reported as a Pipeline but
+    # would be an ndarray. DictNode calls each key type with its key, which
+    # would run ``ndarray.tofile(target, sep="\n")`` while loading.
+    module, cls = "sklearn.pipeline", "Pipeline"
+    target = tmp_path / "written_by_load.txt"
+
+    def json_node(value):
+        return {
+            "__class__": type(value).__name__,
+            "__module__": "builtins",
+            "__loader__": "JsonNode",
+            "content": json.dumps(value),
+            "is_json": True,
+        }
+
+    def container(loader, content, **extra):
+        name = {"TupleNode": "tuple", "ListNode": "list", "DictNode": "dict"}[loader]
+        return {
+            "__class__": name,
+            "__module__": "builtins",
+            "__loader__": loader,
+            "content": content,
+            **extra,
+        }
+
+    str_type = {"__class__": "str", "__module__": "builtins", "__loader__": "TypeNode"}
+    receiver = {
+        "__class__": cls,
+        "__module__": module,
+        "__loader__": "NdArrayNode",
+        "type": "json",
+        "content": [json_node("written"), json_node("by load")],
+        "shape": container("TupleNode", [json_node(2)]),
+    }
+    writer = {
+        "__class__": cls,
+        "__module__": module,
+        "__loader__": "PartialNode",
+        "content": {
+            "func": {
+                "__class__": cls,
+                "__module__": module,
+                "__loader__": "MethodNode",
+                "content": {"obj": receiver, "func": "tofile"},
+            },
+            "args": container("TupleNode", []),
+            "kwds": container(
+                "DictNode",
+                {"sep": json_node("\n")},
+                key_types=container("ListNode", [str_type]),
+            ),
+            "namespace": json_node(None),
+        },
+    }
+    schema = container(
+        "DictNode",
+        {str(target): json_node(0)},
+        key_types=container("ListNode", [writer]),
+    )
+    schema.update(protocol=PROTOCOL, _skops_version="0.16.0")
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+    data = buffer.getvalue()
+
+    untrusted = get_untrusted_types(data=data)
+    assert f"{module}.{cls}.tofile" in untrusted
+    with pytest.raises(ValueError, match="got numpy.ndarray"):
+        loads(data, trusted=untrusted)
+    assert not target.exists()
 
 
 def test_operator_func_node_invalid_state():
