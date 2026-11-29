@@ -219,6 +219,62 @@ def test_method_node_invalid_state():
         MethodNode(state, load_context, trusted=None)
 
 
+def test_method_node_rejects_obj_constructing_unexpected_type():
+    # ``__init__`` only checks that the declared type of the node equals the
+    # declared type of its ``obj``. Here ``obj`` declares the method owner's
+    # type, so that check passes, but it is a plain ``TupleNode`` and builds a
+    # tuple, not a ``FunctionTransformer``. Without the check in ``_construct``
+    # ``getattr`` would reach a tuple's attribute under a trusted-looking name;
+    # the constructed type is checked against the declared one, so it is
+    # refused instead.
+    state = method_get_state(FunctionTransformer().fit, make_save_context())
+    declared = state["content"]["obj"]
+    state["content"]["obj"] = {
+        "__class__": declared["__class__"],
+        "__module__": declared["__module__"],
+        "__loader__": "TupleNode",
+        "content": [],
+    }
+    # the declared types still match, so the tree builds without error
+    node = get_tree(state, make_load_context(), trusted=None)
+    msg = re.escape(
+        f"Expected object of type {declared['__module__']}.{declared['__class__']},"
+        " got builtins.tuple"
+    )
+    with pytest.raises(ValueError, match=msg):
+        node.construct()
+
+
+def test_method_node_rejects_object_array_owner_before_getattr(tmp_path):
+    # The vector from the advisory: ``obj`` is an object-array ``NdArrayNode``
+    # that declares a trusted owner but builds a numpy array, and ``func`` is
+    # ``tofile``. Without the check, ``getattr(ndarray, "tofile")`` followed by a
+    # call would write attacker-chosen bytes to disk. The check rejects the file
+    # before the attribute is even looked up, so nothing is written.
+    state = method_get_state(FunctionTransformer().fit, make_save_context())
+    declared = state["content"]["obj"]
+    target = tmp_path / "written_by_payload"
+    array_state = get_state(np.array([str(target)], dtype=object), make_save_context())
+    array_state["__class__"] = declared["__class__"]
+    array_state["__module__"] = declared["__module__"]
+    state["content"]["obj"] = array_state
+    state["content"]["func"] = "tofile"
+
+    node = get_tree(state, make_load_context(), trusted=None)
+    with pytest.raises(ValueError, match=r"got numpy\.ndarray"):
+        node.construct()
+    assert not target.exists()
+
+
+def test_method_node_loads_genuine_bound_method():
+    # The check in ``_construct`` does not get in the way of a real bound method,
+    # whose owner is constructed as its declared type.
+    data = dumps(FunctionTransformer().fit)
+    loaded = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded.__func__.__name__ == "fit"
+    assert isinstance(loaded.__self__, FunctionTransformer)
+
+
 def test_operator_func_node_invalid_state():
     var = operator.methodcaller("fit")
     state = operator_func_get_state(var, make_save_context())
