@@ -2171,3 +2171,86 @@ def test_method_defined_in_other_module():
     assert f"{__name__}.EstimatorInheritingMethods.get_params" in untrusted_types
     loaded = loads(dumped, trusted=untrusted_types)
     assert loaded() == method()
+
+
+def _with_edited_schema(dumped, edit):
+    # ``dumped`` with ``edit`` applied to its schema, to mimic a crafted file
+    with ZipFile(io.BytesIO(dumped)) as zip_file:
+        schema = json.loads(zip_file.read("schema.json"))
+        files = {
+            name: zip_file.read(name)
+            for name in zip_file.namelist()
+            if name != "schema.json"
+        }
+    edit(schema)
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+        for name, data in files.items():
+            zip_file.writestr(name, data)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("protocol", ["current", 2])
+def test_dict_key_types_are_restricted(protocol, tmp_path):
+    # A dict stores each key as a string next to its type, and the loader
+    # rebuilds the key by calling the type on the string: only the primitives
+    # and the numpy scalars may be named there. Any other trusted class would
+    # otherwise run on content from the file, e.g. a zone whose data file the
+    # key names, or a function behind a node reference.
+    from skops.io._protocol import PROTOCOL
+
+    if protocol == "current":
+        protocol = PROTOCOL
+    dumped = dumps({"a": 1})
+    marker = tmp_path / "zone"
+    marker.write_bytes(b"not a zone")
+    opened = []
+
+    def edit(schema):
+        schema["protocol"] = protocol
+        schema["key_types"]["content"][0] = {
+            "__class__": "ZoneInfo",
+            "__module__": "zoneinfo",
+            "__loader__": "TypeNode",
+            "__id__": 1000,
+        }
+        schema["content"] = {str(marker): schema["content"]["a"]}
+
+    crafted = _with_edited_schema(dumped, edit)
+    sys.addaudithook(
+        lambda event, args: opened.append(args[0]) if event == "open" else None
+    )
+    with pytest.raises(ValueError, match="dict key of type zoneinfo.ZoneInfo"):
+        get_untrusted_types(data=crafted)
+    with pytest.raises(ValueError, match="dict key of type zoneinfo.ZoneInfo"):
+        loads(crafted, trusted=["zoneinfo.ZoneInfo"])
+    assert str(marker) not in [str(path) for path in opened]
+
+    def edit_to_json(schema):
+        schema["protocol"] = protocol
+        schema["key_types"]["content"][0] = {
+            "__class__": "str",
+            "__module__": "builtins",
+            "__loader__": "JsonNode",
+            "content": json.dumps("x"),
+            "is_json": True,
+            "__id__": 1001,
+        }
+
+    with pytest.raises(ValueError, match="dict key of type builtins.str cannot"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit_to_json))
+
+
+def test_dict_keys_of_other_types_are_unsupported():
+    # refused when saving rather than when the file fails to load
+    from enum import Enum
+
+    class Color(str, Enum):
+        RED = "red"
+
+    with pytest.raises(UnsupportedTypeException, match="keys of type"):
+        dumps({Color.RED: 1})
+    # numpy scalar keys are among the supported ones
+    loaded = loads(dumps({np.int64(3): "x", np.float64(0.5): "y"}))
+    assert loaded == {3: "x", 0.5: "y"}
