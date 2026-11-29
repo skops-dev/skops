@@ -236,7 +236,7 @@ python = "~=3.13.0"
 [tool.pixi.feature.sklearn18.dependencies]
 scikit-learn = "~=1.8.0"
 fairlearn = "~=0.14.0"
-pandas = "~=2.3.0"
+pandas = "~=3.0.0"
 numpy = "~=2.4.0"
 scipy = "~=1.17.0"
 catboost = ">=1.0"
@@ -246,7 +246,7 @@ python = "~=3.14.0"
 [tool.pixi.feature.sklearn19.dependencies]
 scikit-learn = "~=1.9.0"
 fairlearn = "~=0.14.0"
-pandas = "~=3.0.0"
+pandas = "~=3.1.0"
 numpy = "~=2.5.0"
 scipy = "~=1.18.0"
 catboost = ">=1.0"
@@ -288,8 +288,8 @@ pandas = "==3.2.0.dev0"
 
 [tool.pixi.feature.pyarrow.pypi-dependencies]
 # pyarrow changes how pandas stores strings, so skops.io's pandas support is
-# tested with it on pandas 2.2, 2.3 and 3.0, and without it on 2.0, 2.1, 2.2,
-# 2.3 and the nightly build: the feature is part of the environments below, no
+# tested with it on pandas 2.2, 2.3 and 3.1, and without it on 2.0, 2.1, 2.2,
+# 3.0 and the nightly build: the feature is part of the environments below, no
 # environment is added for it. The wheel is used since the conda package pulls
 # in the whole Arrow C++ stack, with the cloud storage SDKs, about 60 packages.
 # The pandas 2.1 environment pins numpy 1.26, which current pyarrow wheels do
