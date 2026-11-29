@@ -117,6 +117,7 @@ class DictNode(_general.DictNode):
         self.key_types = get_tree(
             state["key_types"], load_context, trusted=trusted, allowed_types=(ListNode,)
         )
+        _general._check_key_types(self.key_types)
         self.content = {
             key: get_tree(value, load_context, trusted=trusted)
             for key, value in state["content"].items()
