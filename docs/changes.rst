@@ -46,7 +46,7 @@ v0.17
   there is refused while it is read. Saving a dict that holds a ``property``
   object as a value used to keep the key type of that skipped entry, which
   paired the remaining key types with the wrong keys on load; it no longer
-  does. :pr:`547` and :pr:`NNN` by `Adrin Jalali`_.
+  does. :pr:`547` and :pr:`570` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to
   detect a plain constructor call, but Cython extension types with a
