@@ -257,6 +257,19 @@ def test_index_freq_with_other_arguments_is_unsupported(freq):
         ({"name": "__class__", "n": 1, "normalize": False, "kwds": {}}, "offset"),
         ({"name": "Day", "n": "1", "normalize": False, "kwds": {}}, "offset"),
         ({"name": "Week", "n": 1, "normalize": False, "kwds": {"weekday": [6]}}, None),
+        ({"name": 5, "n": 1, "normalize": False, "kwds": {}}, "not a pandas offset"),
+        # arguments the offset itself refuses, or that overflow
+        ({"name": "Week", "n": 1, "normalize": False, "kwds": {"weekday": 7}}, "valid"),
+        ({"name": "Day", "n": 10**30, "normalize": False, "kwds": {}}, "valid"),
+        (
+            {
+                "name": "DateOffset",
+                "n": 1,
+                "normalize": False,
+                "kwds": {"years": 10**18},
+            },
+            "does not fit",
+        ),
         # values that do not conform to the freq
         ({"name": "Day", "n": 2, "normalize": False, "kwds": {}}, "conform"),
     ],
@@ -267,7 +280,7 @@ def test_index_freq_is_validated(freq, match):
     def edit(schema):
         schema["content"]["freq"]["content"] = json.dumps(json.dumps(freq))
 
-    with pytest.raises((ValueError, TypeError), match=match):
+    with pytest.raises(ValueError, match=match):
         _loads(_with_edited_schema(dumped, edit))
 
 
@@ -1365,3 +1378,208 @@ def test_load_file_of_other_pandas_version(path):
     assert loaded["strings"]
     for key, strings in loaded["strings"].items():
         assert_same_strings(key, strings)
+
+
+def _reference(state):
+    # a reference to the node of ``state``, as a file holds for an object it
+    # contains more than once
+    return {
+        "__class__": state["__class__"],
+        "__module__": state["__module__"],
+        "__loader__": "CachedNode",
+        "__id__": state["__id__"],
+    }
+
+
+@pytest.mark.parametrize("values", [[1.0, 2.0], ["a", "b"]], ids=["floats", "strings"])
+def test_columns_referring_to_one_array_are_refused(values):
+    # pd.concat copies every column, so columns that all refer to one array
+    # would take rows times columns of memory from a file of rows plus columns
+    frame = pd.DataFrame({f"c{i}": pd.Series(values, dtype=object) for i in range(3)})
+    if isinstance(values[0], float):
+        frame = frame.astype(float)
+    dumped = dumps(frame)
+
+    def edit(schema):
+        data = schema["content"]["data"]["content"]
+        data[1] = data[2] = _reference(data[0])
+
+    with pytest.raises(ValueError, match="same array more than once"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "series",
+    [pd.Series([1.0, 2.0]), pd.Series(["a", None], dtype="string"), pd.Series(["a"])],
+    ids=["floats", "string-dtype", "default-strings"],
+)
+def test_frame_with_columns_sharing_an_array_round_trips(series):
+    # pandas shares one array between the columns of pd.concat([s, s], axis=1),
+    # and the writer saves each column on its own
+    frame = pd.concat([series, series], axis=1)
+    _assert_vals_equal(frame, _loads(dumps(frame)))
+
+
+def test_multiindex_codes_referring_to_one_array_are_refused():
+    dumped = dumps(pd.MultiIndex.from_arrays([[0, 1], [0, 1]]))
+
+    def edit(schema):
+        codes = schema["content"]["codes"]["content"]
+        codes[1] = _reference(codes[0])
+
+    with pytest.raises(ValueError, match="same array more than once"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+def test_multiindex_range_level_costs_what_the_file_holds():
+    # A RangeIndex level keeps its length lazily: pandas' own integrity check
+    # would compute isna over all of it, a byte per label.
+    index = pd.MultiIndex.from_product([pd.RangeIndex(10), ["a"]])[:2]
+    assert isinstance(index.levels[0], pd.RangeIndex)
+    _assert_vals_equal(index, _loads(dumps(index)))
+
+    def edit(schema):
+        level = schema["content"]["levels"]["content"][0]
+        level["content"]["stop"]["content"] = json.dumps(10**12)
+
+    loaded = _loads(_with_edited_schema(dumps(index), edit))
+    assert len(loaded.levels[0]) == 10**12
+    # its values are not looked at, which would materialise the level
+    assert [list(codes) for codes in loaded.codes] == [[0, 1], [0, 0]]
+
+
+def test_multiindex_is_validated():
+    dumped = dumps(pd.MultiIndex.from_arrays([[1, 0], ["b", "a"]]))
+
+    def out_of_range(schema, files):
+        files[schema["content"]["codes"]["content"][0]["file"]] = _npy(
+            np.array([5, 0], dtype=np.int8)
+        )
+
+    with pytest.raises(ValueError, match="out of range"):
+        _loads(_with_edited_files(dumped, out_of_range))
+
+    def false_sortorder(schema, files):
+        sortorder = schema["content"]["sortorder"]
+        sortorder["content"] = json.dumps(1)
+        # None is one object, whose node the file shares with the names
+        sortorder["__id__"] = -1
+
+    with pytest.raises(ValueError, match="sortorder 1 does not hold"):
+        _loads(_with_edited_files(dumped, false_sortorder))
+
+    def float_codes(schema, files):
+        node = schema["content"]["codes"]["content"][0]
+        node["__class__"] = "ndarray"
+        files[node["file"]] = _npy(np.array([1.0, 0.0]))
+
+    with pytest.raises(ValueError, match="must be integers"):
+        _loads(_with_edited_files(dumped, float_codes))
+    # a sortorder that holds is kept
+    index = pd.MultiIndex(levels=[[0, 1]], codes=[[0, 1]], sortorder=1)
+    assert _loads(dumps(index)).sortorder == 1
+
+
+def test_string_array_only_takes_a_string_dtype():
+    # with a categorical dtype, pd.array would materialise the categories, a
+    # RangeIndex of any length, before the built class is checked
+    dumped = dumps(pd.array(["a", "b"], dtype="string"))
+    with ZipFile(io.BytesIO(dumps(pd.CategoricalDtype(["a", "b"])))) as zip_file:
+        categorical = json.loads(zip_file.read("schema.json"))
+    del categorical["protocol"], categorical["_skops_version"]
+
+    def edit(schema):
+        schema["content"]["dtype"] = categorical
+
+    with pytest.raises(ValueError, match="Expected a node of type"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "obj, kind",
+    [(pd.Timestamp("2024-01-01"), "datetime64"), (pd.Timedelta(1), "timedelta64")],
+    ids=["Timestamp", "Timedelta"],
+)
+def test_scalar_values_must_be_numpy_scalars(obj, kind):
+    # numpy.object_ over a 0-d string array would hand pandas a string from
+    # the file, which it parses, e.g. "now"
+    dumped = dumps(obj)
+
+    def edit(schema, files):
+        node = schema["content"]["value"]
+        node["__class__"] = "object_"
+        files[node["file"]] = _npy(np.array("now"))
+
+    with pytest.raises(ValueError, match=f"must be a numpy {kind}"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "tz, match",
+    [(5, "not a time zone name"), (None, "not a time zone name")]
+    + [("UTC+99:00", "not a known time zone")],
+)
+def test_timezone_names_are_validated(tz, match):
+    dumped = dumps(pd.DatetimeTZDtype("ns", "UTC"))
+
+    def edit(schema):
+        schema["content"]["tz"]["content"] = json.dumps(tz)
+
+    with pytest.raises(ValueError, match=match):
+        loads(_with_edited_schema(dumped, edit), trusted=["pandas.DatetimeTZDtype"])
+
+
+@pytest.mark.parametrize("content", [["values", "name", "freq"], None])
+def test_content_must_be_a_dict(content):
+    dumped = dumps(pd.Index([1, 2]))
+
+    def edit(schema):
+        schema["content"] = content
+
+    with pytest.raises(ValueError, match="must be a dict"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "entry, value", [("stop", 2**63), ("step", 0), ("stop", "5"), ("start", True)]
+)
+def test_range_index_is_validated(entry, value):
+    dumped = dumps(pd.Series([1, 2]))
+
+    def edit(schema):
+        schema["content"]["index"]["content"][entry]["content"] = json.dumps(value)
+
+    with pytest.raises(ValueError, match="not a valid range index"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize("shape", [(), (2, 2)], ids=["0-d", "2-d"])
+def test_array_parts_must_be_one_dimensional(shape):
+    dumped = dumps(pd.array([1, None], dtype="Int64"))
+
+    def edit_masked(schema, files):
+        for key, dtype in [("values", np.int64), ("mask", bool)]:
+            files[schema["content"][key]["file"]] = _npy(np.zeros(shape, dtype=dtype))
+
+    with pytest.raises(ValueError, match="one-dimensional"):
+        _loads(_with_edited_files(dumped, edit_masked))
+
+    def edit_categorical(schema, files):
+        node = schema["content"]["codes"]
+        files[node["file"]] = _npy(np.zeros(shape, dtype=np.int8))
+
+    with pytest.raises(ValueError, match="one-dimensional"):
+        _loads(_with_edited_files(dumps(pd.Categorical(["a", "b"])), edit_categorical))
+
+
+def test_unsupported_arrays_are_refused_before_conversion(monkeypatch):
+    # converting a sparse array of 10**7 zeros to Python objects took seconds
+    # and hundreds of megabytes before it was refused
+    array = pd.arrays.SparseArray([0, 1])
+
+    def to_numpy(*args, **kwargs):
+        raise AssertionError("converted before being refused")
+
+    monkeypatch.setattr(type(array), "to_numpy", to_numpy)
+    with pytest.raises(UnsupportedTypeException, match="not supported yet"):
+        dumps(array)

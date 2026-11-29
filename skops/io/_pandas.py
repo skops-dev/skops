@@ -282,6 +282,44 @@ def _array_values(values: Any) -> Any:
     )
 
 
+def _numpy_1d(values: Any, what: str) -> np.ndarray:
+    # ``values`` if it is a one-dimensional numpy array, see _array_values
+    if not isinstance(values, np.ndarray) or values.ndim != 1:
+        raise ValueError(
+            f"The {what} must be a one-dimensional array, got"
+            f" {type(values).__name__}. This is probably due to a corrupted or a"
+            " malicious file."
+        )
+    return values
+
+
+def _check_distinct(values: list[Any], what: str) -> None:
+    # Arrays a file names once each. A file can refer to one array many times
+    # through its ``__id__``, which costs it nothing, while pandas copies every
+    # occurrence, e.g. pd.concat for the columns of a DataFrame: rows times
+    # columns of memory from a file of rows plus columns. The writers never
+    # repeat an array there, see dataframe_get_state.
+    if len({id(value) for value in values}) != len(values):
+        raise ValueError(
+            f"The {what} refer to the same array more than once. This is probably"
+            " due to a corrupted or a malicious file."
+        )
+
+
+def _is_lexsorted(codes: list[np.ndarray]) -> bool:
+    # Whether the rows of ``codes``, one array per level, are in lexicographic
+    # order, which a MultiIndex's sortorder claims for its first levels.
+    if not codes or len(codes[0]) < 2:
+        return True
+    undecided = np.ones(len(codes[0]) - 1, dtype=bool)
+    for level_codes in codes:
+        previous, following = level_codes[:-1], level_codes[1:]
+        if np.any(undecided & (following < previous)):
+            return False
+        undecided &= following == previous
+    return True
+
+
 def _offset(parts: Any) -> Any:
     """The offset of ``pandas.offsets`` that ``parts`` describe, see ``_freq``.
 
@@ -292,7 +330,7 @@ def _offset(parts: Any) -> Any:
 
     keys = {"name", "n", "normalize", "kwds"}
     cls = None
-    if isinstance(parts, dict) and set(parts) == keys:
+    if isinstance(parts, dict) and set(parts) == keys and type(parts["name"]) is str:
         cls = getattr(pd.offsets, parts["name"], None)
     if (
         not isinstance(cls, type)
@@ -313,7 +351,14 @@ def _offset(parts: Any) -> Any:
     if parts["normalize"]:
         # passed only when set: the offsets of fixed duration refuse it
         kwargs["normalize"] = True
-    return cls(parts["n"], **kwargs)
+    try:
+        return cls(parts["n"], **kwargs)
+    except (TypeError, ValueError, IndexError, OverflowError) as err:
+        # e.g. a weekday of 7, or a number of days beyond the int64 range
+        raise ValueError(
+            f"{parts!r} is not a valid pandas offset. This is probably due to a"
+            " corrupted or a malicious file."
+        ) from err
 
 
 def _offset_parts(freq: Any) -> str | None:
@@ -413,10 +458,21 @@ def series_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 
 
 def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    # Columns can share one array, e.g. after ``pd.concat([s, s], axis=1)``,
+    # or ``df["b"] = df["a"]`` for an extension column on pandas 3. Each is
+    # written on its own, since the loader refuses a frame whose columns refer
+    # to one array, see _check_distinct.
+    data, seen = [], set()
+    for i in range(obj.shape[1]):
+        values = _values(obj.iloc[:, i])
+        if id(values) in seen:
+            values = values.copy()
+        seen.add(id(values))
+        data.append(values)
     content = {
         "columns": obj.columns,
         "index": obj.index,
-        "data": [_values(obj.iloc[:, i]) for i in range(obj.shape[1])],
+        "data": data,
         **_frame_content(obj),
     }
     return _pandas_state(obj, "PandasDataFrameNode", content, save_context)
@@ -470,6 +526,11 @@ def _timezone(name: str) -> str | datetime.tzinfo:
     # checked with zoneinfo, which only looks in its own directories, and then
     # handed to pandas as a name, so that pandas builds the zone of its
     # default implementation and the loaded zone equals the saved one.
+    if not isinstance(name, str):
+        raise ValueError(
+            f"{name!r} is not a time zone name. This is probably due to a"
+            " corrupted or a malicious file."
+        )
     if name == "UTC":
         return datetime.timezone.utc
     match = _FIXED_OFFSET.match(name)
@@ -478,7 +539,14 @@ def _timezone(name: str) -> str | datetime.tzinfo:
         offset = datetime.timedelta(
             hours=int(hours), minutes=int(minutes), seconds=int(seconds or 0)
         )
-        return datetime.timezone(-offset if sign == "-" else offset)
+        try:
+            return datetime.timezone(-offset if sign == "-" else offset)
+        except ValueError as err:
+            # beyond the 24 hours datetime.timezone accepts
+            raise ValueError(
+                f"{name!r} is not a known time zone. This is probably due to a"
+                " corrupted or a malicious file."
+            ) from err
     try:
         zoneinfo.ZoneInfo(name)
     except (ValueError, KeyError, OSError) as err:
@@ -563,6 +631,8 @@ def extension_array_get_state(obj: Any, save_context: SaveContext) -> dict[str, 
         name = "pandas.arrays." + (
             "StringArray" if storage == "python" else "ArrowStringArray"
         )
+    # refused before the conversion below, which costs a Python object per item
+    _supported_name(obj, "PandasExtensionArrayNode", name)
     values = obj.to_numpy(dtype=object, na_value=None)
     content = {"values": _strings_or_array(values), "dtype": obj.dtype}
     return _pandas_state(
@@ -691,6 +761,11 @@ class _PandasNode(Node):
                 " corrupted or a malicious file."
             )
         allowed_types = self._allowed_types()
+        if not isinstance(state.get("content"), dict):
+            raise ValueError(
+                f"The content of {self.module_name}.{self.class_name} must be a"
+                " dict. This is probably due to a corrupted or a malicious file."
+            )
         if set(state["content"]) != set(allowed_types):
             raise ValueError(
                 f"Expected the entries {sorted(allowed_types)}, got"
@@ -754,7 +829,11 @@ class PandasIndexNode(_PandasNode):
         # The dtype is passed to prevent inference, and ``tupleize_cols`` keeps
         # an object Index of tuples from becoming a MultiIndex.
         index = pd.Index(
-            values, dtype=values.dtype, name=content["name"], tupleize_cols=False
+            values,
+            dtype=values.dtype,
+            name=content["name"],
+            tupleize_cols=False,
+            copy=False,
         )
         freq = content["freq"]
         if freq is None:
@@ -766,8 +845,15 @@ class PandasIndexNode(_PandasNode):
                 "Only a DatetimeIndex or a TimedeltaIndex has a freq. This is"
                 " probably due to a corrupted or a malicious file."
             )
-        # raises if the values do not conform to the freq
-        return type(index)(index, freq=_offset(json.loads(freq)))
+        offset = _offset(json.loads(freq))
+        try:
+            # raises a ValueError if the values do not conform to the freq
+            return type(index)(index, freq=offset)
+        except OverflowError as err:
+            raise ValueError(
+                f"The freq {offset!r} does not fit the index. This is probably due"
+                " to a corrupted or a malicious file."
+            ) from err
 
 
 class PandasRangeIndexNode(_PandasNode):
@@ -785,9 +871,18 @@ class PandasRangeIndexNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
-        return pd.RangeIndex(
-            content["start"], content["stop"], content["step"], name=content["name"]
-        )
+        start, stop, step = content["start"], content["stop"], content["step"]
+        try:
+            if not all(type(x) is int for x in (start, stop, step)) or step == 0:
+                raise TypeError
+            # a range whose length does not fit in an int64 cannot be indexed
+            len(range(start, stop, step))
+        except (TypeError, OverflowError) as err:
+            raise ValueError(
+                f"RangeIndex({start!r}, {stop!r}, {step!r}) is not a valid range"
+                " index. This is probably due to a corrupted or a malicious file."
+            ) from err
+        return pd.RangeIndex(start, stop, step, name=content["name"])
 
 
 class PandasMultiIndexNode(_PandasNode):
@@ -805,11 +900,50 @@ class PandasMultiIndexNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
+        levels, codes = content["levels"], content["codes"]
+        sortorder = content["sortorder"]
+        # The checks of pandas' verify_integrity, done here so that they cost
+        # what the file holds: pandas computes isna over every level, so a
+        # RangeIndex level of 10**9 labels, which takes no space in a file,
+        # would take a gigabyte. Codes are refused when the file names one
+        # array for several levels, which pandas never writes.
+        message = "This is probably due to a corrupted or a malicious file."
+        if not all(isinstance(level, pd.Index) for level in levels):
+            raise ValueError(f"The levels of a MultiIndex must be indexes. {message}")
+        codes = [
+            _numpy_1d(level_codes, "codes of a MultiIndex") for level_codes in codes
+        ]
+        _check_distinct(codes, "codes of a MultiIndex")
+        if len(levels) != len(codes) or len({len(c) for c in codes}) > 1:
+            raise ValueError(
+                f"A MultiIndex needs codes of one length for each level. {message}"
+            )
+        for level, level_codes in zip(levels, codes):
+            if level_codes.dtype.kind not in "iu" or not level.is_unique:
+                raise ValueError(
+                    "The codes of a MultiIndex must be integers into levels of"
+                    f" unique values. {message}"
+                )
+            if len(level_codes) and (
+                level_codes.min() < -1 or level_codes.max() >= len(level)
+            ):
+                raise ValueError(
+                    f"The codes of a MultiIndex are out of range. {message}"
+                )
+        if sortorder is not None and (
+            type(sortorder) is not int
+            or not 0 <= sortorder <= len(levels)
+            or not _is_lexsorted(codes[:sortorder])
+        ):
+            raise ValueError(
+                f"The sortorder {sortorder!r} does not hold for the codes. {message}"
+            )
         return pd.MultiIndex(
-            levels=content["levels"],
-            codes=content["codes"],
-            sortorder=content["sortorder"],
+            levels=levels,
+            codes=codes,
+            sortorder=sortorder,
             names=content["names"],
+            verify_integrity=False,
         )
 
 
@@ -837,7 +971,9 @@ class PandasSeriesNode(_PandasNode):
                 " malicious file."
             )
         name = content["name"]
-        series = pd.Series(values, index=index, dtype=values.dtype, name=name)
+        series = pd.Series(
+            values, index=index, dtype=values.dtype, name=name, copy=False
+        )
         return _with_frame_content(series, content)
 
 
@@ -858,6 +994,8 @@ class PandasDataFrameNode(_PandasNode):
 
         content = self._construct_content()
         index, column_labels = content["index"], content["columns"]
+        # before _array_values, which makes a new array of each list of strings
+        _check_distinct(content["data"], "columns of a DataFrame")
         data = [_array_values(values) for values in content["data"]]
         # Checked before building anything: pd.concat pads columns of
         # different lengths, so one long column and many short ones would
@@ -870,9 +1008,14 @@ class PandasDataFrameNode(_PandasNode):
                 f" {sorted(lengths)} rows. This is probably due to a corrupted or"
                 " a malicious file."
             )
-        columns = [pd.Series(values, dtype=values.dtype) for values in data]
-        if columns:
-            frame = pd.concat(columns, axis=1, ignore_index=True)
+        if data:
+            # Series with the dtypes of the values, so that nothing is inferred,
+            # and without copying the arrays just read from the file
+            columns = {
+                i: pd.Series(values, dtype=values.dtype, copy=False)
+                for i, values in enumerate(data)
+            }
+            frame = pd.DataFrame(columns, copy=False)
             frame.index = index
         else:
             frame = pd.DataFrame(index=index)
@@ -921,6 +1064,11 @@ class PandasTimestampNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
+        if not isinstance(content["value"], np.datetime64):
+            raise ValueError(
+                "The value of a Timestamp must be a numpy datetime64. This is"
+                " probably due to a corrupted or a malicious file."
+            )
         stamp = pd.Timestamp(content["value"])
         if content["tz"] is not None:
             stamp = stamp.tz_localize("UTC").tz_convert(_timezone(content["tz"]))
@@ -936,7 +1084,13 @@ class PandasTimedeltaNode(_PandasNode):
     def _build(self):
         import pandas as pd
 
-        return pd.Timedelta(self._construct_content()["value"])
+        value = self._construct_content()["value"]
+        if not isinstance(value, np.timedelta64):
+            raise ValueError(
+                "The value of a Timedelta must be a numpy timedelta64. This is"
+                " probably due to a corrupted or a malicious file."
+            )
+        return pd.Timedelta(value)
 
 
 class PandasNANode(_PandasNode):
@@ -979,7 +1133,9 @@ class PandasMaskedArrayNode(_PandasNode):
 
         content = self._construct_content()
         cls = getattr(pd.arrays, self.class_name)
-        return cls(content["values"], content["mask"])
+        values = _numpy_1d(content["values"], f"values of a {self.class_name}")
+        mask = _numpy_1d(content["mask"], f"mask of a {self.class_name}")
+        return cls(values, mask)
 
 
 class PandasCategoricalNode(_PandasNode):
@@ -993,7 +1149,8 @@ class PandasCategoricalNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
-        return pd.Categorical.from_codes(content["codes"], dtype=content["dtype"])
+        codes = _numpy_1d(content["codes"], "codes of a Categorical")
+        return pd.Categorical.from_codes(codes, dtype=content["dtype"])
 
 
 _STRING_ARRAYS = ("StringArray", "ArrowStringArray")
@@ -1006,7 +1163,10 @@ class PandasExtensionArrayNode(_PandasNode):
     _classes = _STRING_ARRAYS
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"values": (NdArrayNode, JsonNode), "dtype": _DTYPE_NODES}
+        # Only a string dtype: with another one, pd.array would parse the
+        # values as dates or integers, or materialise the categories of a
+        # categorical dtype, before the class of the result is checked.
+        return {"values": (NdArrayNode, JsonNode), "dtype": (PandasStringDtypeNode,)}
 
     def _build(self):
         import pandas as pd
@@ -1135,12 +1295,6 @@ _ARRAY_NODES = (
 # values must be an array, see _array_values.
 _VALUES_NODES = (*_ARRAY_NODES, ObjectNode, ConstructorFromReduceNode)
 _INDEX_NODES = (PandasIndexNode, PandasRangeIndexNode, PandasMultiIndexNode)
-_DTYPE_NODES = (
-    PandasExtensionDtypeNode,
-    PandasStringDtypeNode,
-    PandasCategoricalDtypeNode,
-    PandasDatetimeTZDtypeNode,
-)
 
 
 _registered = False
