@@ -424,9 +424,9 @@ def test_operator_func_v2_aliased_wrong_child_type_is_rejected(protocol):
     # ``get_tree`` also checks ``allowed_types`` when a child resolves to an
     # earlier memoized node through ``__id__``; verify the protocol-2 reader
     # refuses a non-TupleNode alias in ``attrs`` too.
-    dumped = dumps([[1, 2], operator.itemgetter(0)])
+    dumped = dumps({"a": [1, 2], "b": operator.itemgetter(0)})
     schema = json.loads(ZipFile(io.BytesIO(dumped)).read("schema.json"))
-    list_id = schema["content"][0]["__id__"]
+    list_id = schema["content"]["a"]["__id__"]
     bad_state = {
         "__class__": "itemgetter",
         "__module__": "operator",
@@ -440,7 +440,7 @@ def test_operator_func_v2_aliased_wrong_child_type_is_rejected(protocol):
     }
     broken = downgrade_state(
         data=dumped,
-        keys=["content", 1],
+        keys=["content", "b"],
         old_state=bad_state,
         protocol=protocol,
     )
