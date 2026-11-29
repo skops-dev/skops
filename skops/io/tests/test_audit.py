@@ -758,3 +758,68 @@ def test_dict_key_type_count_mismatch_is_rejected(n_key_types, protocol):
         get_untrusted_types(data=data)
     with pytest.raises(ValueError, match=msg):
         loads(data)
+
+
+# Called by test_dict_key_type_that_is_not_a_key_type_is_rejected if a function
+# named as a key type were ever called on its key.
+CALLED_KEY_TYPES: list = []
+
+
+def _record_key(key):
+    CALLED_KEY_TYPES.append(key)
+    return key
+
+
+@DICT_PROTOCOLS
+@pytest.mark.parametrize(
+    "module, name, key",
+    [
+        ("builtins", "eval", "1+1"),
+        (__name__, "_record_key", "a"),
+        ("builtins", "tuple", "abc"),
+        ("builtins", "list", "abc"),
+    ],
+    ids=["eval", "function", "tuple", "list"],
+)
+def test_dict_key_type_that_is_not_a_key_type_is_rejected(module, name, key, protocol):
+    # A TypeNode imports whatever it names, functions too, since functions
+    # such as ``len`` are saved through it. A key type is called on a key
+    # taken from the file, so a trusted function named there would be called
+    # on a string the file chose, e.g. ``eval("1+1")`` giving the key 2. Types
+    # trusted by default such as ``tuple`` are no key type ``dumps`` writes
+    # either, and would split a long key into one string per character.
+    data = dumps({key: 1})
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    key_type_state = schema["key_types"]["content"][0]
+    key_type_state.update({"__module__": module, "__class__": name})
+    data = _replace_child(data, ["key_types", "content", 0], key_type_state)
+    data = _with_protocol(data, protocol)
+    CALLED_KEY_TYPES.clear()
+    msg = (
+        "Expected the type of a str, int, float or numpy scalar as the key type "
+        f"of a dict entry, got {name}"
+    )
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=[f"{module}.{name}"])
+    assert CALLED_KEY_TYPES == []
+
+
+@DICT_PROTOCOLS
+def test_dict_key_types_aliased_to_enclosing_list_is_rejected(protocol):
+    # The key types refer through ``__id__`` to the list which holds the dict.
+    # That list is still being loaded, so it has no content yet.
+    data = dumps([{"a": 1}])
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    alias = {
+        "__class__": "list",
+        "__module__": "builtins",
+        "__loader__": "ListNode",
+        "__id__": schema["__id__"],
+    }
+    data = _replace_child(data, ["content", 0, "key_types"], alias)
+    data = _with_protocol(data, protocol)
+    msg = "got a list which is still being loaded"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 from contextlib import contextmanager
-from typing import Any, Generator, Type, TypeVar, Union, overload
+from typing import Any, Generator, Type, Union
 
 from ._protocol import PROTOCOL
 from ._utils import LoadContext, TrustedTypes, get_module, get_type_paths
@@ -335,29 +335,6 @@ class CachedNode(Node):
 
 
 NODE_TYPE_MAPPING[("CachedNode", PROTOCOL)] = CachedNode
-
-N = TypeVar("N", bound=Node)
-
-
-# The return type follows ``allowed_types``, so callers need no narrowing.
-@overload
-def get_tree(
-    state: dict[str, Any],
-    load_context: LoadContext,
-    trusted: TrustedTypes | None,
-    *,
-    allowed_types: tuple[type[N], ...],
-) -> N: ...
-
-
-@overload
-def get_tree(
-    state: dict[str, Any],
-    load_context: LoadContext,
-    trusted: TrustedTypes | None,
-    *,
-    allowed_types: None = None,
-) -> Node: ...
 
 
 def _check_node_type(

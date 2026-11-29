@@ -35,18 +35,27 @@ v0.17
   its items as in v0.16. :pr:`566` by `Adrin Jalali`_.
 - Fix ``skops update`` failing when a relative output path contains a
   directory, including updates with ``--inplace``.
-- Loading a skops file now checks that each part of the file holds the kind
-  of content its loader expects, for instance that the keyword arguments of a
+- Loading a skops file now checks that each part of the file holds the kind of
+  content its loader expects, for instance that the keyword arguments of a
   ``functools.partial`` are stored as a dict. A file that does not is refused
   with an error while it is read, before anything in it is audited or
   constructed, instead of failing with an unrelated error, or being accepted,
   during construction. The key types of a dict are likewise required to be a
-  list of types, one per entry, since each is called on its key when the dict
-  is built, in the current and in older protocols; a file with anything else
-  there is refused while it is read. Saving a dict that holds a ``property``
-  object as a value used to keep the key type of that skipped entry, which
-  paired the remaining key types with the wrong keys on load; it no longer
-  does. :pr:`547` and :pr:`570` by `Adrin Jalali`_.
+  list with one type entry per key, which is checked while the file is read.
+  Since each key type is called on its key when the dict is built, each must
+  also be the type of a key skops can save, a str, int, float or NumPy scalar
+  type, which is checked before any of them is called. A function named there,
+  such as ``builtins.eval`` trusted by the user, or a type trusted by default
+  such as ``tuple``, is refused instead of being called on a key taken from
+  the file. Both checks apply in the current and in older protocols. Saving a
+  dict that holds a ``property`` object as a value used to keep the key type
+  of that skipped entry, which paired the remaining key types with the wrong
+  keys on load; it no longer does. Saving a dict whose keys would be written
+  as the same JSON key, such as ``1`` and ``"1"``, ``True`` and ``"true"``, or
+  two NaN keys, now raises an ``UnsupportedTypeException`` instead of writing
+  a file that keeps only one of them. Files saved by earlier versions from a
+  dict holding a ``property`` value, or with such colliding keys, are now
+  refused when they are loaded. :pr:`547` and :pr:`570` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to
   detect a plain constructor call, but Cython extension types with a
