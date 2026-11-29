@@ -9,6 +9,8 @@ from collections import defaultdict
 from contextlib import suppress
 from datetime import timezone
 from functools import partial
+from itertools import islice
+from typing import Any, cast
 from zipfile import ZipFile
 
 import numpy as np
@@ -38,7 +40,9 @@ from skops.io._general import (
     method_get_state,
     operator_func_get_state,
 )
-from skops.io._utils import LoadContext, get_state, gettype
+from skops.io._protocol import PROTOCOL
+from skops.io._utils import LoadContext, get_state, gettype, read_schema
+from skops.io._visualize import walk_tree
 from skops.io.tests._utils import make_load_context, make_save_context
 
 
@@ -673,3 +677,144 @@ def test_object_array_rows_sharing_a_list_are_rejected():
     data = _replace_child(data, ["content", 1], alias)
     with pytest.raises(ValueError, match=OBJECT_ARRAY_SHAPE_MSG):
         loads(data)
+
+
+@pytest.mark.parametrize("cyclic", [False, True], ids=["dag", "cyclic-dag"])
+def test_shared_subtrees_visited_once_during_audit_and_visualize(monkeypatch, cyclic):
+    # Each level holds two references to the next level's __id__, forming a
+    # diamond with 2^depth paths and depth + 1 distinct nodes (optionally with
+    # a back-reference from the bottom leaf to the root). Both
+    # get_untrusted_types and walk_tree must visit each distinct node a
+    # constant number of times.
+    depth = 16
+    if cyclic:
+        state: dict[str, object] = {
+            "__class__": "list",
+            "__module__": "builtins",
+            "__loader__": "ListNode",
+            "__id__": 100,
+            "content": [
+                {
+                    "__class__": "list",
+                    "__module__": "builtins",
+                    "__loader__": "CachedNode",
+                    "__id__": depth,
+                }
+            ],
+        }
+    else:
+        state = {
+            "__class__": "int",
+            "__module__": "builtins",
+            "__loader__": "JsonNode",
+            "content": "1",
+            "__id__": 100,
+        }
+
+    for idx in range(depth):
+        ref = {
+            "__class__": state["__class__"],
+            "__module__": state["__module__"],
+            "__loader__": "CachedNode",
+            "__id__": state["__id__"],
+        }
+        state = {
+            "__class__": "list",
+            "__module__": "builtins",
+            "__loader__": "ListNode",
+            "__id__": idx + 1,
+            "content": [state, ref],
+        }
+    state["protocol"] = PROTOCOL
+
+    buf = io.BytesIO()
+    with ZipFile(buf, "w") as zf:
+        zf.writestr("schema.json", json.dumps(state))
+    data = buf.getvalue()
+
+    calls = 0
+    is_self_safe = ListNode.is_self_safe
+
+    def counting_is_self_safe(self):
+        nonlocal calls
+        calls += 1
+        return is_self_safe(self)
+
+    monkeypatch.setattr(ListNode, "is_self_safe", counting_is_self_safe)
+
+    assert get_untrusted_types(data=data) == []
+    assert calls <= 2 * (depth + 1)
+
+    with ZipFile(io.BytesIO(data)) as zf:
+        schema, load_context = read_schema(zf)
+        tree = get_tree(schema, load_context, trusted=None)
+
+    calls = 0
+    expected_rows = 2 * depth + (2 if cyclic else 1)
+    # asking for one row more than expected bounds the work if dedup regresses
+    rows = list(islice(walk_tree(tree), expected_rows + 1))
+    assert len(rows) == expected_rows
+    assert calls <= 4 * (depth + 1)
+
+
+def test_unsafe_set_and_is_safe_in_cycle_through_intermediate_node():
+    # In a cycle A -> B -> C -> A where A also has an unsafe child, querying
+    # any node in the cycle must surface the unsafe type in get_unsafe_set()
+    # and report is_safe() == False, including when pre-cached safe/unsafe
+    # nodes are reached from outer wrappers.
+    c: list[object] = []
+    b: list[object] = [c]
+    a: list[object] = [b, CustomType(1)]
+    c.append(a)
+    with ZipFile(io.BytesIO(dumps([a, [1, 2]]))) as zf:
+        schema, load_context = read_schema(zf)
+        root = get_tree(schema, load_context, trusted=None)
+
+    assert isinstance(root, ListNode)
+    tree_a = root.content[0]
+    safe_branch = root.content[1]
+    assert safe_branch.is_safe() is True
+    assert safe_branch.is_safe() is True
+
+    assert isinstance(tree_a, ListNode)
+    tree_b = tree_a.content[0]
+    assert isinstance(tree_b, ListNode)
+    tree_c = tree_b.content[0]
+    assert isinstance(tree_c, ListNode) and tree_c.content[0] is tree_a
+
+    expected = {f"{CustomType.__module__}.CustomType"}
+    assert tree_b.get_unsafe_set() == expected
+    assert tree_c.get_unsafe_set() == expected
+    assert tree_a.get_unsafe_set() == expected
+
+    assert tree_b.is_safe() is False
+    assert tree_c.is_safe() is False
+    assert tree_a.is_safe() is False
+    # root reaches both the already-cached unsafe tree_a and already-cached safe_branch
+    assert root.is_safe() is False
+
+
+def test_get_unsafe_set_child_variants():
+    # Exercise None children, direct type children (trusted and untrusted), and
+    # unexpected raw child objects in Node.get_unsafe_set / Node.is_safe.
+    node = ObjectNode(
+        {
+            "__class__": "LogisticRegression",
+            "__module__": "sklearn.linear_model._logistic",
+            "__loader__": "ObjectNode",
+        },
+        make_load_context(),
+        trusted=[int],
+    )
+    assert node.is_safe() is True
+
+    node._is_safe = None
+    node.children["cls_safe"] = int
+    node.children["cls_unsafe"] = CustomType
+    expected = {f"{CustomType.__module__}.CustomType"}
+    assert node.get_unsafe_set() == expected
+    assert node.is_safe() is False
+
+    cast(Any, node.children)["bad"] = 123
+    with pytest.raises(ValueError, match="Cannot determine the safety of type"):
+        node.get_unsafe_set()

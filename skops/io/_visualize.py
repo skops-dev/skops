@@ -204,6 +204,7 @@ def walk_tree(
     level: int = 0,
     is_last: bool = False,
     _ancestors: frozenset[int] = frozenset(),
+    _visited: set[int] | None = None,
 ) -> Iterator[NodeInfo]:
     """Visit all nodes of the tree and yield their important attributes.
 
@@ -239,12 +240,20 @@ def walk_tree(
         which is its own ancestor is a circular reference; it is shown once
         more, but its children are not visited again.
 
+    _visited: set of int or None (default=None)
+        The ids of nodes whose children produced at least one row earlier in
+        this walk. Subsequent occurrences are shown once as a shared reference
+        without visiting their children again.
+
     Yields
     ------
     :class:`~NodeInfo`:
         A dataclass containing the aforementioned information.
 
     """
+    if _visited is None:
+        _visited = set()
+
     # key_types is not helpful, as it is artificially added by skops to
     # circumvent the fact that json only allows keys to be strings. It is not
     # useful to the user and adds a lot of noise, thus skip key_types.
@@ -265,6 +274,7 @@ def walk_tree(
                 level=level,
                 is_last=i == num_nodes,
                 _ancestors=_ancestors,
+                _visited=_visited,
             )
         return
 
@@ -277,6 +287,7 @@ def walk_tree(
                 level=level,
                 is_last=i == num_nodes,
                 _ancestors=_ancestors,
+                _visited=_visited,
             )
         return
 
@@ -289,14 +300,19 @@ def walk_tree(
 
     # YIELDING THE ACTUAL NODE INFORMATION HERE
 
-    # Note: calling node.is_safe() on all nodes is potentially wasteful because
-    # it is already a recursive call, i.e. child nodes will be checked many
-    # times. A solution to this would be to add caching to its call.
     is_circular = id(node) in _ancestors
+    is_shared = not is_circular and id(node) in _visited
+    suffix = (
+        " (circular reference)"
+        if is_circular
+        else " (shared reference)"
+        if is_shared
+        else ""
+    )
     yield NodeInfo(
         level=level,
         key=node_name,
-        val=node.format() + (" (circular reference)" if is_circular else ""),
+        val=node.format() + suffix,
         is_self_safe=node.is_self_safe(),
         is_safe=node.is_safe(),
         is_last=is_last,
@@ -306,15 +322,22 @@ def walk_tree(
     # TODO: For better security, we should check the schema if we return early,
     # otherwise something nefarious could be hidden inside (however, if there
     # is, the node should be marked as unsafe)
-    if isinstance(node, SKIPPED_TYPES) or is_circular:
+    if isinstance(node, SKIPPED_TYPES) or is_circular or is_shared:
         return
 
-    yield from walk_tree(
+    had_children = False
+    for child_info in walk_tree(
         node.children,
         node_name=node_name,
         level=level + 1,
         _ancestors=_ancestors | {id(node)},
-    )
+        _visited=_visited,
+    ):
+        had_children = True
+        yield child_info
+
+    if had_children:
+        _visited.add(id(node))
 
 
 def visualize(
@@ -329,7 +352,10 @@ def visualize(
 
     Shows the schema of a skops file as a tree view. In particular, highlights
     untrusted nodes. A node is considered untrusted if at least one of its child
-    nodes is untrusted.
+    nodes is untrusted. Repeated occurrences of a shared object with visible
+    children (or of an object that references itself) are marked with
+    ``(shared reference)`` (or ``(circular reference)``) without expanding their
+    children again.
 
     Visualizing the tree using the default visualization function requires the
     ``rich`` library, which can be installed as:

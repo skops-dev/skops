@@ -11,6 +11,11 @@ skops Changelog
 
 v0.17
 -----
+- Auditing and visualizing a ``.skops`` file now visit shared objects once
+  instead of re-traversing them along every reference path; in
+  :func:`skops.io.visualize`, subsequent occurrences of a shared object with
+  visible children are marked with ``(shared reference)`` instead of expanding
+  their children again. :pr:`569` by :user:`Vincent Kwok <3urek4>`.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
