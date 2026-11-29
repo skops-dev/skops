@@ -1668,3 +1668,40 @@ print(schema["content"]["content"]["s"]["__loader__"])
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "PandasSeriesNode"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda tz: pd.Series(pd.date_range("2024-01-01", periods=2, tz=tz)),
+        lambda tz: pd.date_range("2024-03-30", periods=3, freq="D", tz=tz),
+        lambda tz: pd.DatetimeTZDtype("ns", tz),
+        lambda tz: pd.Timestamp("2024-01-01", tz=tz),
+    ],
+    ids=["Series", "DatetimeIndex", "DatetimeTZDtype", "Timestamp"],
+)
+def test_zoneinfo_zones_stay_zoneinfo(make):
+    # pandas before 3.0 builds a pytz zone from a zone name, which it does
+    # not consider equal to the zoneinfo zone the object was made with
+    obj = make(zoneinfo.ZoneInfo("Europe/Berlin"))
+    loaded = _loads(dumps(obj))
+    if isinstance(obj, pd.Timestamp):
+        assert loaded == obj and type(loaded.tz) is zoneinfo.ZoneInfo
+    else:
+        _assert_vals_equal(obj, loaded)
+
+
+def test_zone_names_load_as_pandas_builds_them():
+    # a zone given by its name, pytz on pandas before 3.0, is loaded the same
+    # way, so that it equals the saved one there too
+    index = pd.date_range("2024-01-01", periods=2, tz="Europe/Berlin")
+    loaded = _loads(dumps(index))
+    _assert_vals_equal(index, loaded)
+    assert type(loaded.tz) is type(index.tz)
+
+
+def test_dateutil_zones_are_unsupported():
+    dateutil_tz = pytest.importorskip("dateutil.tz")
+    zone = dateutil_tz.gettz("Europe/Berlin")
+    with pytest.raises(UnsupportedTypeException, match="dateutil"):
+        dumps(pd.date_range("2024-01-01", periods=2, tz=zone))

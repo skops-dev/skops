@@ -481,11 +481,16 @@ def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 _FIXED_OFFSET = re.compile(r"^UTC([+-])(\d{2}):(\d{2})(?::(\d{2}))?$")
 
 
+_ZONEINFO = "zoneinfo:"
+
+
 def _timezone_name(tz: Any) -> str:
     # The name of a time zone as written to the file: the key of a zoneinfo
-    # or pytz zone, "UTC", or a fixed offset as "UTC+01:00", with its seconds
-    # as "UTC+00:19:32" if it has any. These are the only names ``_timezone``
-    # accepts when loading.
+    # zone after "zoneinfo:", the key of a pytz zone, "UTC", or a fixed offset
+    # as "UTC+01:00", with its seconds as "UTC+00:19:32" if it has any. These
+    # are the only names ``_timezone`` accepts when loading. The zoneinfo
+    # zones are marked since pandas before 3.0 builds a pytz zone from a key,
+    # which it does not consider equal to the zoneinfo one.
     if isinstance(tz, zoneinfo.ZoneInfo):
         try:
             tz.__reduce__()
@@ -498,14 +503,16 @@ def _timezone_name(tz: Any) -> str:
                 " supported, since their time zone data cannot be loaded from a"
                 " key; create the zone with ZoneInfo(key) instead."
             ) from err
-    name = getattr(tz, "key", None) or getattr(tz, "zone", None)
+        return _ZONEINFO + tz.key
+    name = getattr(tz, "zone", None)
     if name is not None:
         return name
     offset = tz.utcoffset(None)
     if offset is None or offset.microseconds:
         raise UnsupportedTypeException(
             f"The time zone {tz!r} has neither a name nor a fixed offset of whole"
-            " seconds, so it cannot be saved."
+            " seconds, so it cannot be saved. Zones of dateutil are not supported;"
+            " use the zone of zoneinfo or the name of the zone instead."
         )
     seconds = int(offset.total_seconds())
     if seconds == 0:
@@ -523,9 +530,11 @@ def _timezone(name: str) -> str | datetime.tzinfo:
     # "dateutil/<path>", the latter opening any file on disk, and it drops the
     # seconds of a fixed offset. "UTC" and fixed offsets become the
     # ``datetime.timezone`` objects pandas builds for them too. A zone key is
-    # checked with zoneinfo, which only looks in its own directories, and then
-    # handed to pandas as a name, so that pandas builds the zone of its
-    # default implementation and the loaded zone equals the saved one.
+    # checked with zoneinfo, which only looks in its own directories. A key
+    # marked as a zoneinfo zone becomes that zone; any other key is handed to
+    # pandas as a name, so that pandas builds the zone of its default
+    # implementation, pytz before pandas 3, and the loaded zone equals the
+    # saved one.
     if not isinstance(name, str):
         raise ValueError(
             f"{name!r} is not a time zone name. This is probably due to a"
@@ -547,14 +556,15 @@ def _timezone(name: str) -> str | datetime.tzinfo:
                 f"{name!r} is not a known time zone. This is probably due to a"
                 " corrupted or a malicious file."
             ) from err
+    key = name[len(_ZONEINFO) :] if name.startswith(_ZONEINFO) else name
     try:
-        zoneinfo.ZoneInfo(name)
+        zone = zoneinfo.ZoneInfo(key)
     except (ValueError, KeyError, OSError) as err:
         raise ValueError(
             f"{name!r} is not a known time zone. This is probably due to a"
             " corrupted or a malicious file."
         ) from err
-    return name
+    return zone if name.startswith(_ZONEINFO) else name
 
 
 def numpy_backed_array_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
