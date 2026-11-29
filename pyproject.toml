@@ -288,13 +288,17 @@ pandas = "==3.2.0.dev0"
 
 [tool.pixi.feature.pyarrow.pypi-dependencies]
 # pyarrow changes how pandas stores strings, so skops.io's pandas support is
-# tested with it on pandas 2.2, 2.3 and 3.1, and without it on 2.0, 2.1, 2.2,
-# 3.0 and the nightly build: the feature is part of the environments below, no
-# environment is added for it. The wheel is used since the conda package pulls
-# in the whole Arrow C++ stack, with the cloud storage SDKs, about 60 packages.
-# The pandas 2.1 environment pins numpy 1.26, which current pyarrow wheels do
-# not load with; pandas 2.2 has the same string dtypes, so nothing is lost.
+# tested with it on pandas 2.0, 2.2, 2.3 and 3.1, and without it on 2.0, 2.1,
+# 2.2, 3.0 and the nightly build: the feature is part of the environments
+# below, no environment is added for it. The wheel is used since the conda
+# package pulls in the whole Arrow C++ stack, with the cloud storage SDKs,
+# about 60 packages.
 pyarrow = "*"
+
+[tool.pixi.feature.pyarrow-numpy1.pypi-dependencies]
+# pyarrow for the environments with numpy 1: pyarrow 22 and later need numpy
+# 2. See the pyarrow feature above.
+pyarrow = "<22"
 
 [tool.pixi.feature.lint.tasks]
 lint = { cmd = "pre-commit install && pre-commit run -v --all-files --show-diff-on-failure" }
@@ -306,7 +310,7 @@ tests = { cmd = "pytest -vsl --cov=skops --cov-report=xml --cov-report=term-miss
 default = ["docs", "tests", "lint", "rich", "dev", "sklearn-nightly"]
 lint = ["lint"]
 docs = ["docs"]
-ci-sklearn12 = ["rich", "tests", "lint", "sklearn12"]
+ci-sklearn12 = ["rich", "tests", "lint", "sklearn12", "pyarrow-numpy1"]
 ci-sklearn13 = ["rich", "tests", "lint", "sklearn13"]
 ci-sklearn14 = ["rich", "tests", "lint", "sklearn14"]
 ci-sklearn15 = ["rich", "tests", "lint", "sklearn15", "pyarrow"]
