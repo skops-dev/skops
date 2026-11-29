@@ -198,17 +198,6 @@ def pretty_print_tree(
             print(f" {node.key}: {label}")
 
 
-def _has_visitable_children(node: Node) -> bool:
-    for key, val in node.children.items():
-        if val is None or (
-            key == "key_types" and isinstance(val, ListNode) and val.is_safe()
-        ):
-            continue
-        if isinstance(val, Node) or (isinstance(val, (list, tuple, dict)) and val):
-            return True
-    return False
-
-
 def walk_tree(
     node: VALID_NODE_CHILD_TYPES | dict[str, VALID_NODE_CHILD_TYPES],
     node_name: str = "root",
@@ -252,9 +241,9 @@ def walk_tree(
         more, but its children are not visited again.
 
     _visited: set of int or None (default=None)
-        The ids of non-empty nodes whose subtrees have already been visited
-        during this walk. Subsequent occurrences are shown once as a shared
-        reference without visiting their children again.
+        The ids of nodes whose children produced at least one row earlier in
+        this walk. Subsequent occurrences are shown once as a shared reference
+        without visiting their children again.
 
     Yields
     ------
@@ -336,16 +325,19 @@ def walk_tree(
     if isinstance(node, SKIPPED_TYPES) or is_circular or is_shared:
         return
 
-    if _has_visitable_children(node):
-        _visited.add(id(node))
-
-    yield from walk_tree(
+    had_children = False
+    for child_info in walk_tree(
         node.children,
         node_name=node_name,
         level=level + 1,
         _ancestors=_ancestors | {id(node)},
         _visited=_visited,
-    )
+    ):
+        had_children = True
+        yield child_info
+
+    if had_children:
+        _visited.add(id(node))
 
 
 def visualize(
@@ -360,7 +352,10 @@ def visualize(
 
     Shows the schema of a skops file as a tree view. In particular, highlights
     untrusted nodes. A node is considered untrusted if at least one of its child
-    nodes is untrusted.
+    nodes is untrusted. Repeated occurrences of a shared object with visible
+    children (or of an object that references itself) are marked with
+    ``(shared reference)`` (or ``(circular reference)``) without expanding their
+    children again.
 
     Visualizing the tree using the default visualization function requires the
     ``rich`` library, which can be installed as:

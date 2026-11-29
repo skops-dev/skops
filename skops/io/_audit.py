@@ -13,11 +13,26 @@ NODE_TYPE_MAPPING: dict[tuple[str, int], Type[Node]] = {}
 
 
 class _UnsafeWalkState(threading.local):
-    depth: int = 0
-    min_loop: int = 0
+    target_id: int | None = None
+    shallow_children: list[Node] | None = None
 
 
 _unsafe_walk_state = _UnsafeWalkState()
+
+
+def _step_unsafe(node: Node) -> tuple[set[str], list[Node]]:
+    """Return ``node``'s own unsafe types and its direct child ``Node``s."""
+    children: list[Node] = []
+    _unsafe_walk_state.target_id = id(node)
+    _unsafe_walk_state.shallow_children = children
+    try:
+        local_unsafe = node.get_unsafe_set()
+    finally:
+        _unsafe_walk_state.target_id = None
+        _unsafe_walk_state.shallow_children = None
+    return local_unsafe, children
+
+
 VALID_NODE_CHILD_TYPES = Union[
     "Node", list["Node"], dict[str, "Node"], Type, str, io.BytesIO, None
 ]
@@ -150,9 +165,7 @@ class Node:
         memoize: bool = True,
     ) -> None:
         self.class_name, self.module_name = state["__class__"], state["__module__"]
-        self._is_safe = None
-        self._unsafe_set: set[str] | None = None
-        self._computing_depth: int | None = None
+        self._is_safe: bool | None = None
         # the constructed object can be anything, hence ``Any``
         self._constructed: Any = UNINITIALIZED
         # set while ``_construct`` runs, see ``construct``
@@ -248,8 +261,47 @@ class Node:
         # if trusted is set to True, we don't do any safety checks.
         if self.trusted is True:
             return True
+        if self._is_safe is not None:
+            return self._is_safe
 
-        return len(self.get_unsafe_set()) == 0
+        stack: list[Node] = [self]
+        seen: dict[int, Node] = {id(self): self}
+        parents: dict[int, list[Node]] = {}
+        unsafe_stack: list[Node] = []
+
+        while stack:
+            curr = stack.pop()
+            local_unsafe, children = _step_unsafe(curr)
+            curr_unsafe = bool(local_unsafe)
+            for child in children:
+                if child.trusted is True or child._is_safe is True:
+                    continue
+                if child._is_safe is False:
+                    curr_unsafe = True
+                    continue
+                parents.setdefault(id(child), []).append(curr)
+                child_id = id(child)
+                if child_id not in seen:
+                    seen[child_id] = child
+                    stack.append(child)
+            if curr_unsafe:
+                unsafe_stack.append(curr)
+
+        unsafe_ids: set[int] = {id(u) for u in unsafe_stack}
+        while unsafe_stack:
+            curr = unsafe_stack.pop()
+            curr._is_safe = False
+            for parent in parents.get(id(curr), ()):
+                parent_id = id(parent)
+                if parent_id not in unsafe_ids:
+                    unsafe_ids.add(parent_id)
+                    unsafe_stack.append(parent)
+
+        for node_id, node_obj in seen.items():
+            if node_id not in unsafe_ids:
+                node_obj._is_safe = True
+
+        return bool(self._is_safe)
 
     def get_unsafe_set(self) -> set[str]:
         """Get the set of unsafe types.
@@ -262,74 +314,62 @@ class Node:
         unsafe_set : set
             A set of unsafe types.
         """
-        if self._unsafe_set is not None:
-            return set(self._unsafe_set)
+        shallow_children = (
+            _unsafe_walk_state.shallow_children
+            if _unsafe_walk_state.target_id == id(self)
+            else None
+        )
+        _unsafe_walk_state.target_id = None
+        if shallow_children is None:
+            res: set[str] = set()
+            visited: set[int] = {id(self)}
+            stack: list[Node] = [self]
+            while stack:
+                local_unsafe, children = _step_unsafe(stack.pop())
+                res.update(local_unsafe)
+                for child_node in children:
+                    child_id = id(child_node)
+                    if child_id not in visited:
+                        visited.add(child_id)
+                        stack.append(child_node)
+            return res
 
-        if self._computing_depth is not None:
-            # this means we're already computing this node's unsafe set, so we
-            # record the ancestor depth we looped back to and return an empty
-            # set to let the parent computation continue without infinite recursion.
-            _unsafe_walk_state.min_loop = min(
-                _unsafe_walk_state.min_loop, self._computing_depth
-            )
-            return set()
+        res = set()
+        if not self.is_self_safe():
+            res.add(self.module_name + "." + self.class_name)
 
-        depth = _unsafe_walk_state.depth
-        saved_min_loop = _unsafe_walk_state.min_loop
-        _unsafe_walk_state.depth = depth + 1
-        _unsafe_walk_state.min_loop = depth
-        try:
-            with temp_setattr(self, _computing_depth=depth):
-                res = set()
-                if not self.is_self_safe():
-                    res.add(self.module_name + "." + self.class_name)
+        for child in self.children.values():
+            if child is None:
+                continue
 
-                for child in self.children.values():
-                    if child is None:
-                        continue
-
-                    # Get the safety set based on the type of the child. In most cases
-                    # other than ListNode and DictNode, children are all of type Node.
-                    if isinstance(child, list):
-                        # iterate through the list
-                        for value in child:
-                            res.update(value.get_unsafe_set())
-                    elif isinstance(child, dict):
-                        # iterate through the values of the dict only
-                        # TODO: should we check the types of the keys?
-                        for value in child.values():
-                            res.update(value.get_unsafe_set())
-                    elif isinstance(child, Node):
-                        # delegate to the child Node
-                        res.update(child.get_unsafe_set())
-                    elif type(child) is type:
-                        # the if condition bellow is not merged with the previous
-                        # one because if the above condition is True, the following
-                        # conditions about BytesIO, etc should be ignored.
-                        if not check_type(
-                            get_module(child), child.__name__, self.trusted
-                        ):
-                            # if the child is a type, we check its safety
-                            res.add(get_module(child) + "." + child.__name__)
-                    elif isinstance(child, (io.BytesIO, str)):
-                        # We trust BytesIO objects, which are read by other
-                        # libraries such as numpy, scipy. We trust str but have to
-                        # be careful that anything with str is dealt with
-                        # appropriately.
-                        continue
-                    else:
-                        raise ValueError(
-                            f"Cannot determine the safety of type {type(child)}. Please"
-                            " open an issue at https://github.com/skops-dev/skops/issues"
-                            " for us to fix the issue."
-                        )
-
-            my_min_loop = _unsafe_walk_state.min_loop
-            if my_min_loop >= depth:
-                self._unsafe_set = set(res)
-            _unsafe_walk_state.min_loop = min(saved_min_loop, my_min_loop)
-        finally:
-            _unsafe_walk_state.depth = depth
+            # Get the safety set based on the type of the child. In most cases
+            # other than ListNode and DictNode, children are all of type Node.
+            if isinstance(child, list):
+                shallow_children.extend(child)
+            elif isinstance(child, dict):
+                # TODO: should we check the types of the keys?
+                shallow_children.extend(child.values())
+            elif isinstance(child, Node):
+                shallow_children.append(child)
+            elif type(child) is type:
+                # the if condition bellow is not merged with the previous
+                # one because if the above condition is True, the following
+                # conditions about BytesIO, etc should be ignored.
+                if not check_type(get_module(child), child.__name__, self.trusted):
+                    # if the child is a type, we check its safety
+                    res.add(get_module(child) + "." + child.__name__)
+            elif isinstance(child, (io.BytesIO, str)):
+                # We trust BytesIO objects, which are read by other
+                # libraries such as numpy, scipy. We trust str but have to
+                # be careful that anything with str is dealt with
+                # appropriately.
+                continue
+            else:
+                raise ValueError(
+                    f"Cannot determine the safety of type {type(child)}. Please"
+                    " open an issue at https://github.com/skops-dev/skops/issues"
+                    " for us to fix the issue."
+                )
 
         return res
 

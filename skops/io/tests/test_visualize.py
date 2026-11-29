@@ -357,12 +357,12 @@ def test_visualize_circular_reference(capsys):
 
 
 def test_visualize_shared_reference(capsys):
-    # A non-empty container referenced more than once is expanded on its first
-    # occurrence and marked as a shared reference on subsequent ones without
-    # re-visiting its subtree.
+    # A shared container whose children produce visible rows is expanded on its
+    # first occurrence and marked as a shared reference on subsequent ones; a
+    # shared dict whose only children are hidden ("key_types") produces no child
+    # rows and is therefore not marked as a shared reference.
     shared = [1, 2]
-    obj = [shared, shared]
-    sio.visualize(sio.dumps(obj))
+    sio.visualize(sio.dumps([shared, shared]))
 
     expected = [
         "root: builtins.list",
@@ -373,3 +373,14 @@ def test_visualize_shared_reference(capsys):
     ]
     stdout, _ = capsys.readouterr()
     assert stdout.strip() == "\n".join(expected)
+
+    hidden_only = {"key_types": [1, 2]}
+    sio.visualize(sio.dumps([hidden_only, hidden_only]))
+
+    expected_hidden = [
+        "root: builtins.list",
+        "├── content: builtins.dict",
+        "└── content: builtins.dict",
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected_hidden)
