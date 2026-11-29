@@ -11,7 +11,7 @@ dtype, so that no type inference happens on load:
 - a :class:`~pandas.Series` as its values, index and name,
 - a :class:`~pandas.DataFrame` as its columns, index and one array per column,
 - extension arrays as the numpy arrays or scalars they are made of, plus their
-  dtype; the numeric and boolean extension dtypes as their name, and the
+  dtype; the numeric and boolean extension dtypes by their class alone, and the
   string, categorical and time zone aware datetime dtypes as their parts,
 - a :class:`~pandas.Timestamp` or :class:`~pandas.Timedelta` as the numpy
   scalar of its value, plus the zone of an aware Timestamp, and ``pandas.NA``
@@ -362,8 +362,8 @@ def _offset(parts: Any) -> Any:
         ) from err
 
 
-def _offset_parts(freq: Any) -> str | None:
-    """An offset as JSON of its class in ``pandas.offsets`` and its arguments.
+def _offset_parts(freq: Any) -> dict[str, Any] | None:
+    """An offset as its class in ``pandas.offsets`` and its arguments.
 
     Offsets are stored like this rather than by their alias, which changed
     between pandas versions: pandas 2.0 calls the month end "M", the hour "H"
@@ -387,10 +387,10 @@ def _offset_parts(freq: Any) -> str | None:
         rebuilt = _offset(json.loads(json.dumps(parts)))
     except (TypeError, ValueError):
         return None
-    return json.dumps(parts) if rebuilt == freq else None
+    return parts if rebuilt == freq else None
 
 
-def _freq(obj: Any) -> str | None:
+def _freq(obj: Any) -> dict[str, Any] | None:
     # The freq of a DatetimeIndex or TimedeltaIndex, see ``_offset_parts``.
     import pandas as pd
 
@@ -652,29 +652,14 @@ def extension_array_get_state(obj: Any, save_context: SaveContext) -> dict[str, 
 
 
 def extension_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    # Extension dtypes are rebuilt from their string form, e.g. "Int64", except
-    # those whose name does not hold all of their state or changed between
-    # versions, or whose parser consults pandas' registry of extension dtypes
-    # or the file system, which are stored as parts below.
+    # The numeric and boolean extension dtypes have no state: their class is
+    # all there is to store. The others are stored as parts below, and any
+    # other one is not supported.
     import pandas as pd
 
     if isinstance(obj, pd.ArrowDtype):
         raise UnsupportedTypeException(_ARROW_UNSUPPORTED)
-    _supported_name(obj, "PandasExtensionDtypeNode")
-    name = str(obj)
-    try:
-        rebuilt = type(obj).construct_from_string(name)
-    except TypeError:
-        rebuilt = None
-    if rebuilt != obj:
-        # e.g. a dtype whose name another dtype claims, or whose name leaves
-        # out some of its state
-        raise UnsupportedTypeException(
-            f"The dtype {obj!r} cannot be rebuilt from its name {name!r}, so it"
-            " cannot be saved."
-        )
-    content = {"name": name}
-    return _pandas_state(obj, "PandasExtensionDtypeNode", content, save_context)
+    return _pandas_state(obj, "PandasExtensionDtypeNode", {}, save_context)
 
 
 def string_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -830,7 +815,8 @@ class PandasIndexNode(_PandasNode):
     )
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"values": _VALUES_NODES, "name": None, "freq": (JsonNode,)}
+        # the freq is a dict of the offset's parts, see _offset_parts, or None
+        return {"values": _VALUES_NODES, "name": None, "freq": (DictNode, JsonNode)}
 
     def _build(self):
         import pandas as pd
@@ -849,14 +835,12 @@ class PandasIndexNode(_PandasNode):
         freq = content["freq"]
         if freq is None:
             return index
-        if not isinstance(index, (pd.DatetimeIndex, pd.TimedeltaIndex)) or not (
-            isinstance(freq, str)
-        ):
+        if not isinstance(index, (pd.DatetimeIndex, pd.TimedeltaIndex)):
             raise ValueError(
                 "Only a DatetimeIndex or a TimedeltaIndex has a freq. This is"
                 " probably due to a corrupted or a malicious file."
             )
-        offset = _offset(json.loads(freq))
+        offset = _offset(freq)
         try:
             # raises a ValueError if the values do not conform to the freq
             return type(index)(index, freq=offset)
@@ -1205,7 +1189,7 @@ class PandasExtensionArrayNode(_PandasNode):
 
 
 class PandasExtensionDtypeNode(_PandasNode):
-    # The dtypes that are rebuilt from their string form.
+    # The dtypes without state, built from their class alone.
     _classes = (
         "Int8Dtype",
         "Int16Dtype",
@@ -1221,21 +1205,15 @@ class PandasExtensionDtypeNode(_PandasNode):
     )
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"name": (JsonNode,)}
+        return {}
 
     def _build(self):
         import pandas as pd
 
-        name = self._construct_content()["name"]
-        # The declared, trusted dtype class parses the name itself.
-        # ``pandas.api.types.pandas_dtype`` would look the name up in pandas'
-        # registry of extension dtypes instead, where any imported library can
-        # register one, and run that library's code for a name from the file.
-        # The parsers of the dtypes above compare the name with their own. The
-        # datetime dtype, whose parser consults the file system for the time
-        # zone, has a loader of its own; the interval and sparse dtypes, whose
-        # parsers consult the registry for their subtype, are not supported.
-        return getattr(pd, self.class_name).construct_from_string(name)
+        # No name is parsed: pandas.api.types.pandas_dtype would look a name up
+        # in pandas' registry of extension dtypes, where any imported library
+        # can register a dtype whose parser would then run.
+        return getattr(pd, self.class_name)()
 
 
 class PandasStringDtypeNode(_PandasNode):

@@ -279,10 +279,18 @@ def test_index_freq_is_validated(freq, match):
     dumped = dumps(pd.date_range("2024-01-01", periods=3, freq="D"))
 
     def edit(schema):
-        schema["content"]["freq"]["content"] = json.dumps(json.dumps(freq))
+        schema["content"]["freq"] = _state_of(freq)
 
     with pytest.raises(ValueError, match=match):
         _loads(_with_edited_schema(dumped, edit))
+
+
+def _state_of(obj):
+    # the state of ``obj`` as a file holds it, to put in a crafted file
+    with ZipFile(io.BytesIO(dumps(obj))) as zip_file:
+        state = json.loads(zip_file.read("schema.json"))
+    del state["protocol"], state["_skops_version"]
+    return state
 
 
 def test_freq_only_on_datetime_like_indexes():
@@ -290,10 +298,7 @@ def test_freq_only_on_datetime_like_indexes():
 
     def edit(schema):
         parts = {"name": "Day", "n": 1, "normalize": False, "kwds": {}}
-        freq = schema["content"]["freq"]
-        freq["content"] = json.dumps(json.dumps(parts))
-        # the name is None too, and shares the node of the same object
-        freq["__id__"] = -1
+        schema["content"]["freq"] = _state_of(parts)
 
     with pytest.raises(ValueError, match="Only a DatetimeIndex"):
         _loads(_with_edited_schema(dumped, edit))
@@ -387,19 +392,6 @@ def _with_edited_schema(dumped, edit):
     return buffer.getvalue()
 
 
-def test_dtype_node_only_builds_the_declared_class():
-    # the name in the file is parsed by the declared dtype class, which the
-    # user trusts, and not looked up in pandas' registry of extension dtypes,
-    # where it could name the dtype of another library, whose code would run
-    dumped = dumps(pd.Int64Dtype())
-
-    def edit(schema):
-        schema["content"]["name"]["content"] = json.dumps("period[M]")
-
-    with pytest.raises(TypeError, match="Cannot construct"):
-        loads(_with_edited_schema(dumped, edit), trusted=["pandas.Int64Dtype"])
-
-
 @pytest.mark.parametrize(
     "module, class_name",
     [
@@ -425,9 +417,6 @@ def test_dtype_node_refuses_other_classes(module, class_name):
 
     def edit(schema):
         schema["__module__"], schema["__class__"] = module, class_name
-        schema["content"]["name"]["content"] = json.dumps(
-            "datetime64[ns, dateutil//etc/localtime]"
-        )
 
     imported = set(sys.modules)
     with pytest.raises(
@@ -1026,18 +1015,6 @@ def test_file_uses_public_type_names():
     assert (index["__module__"], index["__class__"]) == ("pandas", "Index")
 
 
-def test_dtype_not_rebuildable_from_its_name_is_unsupported(monkeypatch):
-    # A dtype stored by its name is refused when saving, rather than failing
-    # or changing when loading, if its name does not rebuild it: a guard for
-    # future pandas versions. ArrowDtype(pyarrow.string()) is such a dtype, a
-    # name "string[pyarrow]" that pandas reserves for its StringDtype.
-    monkeypatch.setattr(
-        pd.Int64Dtype, "construct_from_string", classmethod(lambda cls, name: None)
-    )
-    with pytest.raises(UnsupportedTypeException, match="cannot be rebuilt"):
-        dumps(pd.Int64Dtype())
-
-
 def test_renamed_classes_match_pandas_version():
     # each rename is a fact about pandas: before the version that introduced
     # the new name only the old one exists, from then on the new one does
@@ -1325,6 +1302,12 @@ def assert_same_data(expected, actual):
         if isinstance(expected, (pd.DatetimeIndex, pd.TimedeltaIndex)):
             assert expected.freq == actual.freq
         np.testing.assert_array_equal(_as_objects(expected), _as_objects(actual))
+    elif isinstance(expected, pd.DatetimeTZDtype):
+        # The zone of the version that wrote the file: pandas 3 makes zoneinfo
+        # zones from names, which pandas 2 builds as pytz and does not
+        # consider equal. The same zone, by its name.
+        assert expected.unit == actual.unit
+        assert str(expected.tz) == str(actual.tz)
     elif isinstance(expected, pd.CategoricalDtype):
         # the categories keep the string dtype of the version that wrote them
         assert expected.ordered == actual.ordered
@@ -1705,3 +1688,27 @@ def test_dateutil_zones_are_unsupported():
     zone = dateutil_tz.gettz("Europe/Berlin")
     with pytest.raises(UnsupportedTypeException, match="dateutil"):
         dumps(pd.date_range("2024-01-01", periods=2, tz=zone))
+
+
+def test_dtype_without_state_holds_no_entries():
+    # the numeric and boolean dtypes are stored by their class alone: there is
+    # no name for pandas to parse
+    dumped = dumps(pd.Int64Dtype())
+    with ZipFile(io.BytesIO(dumped)) as zip_file:
+        schema = json.loads(zip_file.read("schema.json"))
+    assert schema["content"] == {}
+
+    def edit(schema):
+        schema["content"] = {"name": _state_of("period[M]")}
+
+    with pytest.raises(ValueError, match="Expected the entries"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+def test_freq_is_stored_as_a_dict():
+    # readable in the file and in visualize, rather than JSON inside JSON
+    dumped = dumps(pd.date_range("2024-01-01", periods=2, freq="W-SUN"))
+    with ZipFile(io.BytesIO(dumped)) as zip_file:
+        freq = json.loads(zip_file.read("schema.json"))["content"]["freq"]
+    assert freq["__loader__"] == "DictNode"
+    assert set(freq["content"]) == {"name", "n", "normalize", "kwds"}
