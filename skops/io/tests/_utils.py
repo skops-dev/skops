@@ -133,6 +133,8 @@ def _assert_pandas_equal(val1, val2, path=""):
     if isinstance(val1, pd.DataFrame):
         pd.testing.assert_frame_equal(val1, val2, obj=path or "df")
         _assert_pandas_equal(val1.index, val2.index, path=f"{path}.index")
+        # assert_frame_equal compares the type of the columns loosely
+        _assert_pandas_equal(val1.columns, val2.columns, path=f"{path}.columns")
     elif isinstance(val1, pd.Series):
         pd.testing.assert_series_equal(val1, val2, obj=path or "Series")
         _assert_pandas_equal(val1.index, val2.index, path=f"{path}.index")

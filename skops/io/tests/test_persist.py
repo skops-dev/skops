@@ -2254,3 +2254,24 @@ def test_dict_keys_of_other_types_are_unsupported():
     # numpy scalar keys are among the supported ones
     loaded = loads(dumps({np.int64(3): "x", np.float64(0.5): "y"}))
     assert loaded == {3: "x", 0.5: "y"}
+
+
+def test_pandas_file_is_audited_without_pandas(pandas_not_installed_after_dump):
+    # Auditing only reads names: a file holding pandas objects can be
+    # inspected where pandas is not installed. Constructing it needs pandas.
+    dumped, pandas_names = pandas_not_installed_after_dump
+    untrusted = get_untrusted_types(data=dumped)
+    assert set(pandas_names) <= set(untrusted)
+    visualize(dumped)
+    with pytest.raises(ImportError):
+        loads(dumped, trusted=untrusted)
+
+
+@pytest.fixture
+def pandas_not_installed_after_dump(request):
+    # dumped while pandas is importable, then audited while it is not
+    pytest.importorskip("pandas")
+    dumped = dumps(PandasEncoder().fit(None))
+    names = ["pandas.Series", "pandas.Index", "pandas.StringDtype"]
+    request.getfixturevalue("pandas_not_installed")
+    return dumped, names

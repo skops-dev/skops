@@ -11,7 +11,8 @@ dtype, so that no type inference happens on load:
 - a :class:`~pandas.Series` as its values, index and name,
 - a :class:`~pandas.DataFrame` as its columns, index and one array per column,
 - extension arrays as the numpy arrays or scalars they are made of, plus their
-  dtype, and extension dtypes as their string representation,
+  dtype; the numeric and boolean extension dtypes as their name, and the
+  string, categorical and time zone aware datetime dtypes as their parts,
 - a :class:`~pandas.Timestamp` or :class:`~pandas.Timedelta` as the numpy
   scalar of its value, plus the zone of an aware Timestamp, and ``pandas.NA``
   and ``pandas.NaT`` by their names alone.
@@ -21,9 +22,9 @@ of scalars, and strings with their missing values as a single JSON list, see
 :class:`_Strings`.
 
 pandas is optional and slow to import, so ``skops.io`` does not import it. The
-``get_state`` handlers are registered on the first dump after the user has
-imported pandas, see :func:`register_if_imported`, and the nodes only import
-pandas when they construct an object.
+``get_state`` handlers are registered when the first pandas object is
+saved, see :func:`register_if_imported`, and the nodes only import pandas when
+they construct an object.
 
 Not preserved: the ``freq`` of datetime-like arrays outside an index; an
 index keeps it, unless it is an offset whose arguments are not JSON scalars,
@@ -34,9 +35,9 @@ when the loading environment has them, see :func:`_string_dtype`.
 Not supported: the pyarrow backed arrays and dtypes, those with an
 ``ArrowDtype``, whose names pyarrow parses; the string dtype with pyarrow
 storage is a string dtype, and supported as one. Not supported yet, to keep
-the first version small: the period, interval and sparse arrays and dtypes,
-and the plain ``NumpyExtensionArray`` around a numpy array. They are refused
-when saving, and can be added as their own nodes when needed.
+the first version small: the period, interval and sparse arrays, dtypes and
+indexes, and the plain ``NumpyExtensionArray`` around a numpy array. They are
+refused when saving, and can be added as their own nodes when needed.
 
 The pandas types are not trusted by default, since this support is new; a user
 passes :data:`PANDAS_TYPES`, the names of every pandas class the nodes build,

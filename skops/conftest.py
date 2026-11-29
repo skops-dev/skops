@@ -12,7 +12,7 @@ def pandas_not_installed():
     orig_import = builtins.__import__
 
     def mock_import(name, *args, **kwargs):
-        if name == "pandas":
+        if name.partition(".")[0] == "pandas":
             raise ImportError
         return orig_import(name, *args, **kwargs)
 

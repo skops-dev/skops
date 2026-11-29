@@ -251,8 +251,10 @@ Skops intends to support all of **scikit-learn**, that is, not only its
 estimators, but also other classes like cross validation splitters. Furthermore,
 most types from **numpy** and **scipy** should be supported, such as (sparse)
 arrays, dtypes, random generators, and ufuncs. **pandas** objects, that is
-``DataFrame``, ``Series``, every kind of ``Index``, the extension arrays and
-extension dtypes of pandas itself, and the scalars ``Timestamp``,
+``DataFrame``, ``Series``, the indexes ``Index``, ``RangeIndex``,
+``MultiIndex``, ``DatetimeIndex``, ``TimedeltaIndex`` and
+``CategoricalIndex``, the extension arrays and extension dtypes of pandas
+itself, and the scalars ``Timestamp``,
 ``Timedelta``, ``NA`` and ``NaT``, are supported as well with pandas 2.0 or
 later. They are stored as the arrays they are made of and rebuilt through the
 public pandas constructors, so that no pandas internals end up in the file,
@@ -281,13 +283,19 @@ The dtypes are kept, including the missing value of a string dtype,
 ``pandas.NA`` or ``NaN``, where the loading pandas version has them: strings
 with ``NaN`` as missing value load as object arrays on pandas 2.0, and on 2.1
 and 2.2 without pyarrow. The storage of a string dtype, python or pyarrow, is
-kept when pyarrow is installed. The ``freq`` of an index, and the ``attrs`` and
+kept when pyarrow is installed, except that pandas 2.1 and 2.2 have strings
+with ``NaN`` as missing value only with pyarrow storage. Time zones are kept,
+those of ``zoneinfo`` and of pytz, while those of dateutil cannot be saved. The
+``freq`` of an index, and the ``attrs`` and
 ``flags`` of a ``Series`` or ``DataFrame``, are kept too; an index whose
 ``freq`` is an offset with other arguments than numbers and strings, such as
 the holidays of a ``CustomBusinessDay``, cannot be saved. The pyarrow backed
 arrays and dtypes, those with an ``ArrowDtype``, are not supported yet, and
-neither are the period, interval and sparse arrays and dtypes, and the plain
-``NumpyExtensionArray``. The extension arrays and dtypes of other libraries
+neither are the period, interval and sparse arrays, dtypes and indexes, and the
+plain ``NumpyExtensionArray``. Files written by skops before 0.17 with pandas
+3, which saved pandas objects through their state, are refused as possibly
+malicious: load them with the skops version that wrote them and save the
+objects again. The extension arrays and dtypes of other libraries
 are saved through their state under their own class, as any other object.
 
 Apart from this core, we plan to support machine learning libraries commonly
