@@ -114,17 +114,19 @@ def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         "__loader__": "DictNode",
     }
 
-    key_types = get_state([type(key) for key in obj.keys()], save_context)
+    key_types = []
     content = {}
     for key, value in obj.items():
         if isinstance(value, property):
             continue
+        # one key type per saved entry; ``DictNode`` pairs them up on load
+        key_types.append(type(key))
         if np.isscalar(key) and hasattr(key, "item"):
             # convert numpy value to python object
             key = key.item()
         content[key] = get_state(value, save_context)
     res["content"] = content
-    res["key_types"] = key_types
+    res["key_types"] = get_state(key_types, save_context)
     attrs = _get_attrs_state(obj, save_context)
     if attrs is not None:
         res["attrs"] = attrs
@@ -143,10 +145,28 @@ class DictNode(Node):
         self.key_types = get_tree(
             state["key_types"], load_context, trusted=trusted, allowed_types=(ListNode,)
         )
+        # ``_construct`` calls each key type on its key, so the list has to hold
+        # nothing but types. Its entries are the nodes ``get_tree`` handed back,
+        # so this also covers an entry aliased to another node through ``__id__``.
+        for key_type in self.key_types.content:
+            if not isinstance(key_type, TypeNode):
+                raise ValueError(
+                    "Expected a list of TypeNode as the key types of a dict, got "
+                    f"{type(key_type).__name__}. This is probably due to a corrupted "
+                    "or a malicious file."
+                )
         self.content = {
             key: get_tree(value, load_context, trusted=trusted)
             for key, value in state["content"].items()
         }
+        # ``_construct`` pairs the two up with ``zip``, which would silently
+        # drop entries or types if their numbers differ.
+        if len(self.key_types.content) != len(self.content):
+            raise ValueError(
+                "Expected one key type per entry of the dict, got "
+                f"{len(self.key_types.content)} key types for {len(self.content)} "
+                "entries. This is probably due to a corrupted or a malicious file."
+            )
         self.children = {"key_types": self.key_types, "content": self.content}
         # the instance attributes of a subclass, see ``_get_attrs_state``
         self.attrs = _get_attrs_tree(state, load_context, trusted)

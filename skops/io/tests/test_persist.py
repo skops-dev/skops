@@ -1573,6 +1573,15 @@ def test_dictionary(cls):
     assert type(obj) is cls
 
 
+def test_dictionary_with_property_value():
+    # A ``property`` value is not saved, and the type of its key has to be
+    # dropped with it, otherwise the remaining key types are paired with the
+    # wrong keys on load, here giving the str key "1" instead of the int 1.
+    obj = {"skipped": property(), 1: 5}
+    loaded_obj = loads(dumps(obj))
+    assert loaded_obj == {1: 5}
+
+
 def test_datetime():
     obj = datetime.now()
     loaded_obj = loads(dumps(obj), trusted=[datetime])

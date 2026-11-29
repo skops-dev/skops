@@ -40,7 +40,13 @@ v0.17
   ``functools.partial`` are stored as a dict. A file that does not is refused
   with an error while it is read, before anything in it is audited or
   constructed, instead of failing with an unrelated error, or being accepted,
-  during construction. :pr:`547` by `Adrin Jalali`_.
+  during construction. The key types of a dict are likewise required to be a
+  list of types, one per entry, since each is called on its key when the dict
+  is built, in the current and in older protocols; a file with anything else
+  there is refused while it is read. Saving a dict that holds a ``property``
+  object as a value used to keep the key type of that skipped entry, which
+  paired the remaining key types with the wrong keys on load; it no longer
+  does. :pr:`547` and :pr:`NNN` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to
   detect a plain constructor call, but Cython extension types with a

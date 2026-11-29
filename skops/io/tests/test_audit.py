@@ -297,10 +297,14 @@ def test_random_generator_missing_name_is_rejected():
     from skops.io import loads
 
     data = dumps(np.random.default_rng(42))
-    # drop the bit generator name from the serialized state
+    # drop the bit generator name from the serialized state, together with
+    # its key type so that the dict is otherwise consistent
     src = ZipFile(io.BytesIO(data))
     schema = json.loads(src.read("schema.json"))
-    del schema["content"]["bit_generator"]["content"]["bit_generator"]
+    bit_generator_state = schema["content"]["bit_generator"]
+    index = list(bit_generator_state["content"]).index("bit_generator")
+    del bit_generator_state["content"]["bit_generator"]
+    del bit_generator_state["key_types"]["content"][index]
     buffer = io.BytesIO()
     with ZipFile(buffer, "w") as out:
         for name in src.namelist():
@@ -413,7 +417,7 @@ def test_construct_refuses_unresolvable_circular_reference():
         node.construct()
 
 
-def _replace_child(data: bytes, keys: list[str | int], new_state: dict) -> bytes:
+def _replace_child(data: bytes, keys: list[str | int], new_state: dict | list) -> bytes:
     """Return a copy of a skops dump with the node at ``keys`` replaced."""
     src = ZipFile(io.BytesIO(data))
     schema = json.loads(src.read("schema.json"))
@@ -672,4 +676,58 @@ def test_object_array_rows_sharing_a_list_are_rejected():
     }
     data = _replace_child(data, ["content", 1], alias)
     with pytest.raises(ValueError, match=OBJECT_ARRAY_SHAPE_MSG):
+        loads(data)
+
+
+def test_dict_key_type_of_unexpected_node_type_is_rejected():
+    # ``DictNode._construct`` calls each entry of the key-type list on its key,
+    # so the list has to hold nothing but types. The check above only makes
+    # sure that the list itself is a ListNode, which accepts any node as an
+    # entry.
+    data = _replace_child(dumps({"a": 1}), ["key_types", "content", 0], SLICE_STATE)
+    msg = "Expected a list of TypeNode as the key types of a dict, got SliceNode"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+def test_dict_key_type_aliased_to_earlier_node_is_rejected():
+    # The same through the memo: the entry claims to be a TypeNode, but its
+    # __id__ is that of the estimator loaded earlier, so get_tree hands back
+    # that ObjectNode, and that is what the check has to look at. The alias
+    # declares the estimator's own type, so it passes the check that an __id__
+    # is reused only for the same type, and the key-type check is what catches
+    # it.
+    data = dumps([LogisticRegression(), {"a": 1}])
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    estimator_state = schema["content"][0]
+    alias = {
+        "__class__": estimator_state["__class__"],
+        "__module__": estimator_state["__module__"],
+        "__loader__": "TypeNode",
+        "__id__": estimator_state["__id__"],
+    }
+    data = _replace_child(data, ["content", 1, "key_types", "content", 0], alias)
+    msg = "Expected a list of TypeNode as the key types of a dict, got ObjectNode"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+@pytest.mark.parametrize("n_key_types", [0, 2], ids=["too-few", "too-many"])
+def test_dict_key_type_count_mismatch_is_rejected(n_key_types):
+    # ``DictNode._construct`` pairs key types with entries through ``zip``,
+    # which silently truncates, so there has to be one key type per entry.
+    data = dumps({"a": 1})
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    key_type_state = schema["key_types"]["content"][0]
+    data = _replace_child(
+        data, ["key_types", "content"], [key_type_state] * n_key_types
+    )
+    msg = f"Expected one key type per entry of the dict, got {n_key_types} key types"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
         loads(data)

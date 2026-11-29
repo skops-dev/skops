@@ -117,10 +117,29 @@ class DictNode(_general.DictNode):
         self.key_types = get_tree(
             state["key_types"], load_context, trusted=trusted, allowed_types=(ListNode,)
         )
+        # ``_construct`` calls each key type on its key, so the list has to hold
+        # nothing but types, the same as the protocol 3 ``DictNode``. Its entries
+        # are the nodes ``get_tree`` handed back, so this also covers an entry
+        # aliased to another node through ``__id__``.
+        for key_type in self.key_types.content:
+            if not isinstance(key_type, _general.TypeNode):
+                raise ValueError(
+                    "Expected a list of TypeNode as the key types of a dict, got "
+                    f"{type(key_type).__name__}. This is probably due to a corrupted "
+                    "or a malicious file."
+                )
         self.content = {
             key: get_tree(value, load_context, trusted=trusted)
             for key, value in state["content"].items()
         }
+        # ``_construct`` pairs the two up with ``zip``, which would silently
+        # drop entries or types if their numbers differ.
+        if len(self.key_types.content) != len(self.content):
+            raise ValueError(
+                "Expected one key type per entry of the dict, got "
+                f"{len(self.key_types.content)} key types for {len(self.content)} "
+                "entries. This is probably due to a corrupted or a malicious file."
+            )
         self.children = {"key_types": self.key_types, "content": self.content}
 
     def _construct(self):
