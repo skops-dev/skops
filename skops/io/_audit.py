@@ -460,6 +460,9 @@ def get_tree(
         allowed = " or ".join(sorted(RESERVED_TYPE_LOADERS[type_name]))
         raise ValueError(
             f"{type_name} can only be loaded by {allowed}, not by {loader}. This"
-            " is probably due to a corrupted or a malicious file."
+            " is probably due to a corrupted or a malicious file, or to a file"
+            " written by skops before 0.17 with pandas 3, which saved pandas"
+            " objects this way: load it with the skops version that wrote it and"
+            " save the objects again with this one."
         )
     return node_cls(state, load_context, trusted=trusted)

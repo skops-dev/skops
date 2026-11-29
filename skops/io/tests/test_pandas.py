@@ -6,6 +6,7 @@ import datetime as dt
 import io
 import json
 import struct
+import subprocess
 import sys
 import warnings
 import zoneinfo
@@ -1583,3 +1584,87 @@ def test_unsupported_arrays_are_refused_before_conversion(monkeypatch):
     monkeypatch.setattr(type(array), "to_numpy", to_numpy)
     with pytest.raises(UnsupportedTypeException, match="not supported yet"):
         dumps(array)
+
+
+def test_pandas_classes_have_one_name():
+    # The class of a pandas object has the name the pandas loaders write, on
+    # every pandas version: a trusted class, a class saved as an object, and
+    # the instances in the same file all agree.
+    frame = pd.DataFrame({"a": [1]})
+    dumped = dumps({"frame": frame, "cls": pd.DataFrame, "cat": pd.Categorical})
+    untrusted = get_untrusted_types(data=dumped)
+    assert set(untrusted) <= set(PANDAS_TYPES), untrusted
+    loaded = loads(dumped, trusted=PANDAS_TYPES)
+    assert loaded["cls"] is pd.DataFrame and loaded["cat"] is pd.Categorical
+    assert loads(dumps(pd.DataFrame), trusted=[pd.DataFrame]) is pd.DataFrame
+
+
+def test_trusted_class_does_not_open_generic_loaders():
+    # A pandas class passed as trusted is matched by its public name, which
+    # only the pandas loaders may declare, so a file cannot reach the
+    # constructor through a generic loader under the private module's name.
+    dumped = dumps(pd.Interval(0, 1))
+
+    def edit(schema):
+        schema["__module__"] = get_type_name(pd.DatetimeTZDtype).rpartition(".")[0]
+        schema["__class__"] = "DatetimeTZDtype"
+        args = schema["content"]["content"]
+        args[0]["content"] = json.dumps("ns")
+        args[1]["content"] = json.dumps("UTC")
+        del args[2:]
+
+    with pytest.raises((ValueError, UntrustedTypesFoundException)):
+        loads(_with_edited_schema(dumped, edit), trusted=[pd.DatetimeTZDtype])
+
+
+def test_categorical_name_of_the_pandas_namespace_is_reserved():
+    # pandas 3 names Categorical pandas.Categorical; a generic loader must not
+    # build it from raw codes under that name
+    dumped = dumps(pd.Categorical(["a"]))
+
+    def edit(schema):
+        schema["__module__"] = "pandas"
+        schema["__loader__"] = "ObjectNode"
+
+    with pytest.raises(ValueError, match="before 0.17 with pandas 3"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+def test_bound_method_of_a_pandas_object_is_refused_when_saving():
+    # its owner is a pandas object, which only the pandas loaders build
+    with pytest.raises(UnsupportedTypeException, match="MethodNode"):
+        dumps(pd.DataFrame({"a": [1, 2]}).mean)
+
+
+def test_handlers_are_registered_when_pandas_is_imported_while_saving():
+    # pandas may be imported for the first time while an object is saved, in
+    # its __getstate__; its objects then still take the pandas loaders
+    code = """
+import sys
+
+class Block:
+    def find_spec(self, name, path=None, target=None):
+        if name.partition(".")[0] == "pandas":
+            raise ImportError("blocked")
+
+sys.meta_path.insert(0, Block())
+import skops.io as sio
+assert "pandas" not in sys.modules
+sys.meta_path.pop(0)
+
+class Holder:
+    def __getstate__(self):
+        import pandas as pd
+        return {"s": pd.Series([1, 2], index=[3, 4])}
+
+import io, json, zipfile
+data = sio.dumps(Holder())
+schema = json.loads(zipfile.ZipFile(io.BytesIO(data)).read("schema.json"))
+print(schema["content"]["content"]["s"]["__loader__"])
+"""
+    root = Path(__file__).parents[3]
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "PandasSeriesNode"

@@ -1410,3 +1410,6 @@ for (_loader, _), _node in NODE_TYPE_MAPPING.items():
         RESERVED_TYPE_LOADERS.setdefault(f"{_node._module}.{_class_name}", set()).add(
             _loader
         )
+# pandas also names Categorical by the pandas namespace, where pandas 3 defines
+# it; a file must not declare that name with a generic loader either.
+RESERVED_TYPE_LOADERS["pandas.Categorical"] = {"PandasCategoricalNode"}
