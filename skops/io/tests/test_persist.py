@@ -1573,6 +1573,16 @@ def test_dictionary(cls):
     assert type(obj) is cls
 
 
+@pytest.mark.parametrize("key_type", [bool, np.bool_], ids=["bool", "np.bool_"])
+def test_dictionary_bool_keys(key_type):
+    # bool keys are saved as the JSON keys "true" and "false", and
+    # bool("false") is True, so False keys used to be loaded as True
+    obj = {key_type(False): "no", key_type(True): "yes"}
+    loaded_obj = loads(dumps(obj))
+    assert loaded_obj == obj
+    assert all(type(key) is key_type for key in loaded_obj)
+
+
 def test_datetime():
     obj = datetime.now()
     loaded_obj = loads(dumps(obj), trusted=[datetime])
