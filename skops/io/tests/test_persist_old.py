@@ -462,6 +462,9 @@ def test_container_subclass_v2(
     "obj, get_state_func, old_node_cls",
     [
         pytest.param({"a": 1, "b": 2}, dict_get_state, DictNodeV2, id="dict"),
+        pytest.param(
+            {False: "no", True: "yes"}, dict_get_state, DictNodeV2, id="dict-bool-keys"
+        ),
         pytest.param([1, 2, 3], list_get_state, ListNodeV2, id="list"),
         pytest.param({1, 2, 3}, set_get_state, SetNodeV2, id="set"),
     ],
