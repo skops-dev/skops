@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from ._audit import Node, get_tree
+from ._audit import CachedNode, Node, get_tree
 from ._protocol import PROTOCOL
 from ._trusted_types import (
     CONTAINER_TYPE_NAMES,
@@ -32,6 +32,7 @@ from ._utils import (
     _import_obj,
     get_module,
     get_state,
+    get_type_name,
     gettype,
 )
 from .exceptions import UnsupportedTypeException
@@ -107,6 +108,32 @@ def _set_attrs(instance: Any, attrs: Node | None) -> None:
             setattr(instance, name, value)
 
 
+# The types a dict key may have. A key is stored as the string JSON makes of
+# it, next to its type, and ``DictNode`` rebuilds it by calling the type on
+# that string: the primitives and the numpy scalars rebuild a key from its
+# string, and nothing else is called on content from a file. Checked when
+# saving, so that skops never writes a dict it would refuse, and when loading.
+_KEY_TYPE_NAMES = frozenset(PRIMITIVE_TYPE_NAMES + NUMPY_DTYPE_TYPE_NAMES)
+
+
+def _check_key_types(key_types: Any) -> None:
+    # ``key_types`` is the ListNode of the key types of a dict, already read.
+    # Each item has to be a TypeNode naming one of ``_KEY_TYPE_NAMES``, or a
+    # reference to such a node: any other loader would hand the dict loader
+    # something else to call on the key.
+    items: list[Node] = key_types.content
+    for item in items:
+        if isinstance(item, CachedNode):
+            item = item.cached
+        name = f"{item.module_name}.{item.class_name}"
+        if not isinstance(item, TypeNode) or name not in _KEY_TYPE_NAMES:
+            raise ValueError(
+                f"A dict key of type {name} cannot be loaded: only the primitive"
+                " and numpy scalar types are. This is probably due to a corrupted"
+                " or a malicious file."
+            )
+
+
 def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     res = {
         "__class__": obj.__class__.__name__,
@@ -114,6 +141,12 @@ def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         "__loader__": "DictNode",
     }
 
+    for key in obj.keys():
+        if get_type_name(type(key)) not in _KEY_TYPE_NAMES:
+            raise UnsupportedTypeException(
+                f"Dicts with keys of type {get_type_name(type(key))} are not"
+                " supported: only the primitive and numpy scalar types are."
+            )
     key_types = get_state([type(key) for key in obj.keys()], save_context)
     content = {}
     for key, value in obj.items():
@@ -143,6 +176,7 @@ class DictNode(Node):
         self.key_types = get_tree(
             state["key_types"], load_context, trusted=trusted, allowed_types=(ListNode,)
         )
+        _check_key_types(self.key_types)
         self.content = {
             key: get_tree(value, load_context, trusted=trusted)
             for key, value in state["content"].items()
