@@ -4,6 +4,7 @@ import io
 import json
 import operator
 import pickle
+import sys
 import uuid
 import zoneinfo
 from collections import defaultdict
@@ -738,7 +739,31 @@ class MethodNode(Node):
 
     def _construct(self):
         loaded_obj = self.obj.construct()
+        # ``__init__`` compares declared types only, and a node can build an
+        # object of another type than the one it declares, e.g. an object
+        # ``NdArrayNode`` always builds an ndarray. So the built owner is checked
+        # against the declared class before ``getattr``. The classes are
+        # compared, not their names, since the module of a class can differ
+        # between the versions writing and reading the file. Nothing is imported
+        # here: building a genuine owner has imported its module already.
+        module = sys.modules.get(self.module_name)
+        owner_type = type(loaded_obj)
+        if module is None or owner_type is not getattr(module, self.class_name, None):
+            raise ValueError(
+                f"Expected object of type {self.module_name}.{self.class_name}, got"
+                f" {get_module(owner_type)}.{owner_type.__name__}. This is probably"
+                " due to a corrupted or a malicious file."
+            )
         method = getattr(loaded_obj, self.func)
+        # Any attribute can be named in the file, e.g. the owner's class or one
+        # of its instance attributes, but only a method bound to the owner is
+        # what ``method_get_state`` saves.
+        if not (isinstance(method, MethodType) and method.__self__ is loaded_obj):
+            raise ValueError(
+                f"Expected {self.module_name}.{self.class_name}.{self.func} to be a"
+                " method bound to the loaded object. This is probably due to a"
+                " corrupted or a malicious file."
+            )
         return method
 
 
