@@ -19,6 +19,7 @@ from skops.io._general import (
     ListNode,
     OperatorFuncNode,
     SetNode,
+    SliceNode,
     dict_get_state,
     list_get_state,
     operator_func_get_state,
@@ -372,6 +373,82 @@ def test_operator_func_v2(save_context, func, arg, protocol):
     assert get_untrusted_types(data=downgraded) == [type_name]
     loaded = loads(downgraded, trusted=[type_name])
     assert loaded(arg) == func(arg)
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        operator.attrgetter("real"),
+        operator.itemgetter(1),
+        operator.methodcaller("replace", "a", "b"),
+    ],
+    ids=["attrgetter", "itemgetter", "methodcaller"],
+)
+@pytest.mark.parametrize("protocol", [0, 1, 2])
+def test_operator_func_v2_wrong_child_type_is_rejected(monkeypatch, func, protocol):
+    # As for the current node (see test_audit.py), the positional arguments in
+    # "attrs" have to be stored as a TupleNode, and a file claiming an older
+    # protocol with any other node there is refused before building that child.
+    def unreachable_init(self, *args, **kwargs):
+        raise AssertionError("SliceNode.__init__ should not be reached")
+
+    monkeypatch.setattr(SliceNode, "__init__", unreachable_init)
+
+    type_name = f"operator.{type(func).__name__}"
+    bad_state = {
+        "__class__": type(func).__name__,
+        "__module__": "operator",
+        "__loader__": "OperatorFuncNode",
+        "attrs": {
+            "__class__": "slice",
+            "__module__": "builtins",
+            "__loader__": "SliceNode",
+            "content": {"start": None, "stop": None, "step": None},
+        },
+    }
+    broken = downgrade_state(
+        data=dumps(func),
+        keys=None,
+        old_state=bad_state,
+        protocol=protocol,
+    )
+    msg = "Expected a node of type TupleNode, got SliceNode"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=broken)
+    with pytest.raises(ValueError, match=msg):
+        loads(broken, trusted=[type_name])
+
+
+@pytest.mark.parametrize("protocol", [0, 1, 2])
+def test_operator_func_v2_aliased_wrong_child_type_is_rejected(protocol):
+    # ``get_tree`` also checks ``allowed_types`` when a child resolves to an
+    # earlier memoized node through ``__id__``; verify the protocol-2 reader
+    # refuses a non-TupleNode alias in ``attrs`` too.
+    dumped = dumps({"a": [1, 2], "b": operator.itemgetter(0)})
+    schema = json.loads(ZipFile(io.BytesIO(dumped)).read("schema.json"))
+    list_id = schema["content"]["a"]["__id__"]
+    bad_state = {
+        "__class__": "itemgetter",
+        "__module__": "operator",
+        "__loader__": "OperatorFuncNode",
+        "attrs": {
+            "__class__": "list",
+            "__module__": "builtins",
+            "__loader__": "ListNode",
+            "__id__": list_id,
+        },
+    }
+    broken = downgrade_state(
+        data=dumped,
+        keys=["content", "b"],
+        old_state=bad_state,
+        protocol=protocol,
+    )
+    msg = "Expected a node of type TupleNode, got ListNode"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=broken)
+    with pytest.raises(ValueError, match=msg):
+        loads(broken, trusted=["operator.itemgetter"])
 
 
 def test_operator_func_current_requires_kwargs(save_context):
