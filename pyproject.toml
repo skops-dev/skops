@@ -22,6 +22,7 @@ name = "skops"
 dynamic = ["version"]
 readme = "README.rst"
 description = "A set of tools, related to machine learning in production."
+license = "MIT"
 maintainers = [
     { name = "Adrin Jalali", email = "adrin.jalali@gmail.com" },
     { name= "Benjamin Bossan", email= "benjamin.bossan@gmail.com" },
@@ -30,7 +31,6 @@ requires-python = ">=3.9"
 classifiers = [
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "License :: OSI Approved",
     "Programming Language :: Python",
     "Topic :: Software Development",
     "Topic :: Scientific/Engineering",
