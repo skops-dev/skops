@@ -6,7 +6,7 @@ import sys
 import textwrap
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
@@ -1165,10 +1165,16 @@ class Card:
             title = f"{depth * '#'} {section.title}"
             yield title
 
-            yield section.format()
-
             if destination_path is not None and isinstance(section, PlotSection):
-                shutil.copy(section.path, destination_path)
+                source = Path(section.path)
+                target = destination_path / source.name
+                if not target.exists() or not source.samefile(target):
+                    shutil.copy(source, destination_path)
+                # Only the saved card should link to the copy. Keep the original
+                # path for rendering or saving the card elsewhere.
+                section = replace(section, path=target.name)
+
+            yield section.format()
 
             if section.subsections and not section.folded:
                 yield from self._generate_content(
