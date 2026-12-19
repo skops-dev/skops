@@ -918,6 +918,53 @@ def test_numpy_object_dtype_sequence_cells(shape, cell):
         np.testing.assert_array_equal(loaded[index], cell)
 
 
+@pytest.mark.parametrize(
+    "cell",
+    [
+        "hello",
+        42,
+        None,
+        {"a": 1},
+        b"raw",
+        [1, 2],
+        (1, 2),
+        np.array([1, 2]),
+        LogisticRegression(),
+    ],
+    ids=[
+        "str",
+        "int",
+        "none",
+        "dict",
+        "bytes",
+        "list",
+        "tuple",
+        "ndarray",
+        "estimator",
+    ],
+)
+def test_numpy_object_dtype_0d_array(cell):
+    # 0-D (scalar) object arrays return their element directly from ``tolist()``
+    # instead of a list, so saving and loading must preserve both the ``()``
+    # shape and the exact element value/type.
+    arr = np.empty((), dtype=object)
+    arr[()] = cell
+
+    dumped = dumps(arr)
+    untrusted = get_untrusted_types(data=dumped)
+    loaded = loads(dumped, trusted=untrusted)
+
+    assert loaded.shape == ()
+    assert loaded.dtype == object
+    assert type(loaded.item()) is type(cell)
+    if isinstance(cell, np.ndarray):
+        np.testing.assert_array_equal(loaded.item(), cell)
+    elif isinstance(cell, BaseEstimator):
+        assert_params_equal(loaded.item().get_params(), cell.get_params())
+    else:
+        assert loaded.item() == cell
+
+
 def test_metainfo():
     class MyEstimator(BaseEstimator):
         """Estimator with attributes of different supported types"""
