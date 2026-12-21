@@ -483,7 +483,8 @@ class FunctionNode(Node):
         self.children = {}
 
     def _construct(self):
-        return gettype(self.module_name, self.class_name)
+        # a function is not a class, which is all ``gettype`` returns
+        return _import_obj(self.module_name, self.class_name)
 
     def _get_function_name(self) -> str:
         return f"{self.module_name}.{self.class_name}"

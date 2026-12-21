@@ -317,7 +317,7 @@ def _tested_estimators(type_filter=None):
 def _tested_ufuncs():
     for full_name in SCIPY_UFUNC_TYPE_NAMES + NUMPY_UFUNC_TYPE_NAMES:
         module_name, _, ufunc_name = full_name.rpartition(".")
-        yield gettype(module_name=module_name, cls_or_func=ufunc_name)
+        yield getattr(importlib.import_module(module_name), ufunc_name)
 
 
 def _tested_types():
@@ -917,6 +917,35 @@ def test_numpy_object_dtype_sequence_cells(shape, cell):
     for index in np.ndindex(shape):
         assert type(loaded[index]) is type(cell)
         np.testing.assert_array_equal(loaded[index], cell)
+
+
+class NdArraySubclass(np.ndarray):
+    # takes an array as its only argument, as ``np.matrix`` does, which is how
+    # ``NdArrayNode`` calls the class of the array it loaded
+    def __new__(cls, values):
+        return np.asarray(values).view(cls)
+
+
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+@pytest.mark.parametrize(
+    "obj",
+    [
+        np.arange(4).reshape(2, 2).view(np.matrix),
+        NdArraySubclass([1, 2, 3]),
+        np.ma.MaskedArray([1, 2, 3], mask=[False, True, False]),
+        np.float64(1.5),
+    ],
+    ids=["matrix", "subclass", "MaskedArray", "scalar"],
+)
+def test_numpy_array_subclass(obj):
+    # ``NdArrayNode`` builds anything but a plain array by calling its class,
+    # which is looked up by the name saved in the file. A masked array has a
+    # node of its own, which builds it from its two arrays.
+    dumped = dumps(obj)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded) is type(obj)
+    assert loaded.dtype == obj.dtype
+    assert loaded.tolist() == obj.tolist()
 
 
 def test_metainfo():

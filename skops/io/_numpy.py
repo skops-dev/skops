@@ -356,8 +356,8 @@ class RandomGeneratorNode(Node):
         bit_generator_state = self.bit_generator_state.construct()
         bit_generator_name = bit_generator_state["bit_generator"]
         bit_generator_cls = gettype("numpy.random", bit_generator_name)
-        # Second line of defence, independent of the audit above. ``gettype`` is
-        # just ``getattr(numpy.random, name)``; retrieving the attribute is
+        # Second line of defence, independent of the audit above. ``gettype``
+        # returns any class of ``numpy.random``; retrieving the attribute is
         # harmless, but the next line *calls* it, and that is the only dangerous
         # step. So even if the audit was satisfied (for instance the user
         # explicitly trusted the name) we refuse to call anything that isn't an
