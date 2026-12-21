@@ -11,6 +11,20 @@ skops Changelog
 
 v0.17
 -----
+- Loading a NumPy scalar, or an array of an ``ndarray`` subclass, no longer
+  calls the class named in the file. The classes of the NumPy scalars are
+  trusted by default, and what such a call returns is up to the class: with
+  ``numpy.bytes_`` a file of a few hundred bytes made ``load`` allocate as
+  many bytes as an integer in it says. A scalar is now only read from a 0-d
+  array of the dtype of its class, or of a smaller one of the same kind, and
+  an array is loaded as a view of its class; any other file is refused with
+  a ``ValueError``. This also fixes loading arrays of subclasses with the
+  constructor of ``ndarray``, e.g. ``np.recarray``, which were loaded with
+  their values taken as a shape, or not at all. A subclass now has to support
+  ``ndarray.view``: its ``__new__`` and ``__init__`` are not called when it is
+  loaded, so attributes which ``__array_finalize__`` does not set are
+  missing, and a file of a subclass whose ``__array_finalize__`` does not
+  accept a plain array is no longer loaded. :pr:`NNN` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of

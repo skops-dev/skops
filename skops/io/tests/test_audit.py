@@ -661,6 +661,112 @@ def test_object_array_axis_after_empty_axis_is_not_allocated():
     assert loaded[0].dtype == object
 
 
+def _ndarray_file(
+    content: np.ndarray | bytes, module_name: str, class_name: str
+) -> bytes:
+    """Return the dump of an array, with the given class named for it.
+
+    ``content`` is the array, or the bytes to store in place of its npy file.
+    """
+    schema = json.loads(ZipFile(io.BytesIO(dumps(np.zeros(1)))).read("schema.json"))
+    schema.update({"__module__": module_name, "__class__": class_name})
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+        if isinstance(content, bytes):
+            zip_file.writestr(schema["file"], content)
+        else:
+            with zip_file.open(schema["file"], "w") as npy_file:
+                np.save(npy_file, content, allow_pickle=False)
+    return buffer.getvalue()
+
+
+NDARRAY_CLASS_MSG = "Cannot load a NumPy array"
+
+
+@pytest.mark.parametrize(
+    "class_name, array",
+    [
+        ("bytes_", np.array(10_000_000)),
+        ("void", np.array(10_000_000)),
+        ("object_", np.ndarray(10_000_000, dtype="S0")),
+        ("str_", np.array(10_000_000)),
+        ("float64", np.array(1)),
+        ("float32", np.array(1.5)),
+        ("float64", np.zeros(3)),
+    ],
+    ids=["bytes", "void", "object", "str", "other-kind", "larger", "not-0-d"],
+)
+def test_numpy_scalar_class_is_not_called_on_the_array(class_name, array):
+    # The classes of the NumPy scalars are trusted by default, and what they
+    # return when called is up to them: ``np.bytes_`` and ``np.void`` return as
+    # many bytes as an integer says, and ``np.object_`` an array of pointers
+    # for strings of no length, which take no space in the file. So the class
+    # is not called on the array of the file. A scalar is read from a 0-d array
+    # of the dtype of its class, and any other file is refused, without
+    # allocating more than the file holds.
+    data = _ndarray_file(array, "numpy", class_name)
+    assert len(data) < 1_000
+    assert get_untrusted_types(data=data) == []
+
+    def load():
+        with pytest.raises(ValueError, match=NDARRAY_CLASS_MSG):
+            loads(data)
+
+    load()  # imports and caches
+    assert _traced_peak(load) < 1_000_000
+
+
+@pytest.mark.parametrize(
+    "module_name, name",
+    [
+        (__name__, "CustomType"),
+        ("builtins", "len"),
+        ("numpy", "floating"),
+        ("numpy.ma", "MaskedArray"),
+    ],
+    ids=["class", "function", "abstract-scalar", "masked-array"],
+)
+def test_ndarray_class_which_is_no_array_or_scalar_class_is_refused(module_name, name):
+    # Nothing else the user trusts is called or viewed either. ``np.floating``
+    # is no class of a scalar, and a masked array has a node of its own.
+    data = _ndarray_file(np.array(1.5), module_name, name)
+    with pytest.raises(ValueError, match="corrupted or a malicious file"):
+        loads(data, trusted=[f"{module_name}.{name}"])
+
+
+@pytest.mark.parametrize("class_name", ["ndarray", "float64"])
+def test_ndarray_member_which_is_no_npy_file_is_refused(class_name):
+    # ``np.load`` opens a zip file as well, and returns an ``NpzFile`` for it
+    member = io.BytesIO()
+    np.savez(member, a=np.arange(3))
+    data = _ndarray_file(member.getvalue(), "numpy", class_name)
+    assert get_untrusted_types(data=data) == []
+    with pytest.raises(ValueError, match="magic string"):
+        loads(data)
+
+
+@pytest.mark.parametrize(
+    "class_name, array",
+    [
+        ("bytes_", np.array(b"abc")),
+        ("int64", np.array(2**40, dtype=">i8")),
+        ("longdouble", np.array(1.5, dtype="<f8")),
+        ("clongdouble", np.array(1.5 - 2j, dtype="<c16")),
+    ],
+    ids=["bytes", "big-endian", "double", "complex-double"],
+)
+def test_numpy_scalar_of_another_writer(class_name, array):
+    # ``dumps`` does not write these files on every machine: it saves
+    # ``np.bytes_`` as bytes, a scalar in the byte order of the machine, and a
+    # ``np.longdouble`` as a double only where the two are the same, as on
+    # Windows. They hold a scalar as a 0-d array which its class holds without
+    # loss all the same, so they are loaded.
+    loaded = loads(_ndarray_file(array, "numpy", class_name))
+    assert type(loaded) is getattr(np, class_name)
+    assert loaded == array[()]
+
+
 def test_object_array_rows_sharing_a_list_are_rejected():
     # ``get_tree`` hands back the node it already built for an ``__id__``, so a
     # file can make every row of an object array the very same list, and by

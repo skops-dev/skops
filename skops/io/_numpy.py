@@ -100,6 +100,11 @@ def _get_object_array_cells(
     return cells
 
 
+# The classes of the NumPy scalars, e.g. ``np.float64``, as opposed to the
+# classes they derive from, e.g. ``np.floating``, which have no dtype.
+_SCALAR_TYPES = tuple(set(np.sctypeDict.values()))
+
+
 class NdArrayNode(Node):
     # TODO: NdArrayNode is not only responsible for np.arrays
     #  but also for np.generics, thus the confusion with DTypeNode.
@@ -136,9 +141,10 @@ class NdArrayNode(Node):
     def _construct(self):
         # Dealing with a regular numpy array, where dtype != object
         if self.type == "numpy":
-            content = np.load(self.buffer, allow_pickle=False)
+            # ``np.load`` would also open a zip file, as an ``NpzFile``
+            content = np.lib.format.read_array(self.buffer, allow_pickle=False)
             if f"{self.module_name}.{self.class_name}" != "numpy.ndarray":
-                content = gettype(self.module_name, self.class_name)(content)
+                content = self._as_saved_class(content)
             return content
 
         if self.type == "json":
@@ -169,6 +175,49 @@ class NdArrayNode(Node):
             return content
 
         raise ValueError(f"Unknown type for a numpy object: {self.type}.")
+
+    def _as_saved_class(self, content: np.ndarray) -> Any:
+        """Return the array read from the file as the class the file names.
+
+        The class is an ndarray subclass, or the class of a NumPy scalar, which
+        is saved as a 0-d array. It is not called, since what a call returns is
+        up to the class: ``np.bytes_`` returns as many bytes as an integer
+        says, and an ndarray subclass takes the values as a shape. An array is
+        viewed as its class instead, and a scalar is read from a 0-d array of
+        the dtype of its class.
+        """
+        cls = gettype(self.module_name, self.class_name)
+        is_class = isinstance(cls, type)
+        # a masked array has a node of its own, and a view of one gets a mask
+        if (
+            is_class
+            and issubclass(cls, np.ndarray)
+            and not issubclass(cls, np.ma.MaskedArray)
+        ):
+            return content.view(cls)
+        if is_class and issubclass(cls, _SCALAR_TYPES) and content.ndim == 0:
+            scalar = content[()]
+            dtype = np.dtype(cls)
+            if (
+                dtype.kind in "iufc"
+                and content.dtype.kind == dtype.kind
+                and np.can_cast(content.dtype, dtype, "safe")
+            ):
+                # A number is not always saved with the dtype of its class:
+                # np.longlong shares the one of np.int64 on Linux, and
+                # np.longdouble is a double on Windows.
+                scalar = content.astype(dtype)[()]
+            if type(scalar) is cls:
+                return scalar
+            if issubclass(cls, type(scalar)):
+                # A subclass of a scalar class has no dtype of its own. The
+                # class it derives from creates it, as a copy of the scalar.
+                return type(scalar).__new__(cls, scalar)
+        raise ValueError(
+            f"Cannot load a NumPy array of dtype {content.dtype} and shape"
+            f" {content.shape} as {self.module_name}.{self.class_name}. This is"
+            " probably due to a corrupted or a malicious file."
+        )
 
 
 def maskedarray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
