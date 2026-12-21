@@ -17,7 +17,7 @@ v0.17
   array, or on the items of a list in a file of protocol 2 or older. Such a
   file is now refused with a ``ValueError``, and so is a file of an object
   whose class is not what its name refers to in its module, e.g. a class
-  replaced by the function a decorator returns. :pr:`NNN` by `Adrin Jalali`_.
+  replaced by the function a decorator returns. :pr:`581` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
