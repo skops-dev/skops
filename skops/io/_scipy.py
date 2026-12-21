@@ -172,7 +172,8 @@ class SparseMatrixNode(Node):
                         version = np.lib.format.read_magic(member)
                         if version == (1, 0):
                             header = np.lib.format.read_array_header_1_0(member)
-                        elif version == (2, 0):
+                        # 3.0 only differs from 2.0 in allowing UTF-8 field names
+                        elif version in ((2, 0), (3, 0)):
                             header = np.lib.format.read_array_header_2_0(member)
                         else:
                             raise ValueError(f"unsupported npy version {version}")

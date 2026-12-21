@@ -1741,6 +1741,74 @@ def test_sparse_matrix_stored_format_must_match_declared():
         loads(data, trusted=["scipy.sparse._csc.csc_array"])
 
 
+def _rewrite_sparse_schema(data: bytes, **changes) -> bytes:
+    def rewrite(files):
+        schema = json.loads(files["schema.json"])
+        schema.update(changes)
+        files["schema.json"] = json.dumps(schema).encode()
+
+    return _rewrite_zip(data, rewrite)
+
+
+def test_sparse_matrix_non_scipy_storage_type_is_rejected():
+    data = _rewrite_sparse_schema(dumps(sparse.csr_array(np.eye(2))), type="other")
+    with pytest.raises(TypeError, match="Cannot load object of type scipy.sparse"):
+        loads(data)
+
+
+def test_sparse_matrix_non_str_file_name_is_rejected():
+    data = _rewrite_sparse_schema(dumps(sparse.csr_array(np.eye(2))), file=["a.npz"])
+    with pytest.raises(ValueError, match=r"Expected a file name, got \['a.npz'\]"):
+        loads(data)
+
+
+def _sparse_dump_with_npy_version(version, magic=None) -> bytes:
+    """Dump a csr array with every npz member written in npy ``version``, then
+    optionally overwrite the members' magic version bytes."""
+
+    def rewrite_files(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        with np.load(io.BytesIO(files[name]), allow_pickle=False) as loaded:
+            arrays = dict(loaded)
+        buffer = io.BytesIO()
+        with ZipFile(buffer, "w") as npz:
+            for key, value in arrays.items():
+                member = io.BytesIO()
+                np.lib.format.write_array(member, value, version=version)
+                content = member.getvalue()
+                if magic is not None:
+                    content = content[:6] + bytes(magic) + content[8:]
+                npz.writestr(f"{key}.npy", content)
+        files[name] = buffer.getvalue()
+
+    return _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite_files)
+
+
+@pytest.mark.parametrize("version", [(1, 0), (2, 0), (3, 0)])
+def test_sparse_matrix_npy_versions_load(version):
+    y = loads(_sparse_dump_with_npy_version(version))
+    assert type(y) is sparse.csr_array
+    np.testing.assert_array_equal(y.toarray(), np.eye(2))
+
+
+def test_sparse_matrix_unsupported_npy_version_is_rejected():
+    data = _sparse_dump_with_npy_version((1, 0), magic=(4, 0))
+    with pytest.raises(ValueError, match=r"unsupported npy version \(4, 0\)"):
+        loads(data)
+
+
+def test_sparse_matrix_built_type_must_match_declared(monkeypatch):
+    # Safety net: ``_check_npz`` already prevents this for real files.
+    import skops.io._scipy
+
+    monkeypatch.setattr(
+        skops.io._scipy, "load_npz", lambda _: sparse.csc_array(np.eye(2))
+    )
+    msg = r"Expected object of type scipy\.sparse\..*csr_array, got .*csc_array"
+    with pytest.raises(ValueError, match=msg):
+        loads(dumps(sparse.csr_array(np.eye(2))))
+
+
 def _corrupt_indices(arrays):
     arrays["indices"] = arrays["indices"] + 10_000_000
 
