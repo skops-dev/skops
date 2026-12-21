@@ -36,8 +36,16 @@ def ndarray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         # allow_pickle=False, therefore we convert them to a list and
         # recursively call get_state on it.
         if obj.dtype == object:
-            obj_serialized = get_state(obj.tolist(), save_context)
-            res["content"] = obj_serialized["content"]
+            # For ndim >= 1, ``obj.tolist()`` is a nested Python list whose
+            # ``get_state`` is a ``ListNode`` with element states in
+            # ``["content"]``. For a 0-D object array (``shape == ()``),
+            # ``obj.tolist()`` returns the scalar element itself rather than a
+            # list, so serialize the single element inside a 1-element list.
+            if obj.ndim == 0:
+                res["content"] = [get_state(obj.item(), save_context)]
+            else:
+                obj_serialized = get_state(obj.tolist(), save_context)
+                res["content"] = obj_serialized["content"]
             res["type"] = "json"
             res["shape"] = get_state(obj.shape, save_context)
         else:
@@ -87,6 +95,9 @@ def _get_object_array_cells(
     """
     if not all(type(dim) is int and dim >= 0 for dim in shape):
         return None
+
+    if not shape:
+        return items if len(items) == 1 else None
 
     seen: set[int] = set()
     cells = [items]

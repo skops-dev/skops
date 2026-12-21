@@ -594,6 +594,9 @@ OBJECT_ARRAY_SHAPE_MSG = "which is not the shape of its saved items"
         ((2, 3), (0, 3)),
         ((0, 3), (1, 3)),
         ((0, 3), (0, -1)),
+        ((2,), ()),
+        ((0,), ()),
+        ((), (2,)),
     ],
     ids=[
         "more-items",
@@ -605,6 +608,9 @@ OBJECT_ARRAY_SHAPE_MSG = "which is not the shape of its saved items"
         "empty",
         "not-empty",
         "negative-axis-after-empty-axis",
+        "1d-as-0d",
+        "empty-as-0d",
+        "0d-as-1d",
     ],
 )
 def test_object_array_shape_not_matching_items_is_rejected(saved_shape, shape):
