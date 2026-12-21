@@ -60,6 +60,31 @@ for _svm_type in (
     )
 del _svm_type
 
+# Coordinate-descent linear models whose fit hands saved arrays to compiled
+# code without checking their shape. These keys must match
+# ``SKLEARN_UNTRUSTED_ESTIMATOR_TYPE_NAMES`` in ``_trusted_types.py``.
+_COEF = "a fitted coef_ (used by fit with warm_start=True)"
+_GRAM = "a precomputed Gram matrix (the precompute parameter)"
+for _cd_type, _cd_arrays in (
+    ("ElasticNet", f"{_COEF} and {_GRAM}"),
+    ("ElasticNetCV", _GRAM),
+    ("Lasso", f"{_COEF} and {_GRAM}"),
+    ("LassoCV", _GRAM),
+    ("MultiTaskElasticNet", _COEF),
+    ("MultiTaskLasso", _COEF),
+):
+    _cd_type = f"sklearn.linear_model._coordinate_descent.{_cd_type}"
+    UNTRUSTED_TYPE_REASONS[_cd_type] = (
+        f"{_cd_type} can store {_cd_arrays}, which scikit-learn's coordinate "
+        "descent solver indexes into without checking the shape against the "
+        "data. A malicious file can store a wrong shape: skops loads "
+        "the object successfully, but calling .fit() on it can then crash the "
+        "process or access out-of-bounds memory, even if .fit() first raises "
+        "an exception. If you created the file yourself or otherwise fully "
+        f'trust its source, you can load it with trusted=["{_cd_type}"].'
+    )
+del _COEF, _GRAM, _cd_type, _cd_arrays
+
 
 class UntrustedTypesFoundException(TypeError):
     """Raise when some untrusted objects are found in the file."""

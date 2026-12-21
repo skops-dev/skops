@@ -11,6 +11,18 @@ skops Changelog
 
 v0.17
 -----
+- The coordinate-descent linear models ``sklearn.linear_model.Lasso``,
+  ``ElasticNet``, ``LassoCV``, ``ElasticNetCV``, ``MultiTaskLasso`` and
+  ``MultiTaskElasticNet`` are no longer trusted by default: skops validates
+  that a loaded object is of a trusted type, but not the contents of its raw
+  state. scikit-learn's compiled solver indexes into the saved ``coef_`` (with
+  ``warm_start=True``) or a saved Gram matrix (the ``precompute`` parameter)
+  without checking its shape against the data. A crafted file stores one with
+  the wrong shape and loads successfully, and the next ``.fit()`` accesses
+  memory out of bounds, crashing the process. The raised
+  ``UntrustedTypesFoundException`` explains the risk, and files from a trusted
+  source still load by passing the reported types to ``trusted``.
+  :pr:`XXX` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of

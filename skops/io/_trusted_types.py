@@ -78,6 +78,37 @@ if not _sklearn_validates_libsvm_load(
         # defensive style of the internal-type imports above.
         pass
 
+# The coordinate-descent linear models are not trusted by default either.
+# ``fit`` hands the saved ``coef_`` (with ``warm_start=True``) or a saved Gram
+# matrix (``precompute``) to compiled code that indexes into them without
+# checking their shape against the data. A file can store them with the wrong
+# shape, and the next ``fit`` accesses memory out of bounds, crashing the
+# process. No scikit-learn version checks this yet, so there is no version to
+# gate on.
+try:
+    from sklearn.linear_model import (
+        ElasticNet,
+        ElasticNetCV,
+        Lasso,
+        LassoCV,
+        MultiTaskElasticNet,
+        MultiTaskLasso,
+    )
+
+    _SKLEARN_UNTRUSTED_TYPES.extend(
+        [
+            ElasticNet,
+            ElasticNetCV,
+            Lasso,
+            LassoCV,
+            MultiTaskElasticNet,
+            MultiTaskLasso,
+        ]
+    )
+except ImportError:  # pragma: no cover
+    # Present in every supported scikit-learn; mirrors the guard above.
+    pass
+
 SKLEARN_UNTRUSTED_ESTIMATOR_TYPE_NAMES = [
     get_type_name(t) for t in _SKLEARN_UNTRUSTED_TYPES
 ]
