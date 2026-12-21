@@ -37,10 +37,10 @@ class RandomGeneratorNode(Node):
         # file could have an arbitrary ``numpy.random`` attribute called on load.
         # See that class for the full explanation; we apply the same fix here so
         # old files are read just as safely.
-        self.bit_generator_name = self._get_bit_generator_name(
+        bit_generator_name = self._get_bit_generator_name(
             state["content"]["bit_generator"]
         )
-        if self.bit_generator_name is None:
+        if bit_generator_name is None:
             # Corrupted or tampered file: no name where we expect it, nothing to
             # build and nothing meaningful to review, so refuse it outright.
             raise ValueError(
@@ -48,6 +48,7 @@ class RandomGeneratorNode(Node):
                 "numpy.random.Generator state. This is probably due to a "
                 "corrupted or a malicious file."
             )
+        self.bit_generator_name = bit_generator_name
 
     @staticmethod
     def _get_bit_generator_name(bit_generator_state: dict[str, Any]) -> str | None:
@@ -68,7 +69,8 @@ class RandomGeneratorNode(Node):
     def _construct(self):
         # first restore the state of the bit generator
         bit_generator_state = self.bit_generator_state.construct()
-        bit_generator_name = bit_generator_state["bit_generator"]
+        # the name which was audited, as in the current node
+        bit_generator_name = self.bit_generator_name
         bit_generator_cls = gettype("numpy.random", bit_generator_name)
         # As in the current node: retrieving the attribute is harmless, calling
         # it is not, so refuse to call anything that isn't a real bit generator.

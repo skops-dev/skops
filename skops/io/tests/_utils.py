@@ -4,7 +4,9 @@ import io
 import json
 import sys
 import warnings
+from contextlib import contextmanager
 from functools import wraps
+from typing import Any, Generator
 from zipfile import ZipFile
 
 import numpy as np
@@ -12,8 +14,15 @@ from scipy import sparse
 from sklearn.base import BaseEstimator
 from sklearn.utils._testing import assert_allclose_dense_sparse
 
+from skops.io import dumps
 from skops.io._protocol import PROTOCOL
-from skops.io._utils import LoadContext, SaveContext
+from skops.io._utils import (
+    LoadContext,
+    SaveContext,
+    _get_state,
+    get_module,
+    get_state,
+)
 
 # TODO: Investigate why that seems to be an issue on MacOS (only observed with
 # Python 3.8)
@@ -344,6 +353,57 @@ def downgrade_state(
     with ZipFile(buffer, "w") as zip_file:
         zip_file.writestr("schema.json", json.dumps(schema, indent=2))
     return buffer.getbuffer().tobytes()
+
+
+def dict_get_state_v2(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    """Return the state of a dict as it was saved up to protocol 2.
+
+    The keys are those of a JSON object, hence strings, and the type of each
+    key is saved in ``key_types``.
+    """
+    content = {}
+    for key, value in obj.items():
+        if np.isscalar(key) and hasattr(key, "item"):
+            # convert numpy value to python object
+            key = key.item()
+        content[key] = get_state(value, save_context)
+    return {
+        "__class__": obj.__class__.__name__,
+        "__module__": get_module(type(obj)),
+        "__loader__": "DictNode",
+        "content": content,
+        "key_types": get_state([type(key) for key in obj], save_context),
+    }
+
+
+@contextmanager
+def dicts_saved_as_v2() -> Generator[None, None, None]:
+    """Save every dict with ``dict_get_state_v2`` inside this context."""
+    current = _get_state.registry[dict]
+    _get_state.register(dict, dict_get_state_v2)
+    try:
+        yield
+    finally:
+        _get_state.register(dict, current)
+
+
+def dumps_v2(obj: Any, protocol: int = 2) -> bytes:
+    """Dump ``obj`` with its dicts saved as up to protocol 2.
+
+    The file states ``protocol``, so it is read by the nodes of that protocol.
+    """
+    with dicts_saved_as_v2():
+        data = dumps(obj)
+    src = ZipFile(io.BytesIO(data))
+    files: dict[str, Any] = {name: src.read(name) for name in src.namelist()}
+    schema = json.loads(files["schema.json"])
+    schema["protocol"] = protocol
+    files["schema.json"] = json.dumps(schema)
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name, content in files.items():
+            out.writestr(name, content)
+    return buffer.getvalue()
 
 
 def make_save_context() -> SaveContext:

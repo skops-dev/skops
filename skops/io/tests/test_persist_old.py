@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import operator
+from collections import OrderedDict, defaultdict
 from zipfile import ZipFile
 
 import numpy as np
@@ -25,6 +26,7 @@ from skops.io._general import (
     operator_func_get_state,
     set_get_state,
 )
+from skops.io._protocol import PROTOCOL
 from skops.io._utils import SaveContext, get_module, get_state, read_schema
 from skops.io.exceptions import UntrustedTypesFoundException
 from skops.io.old._general_v2 import DictNode as DictNodeV2
@@ -34,13 +36,25 @@ from skops.io.old._general_v2 import SetNode as SetNodeV2
 from skops.io.tests._utils import (
     assert_method_outputs_equal,
     assert_params_equal,
+    dict_get_state_v2,
+    dicts_saved_as_v2,
     downgrade_state,
+    dumps_v2,
     make_load_context,
 )
 
 
 def dummy_func(X):
     return X
+
+
+@pytest.fixture(autouse=True)
+def old_dicts():
+    # The files of this module are the ones of older protocols, where the keys
+    # of a dict were saved as JSON strings, so ``dumps`` and ``get_state``
+    # save dicts that way in all its tests.
+    with dicts_saved_as_v2():
+        yield
 
 
 def test_downgrade_state_assigns_unused_id():
@@ -521,8 +535,10 @@ def test_container_subclass_v2(
     # attribute the constructor sets.
     obj = container_type(items)
     # the state as it was for protocol 2
+    if get_state_func is dict_get_state:
+        get_state_func = dict_get_state_v2
     old_state = get_state_func(obj, save_context)
-    del old_state["attrs"]
+    old_state.pop("attrs", None)
     downgraded = downgrade_state(
         data=dumps(obj), keys=None, old_state=old_state, protocol=protocol
     )
@@ -542,7 +558,7 @@ def test_container_subclass_v2(
 @pytest.mark.parametrize(
     "obj, get_state_func, old_node_cls",
     [
-        pytest.param({"a": 1, "b": 2}, dict_get_state, DictNodeV2, id="dict"),
+        pytest.param({"a": 1, "b": 2}, dict_get_state_v2, DictNodeV2, id="dict"),
         pytest.param([1, 2, 3], list_get_state, ListNodeV2, id="list"),
         pytest.param({1, 2, 3}, set_get_state, SetNodeV2, id="set"),
     ],
@@ -563,6 +579,54 @@ def test_plain_container_v2(save_context, obj, get_state_func, old_node_cls, pro
     loaded = loads(downgraded)
     assert type(loaded) is type(obj)
     assert loaded == obj
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        {
+            1: "int",
+            "x": "str",
+            "2": "digit str",
+            2.5: "float",
+            np.int64(3): "numpy int",
+            np.float32(4.5): "numpy float",
+            np.str_("y"): "numpy str",
+            "nested": {1: {2: "a"}},
+        },
+        OrderedDict([(2, "a"), ("b", "b"), (1, "c")]),
+        defaultdict(list, {1: [2], "a": [3]}),
+    ],
+    ids=["dict", "ordered", "default"],
+)
+@pytest.mark.parametrize("protocol", [0, 1, 2])
+def test_dict_keys_v2(obj, protocol):
+    # Up to protocol 2 the keys of a dict were saved as JSON strings, along
+    # with the type of each key, which is called on the string when loading.
+    # Such files are read by the protocol-2 node in skops.io.old, as before.
+    data = dumps_v2(obj, protocol)
+    with ZipFile(io.BytesIO(data)) as zip_file:
+        schema = json.loads(zip_file.read("schema.json"))
+    dict_state = schema["content"]["main"] if "main" in schema["content"] else schema
+    assert "key_types" in dict_state
+    assert isinstance(dict_state["content"], dict)
+
+    loaded = loads(data)
+    assert type(loaded) is type(obj)
+    assert list(loaded.items()) == list(obj.items())
+    assert [type(key) for key in loaded] == [type(key) for key in obj]
+
+
+def test_dict_saved_by_development_version_is_rejected():
+    # Protocol 3 saves the keys of a dict as nodes. Development versions wrote
+    # it with the dict format of protocol 2 for a while, which no release did,
+    # and such a file is refused with an error which says so.
+    data = dumps_v2({"a": 1}, protocol=PROTOCOL)
+    msg = "saved by a development version of skops"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
 
 
 @pytest.mark.parametrize(

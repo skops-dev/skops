@@ -38,9 +38,8 @@ from skops.io._general import (
     method_get_state,
     operator_func_get_state,
 )
-from skops.io._protocol import PROTOCOL
 from skops.io._utils import LoadContext, get_state, gettype
-from skops.io.tests._utils import make_load_context, make_save_context
+from skops.io.tests._utils import dumps_v2, make_load_context, make_save_context
 
 
 class CustomType:
@@ -246,13 +245,30 @@ def test_cached_node_unknown_id_raises():
         get_tree({**cached_state, "__id__": 123}, make_load_context(), trusted=None)
 
 
-def _tamper_bit_generator_name(data: bytes, new_name: str) -> bytes:
-    """Rewrite the bit generator class name inside a dumped Generator file."""
+def _tamper_bit_generator_name(data: bytes, new_name: str | None) -> bytes:
+    """Rewrite the bit generator class name inside a dumped Generator file.
+
+    The entry holding the name is dropped if ``new_name`` is None.
+    """
     src = ZipFile(io.BytesIO(data))
     schema = json.loads(src.read("schema.json"))
-    schema["content"]["bit_generator"]["content"]["bit_generator"]["content"] = (
-        json.dumps(new_name)
-    )
+    state = schema["content"]["bit_generator"]
+    if "key_types" in state:
+        # up to protocol 2: a JSON object, and the type of each key
+        index = list(state["content"]).index("bit_generator")
+        if new_name is None:
+            del state["content"]["bit_generator"]
+            del state["key_types"]["content"][index]
+        else:
+            state["content"]["bit_generator"]["content"] = json.dumps(new_name)
+    else:
+        # [key, value] pairs
+        keys = [key["content"] for key, _ in state["content"]]
+        index = keys.index('"bit_generator"')
+        if new_name is None:
+            del state["content"][index]
+        else:
+            state["content"][index][1]["content"] = json.dumps(new_name)
     buffer = io.BytesIO()
     with ZipFile(buffer, "w") as out:
         for name in src.namelist():
@@ -263,7 +279,15 @@ def _tamper_bit_generator_name(data: bytes, new_name: str) -> bytes:
     return buffer.getvalue()
 
 
-def test_random_generator_smuggled_bit_generator_is_surfaced():
+# The current RandomGeneratorNode also reads the files of protocol 2, where the
+# state of the bit generator is a dict saved the way it was back then.
+GENERATOR_DUMPS = pytest.mark.parametrize(
+    "dumps", [dumps, dumps_v2], ids=["current", "protocol-2"]
+)
+
+
+@GENERATOR_DUMPS
+def test_random_generator_smuggled_bit_generator_is_surfaced(dumps):
     # Non-regression test: a Generator's bit generator is identified in the file
     # by a class name that gets resolved to a numpy.random attribute and called
     # at load time. That name must be surfaced to the audit, otherwise
@@ -289,7 +313,8 @@ def test_random_generator_smuggled_bit_generator_is_surfaced():
     assert np.random.get_state()[0] == state_before[0]
 
 
-def test_random_generator_missing_name_is_rejected():
+@GENERATOR_DUMPS
+def test_random_generator_missing_name_is_rejected(dumps):
     # If the bit generator name can't be found where a genuine file always puts
     # it, the file is corrupted/tampered: we refuse it with a clear error rather
     # than reporting a non-actionable "unknown" untrusted type.
@@ -298,22 +323,8 @@ def test_random_generator_missing_name_is_rejected():
     from skops.io import loads
 
     data = dumps(np.random.default_rng(42))
-    # drop the bit generator name from the serialized state, together with
-    # its key type so that the dict is otherwise consistent
-    src = ZipFile(io.BytesIO(data))
-    schema = json.loads(src.read("schema.json"))
-    bit_generator_state = schema["content"]["bit_generator"]
-    index = list(bit_generator_state["content"]).index("bit_generator")
-    del bit_generator_state["content"]["bit_generator"]
-    del bit_generator_state["key_types"]["content"][index]
-    buffer = io.BytesIO()
-    with ZipFile(buffer, "w") as out:
-        for name in src.namelist():
-            if name == "schema.json":
-                out.writestr(name, json.dumps(schema))
-            else:
-                out.writestr(name, src.read(name))
-    broken = buffer.getvalue()
+    # drop the bit generator name from the serialized state
+    broken = _tamper_bit_generator_name(data, None)
 
     with pytest.raises(ValueError, match="Could not find the bit generator name"):
         get_untrusted_types(data=broken)
@@ -321,7 +332,55 @@ def test_random_generator_missing_name_is_rejected():
         loads(broken)
 
 
-def test_random_generator_construct_rejects_non_bit_generator():
+def test_random_generator_second_name_is_rejected():
+    # The entries of a dict are [key, value] pairs, so a file can hold a second
+    # entry for the name of the bit generator, of which only one is audited.
+    data = dumps(np.random.default_rng(42))
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    keys: list[str | int] = ["content", "bit_generator", "content"]
+    entries = schema["content"]["bit_generator"]["content"]
+    (entry,) = [entry for entry in entries if entry[0]["content"] == '"bit_generator"']
+
+    broken = _replace_child(data, keys, entries + [entry])
+    with pytest.raises(ValueError, match="Could not find the bit generator name"):
+        get_untrusted_types(data=broken)
+
+    # The key of the second entry is the same once loaded, but not as it is
+    # written, so its value replaces the name in the loaded state. The bit
+    # generator which is constructed is still the audited one, and numpy
+    # refuses to give it the state of another one.
+    key_state, name_state = entry
+    other_key = {**key_state, "content": '"\\u0062it_generator"', "__id__": 1}
+    other_name = {**name_state, "content": '"MT19937"', "__id__": 2}
+    evil = _replace_child(data, keys, entries + [[other_key, other_name]])
+    assert get_untrusted_types(data=evil) == []
+    with pytest.raises(ValueError, match="state must be for a PCG64"):
+        loads(evil)
+
+
+@pytest.mark.parametrize(
+    "dumps",
+    [dumps, dumps_v2, partial(dumps_v2, protocol=1)],
+    ids=["current", "protocol-2", "protocol-1"],
+)
+def test_random_generator_aliased_state_is_not_constructed(dumps):
+    # The state of the bit generator names PCG64, which is what is audited, but
+    # carries the __id__ of an earlier dict, the state of another bit
+    # generator, so that node is the one which gets constructed. The bit
+    # generator which is built is the audited one in every protocol, and numpy
+    # refuses to give it the state of another one.
+    obj = [np.random.MT19937(1).state, np.random.default_rng(1)]
+    data = dumps(obj)
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    keys: list[str | int] = ["content", 1, "content", "bit_generator", "__id__"]
+    evil = _replace_child(data, keys, schema["content"][0]["__id__"])
+    assert get_untrusted_types(data=evil) == []
+    with pytest.raises(ValueError, match="state must be for a PCG64"):
+        loads(evil)
+
+
+@GENERATOR_DUMPS
+def test_random_generator_construct_rejects_non_bit_generator(dumps):
     # Defense in depth: even if the smuggled name is explicitly trusted, the
     # node must refuse to instantiate anything that is not a real bit generator
     # instead of calling an arbitrary numpy.random attribute.
@@ -384,8 +443,8 @@ def test_get_tree_rejects_id_shared_by_different_types():
     # already seen __id__ is refused, instead of loading the first node in its
     # place.
     state = get_state({"a": [1], "b": (2,)}, make_save_context())
-    content = state["content"]
-    content["b"]["__id__"] = content["a"]["__id__"]
+    (_, list_state), (_, tuple_state) = state["content"]
+    tuple_state["__id__"] = list_state["__id__"]
 
     msg = re.escape(
         "is used for an object of type builtins.list and for an object of type"
@@ -418,7 +477,9 @@ def test_construct_refuses_unresolvable_circular_reference():
         node.construct()
 
 
-def _replace_child(data: bytes, keys: list[str | int], new_state: dict | list) -> bytes:
+def _replace_child(
+    data: bytes, keys: list[str | int], new_state: dict | list | int
+) -> bytes:
     """Return a copy of a skops dump with the node at ``keys`` replaced."""
     src = ZipFile(io.BytesIO(data))
     schema = json.loads(src.read("schema.json"))
@@ -495,7 +556,6 @@ def test_get_tree_rejects_unexpected_node_before_building_it():
 @pytest.mark.parametrize(
     "obj, keys, expected",
     [
-        ({"a": 1}, ["key_types"], "ListNode"),
         (defaultdict(list), ["content", "main"], "DictNode"),
         (partial(np.add, 1), ["content", "args"], "TupleNode"),
         (partial(np.add, 1), ["content", "kwds"], "DictNode"),
@@ -511,7 +571,6 @@ def test_get_tree_rejects_unexpected_node_before_building_it():
         (_TREE, ["__reduce__", "args"], "TupleNode"),
     ],
     ids=[
-        "dict.key_types",
         "defaultdict.main",
         "partial.args",
         "partial.kwds",
@@ -547,16 +606,16 @@ def test_child_aliased_to_earlier_node_is_rejected():
     # has seen before, whatever else the state says, so a file can point a
     # child at any earlier node of the tree. The type is checked on the node
     # that is handed back, which catches this too.
-    data = dumps([LogisticRegression(), {"a": 1}])
+    data = dumps([LogisticRegression(), defaultdict(list)])
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     alias = {
-        "__class__": "list",
+        "__class__": "dict",
         "__module__": "builtins",
-        "__loader__": "ListNode",
+        "__loader__": "DictNode",
         "__id__": schema["content"][0]["__id__"],
     }
-    data = _replace_child(data, ["content", 1, "key_types"], alias)
-    msg = "Expected a node of type ListNode, got ObjectNode"
+    data = _replace_child(data, ["content", 1, "content", "main"], alias)
+    msg = "Expected a node of type DictNode, got ObjectNode"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
     with pytest.raises(ValueError, match=msg):
@@ -680,24 +739,20 @@ def test_object_array_rows_sharing_a_list_are_rejected():
         loads(data)
 
 
-def _with_protocol(data: bytes, protocol: int) -> bytes:
-    """Return a copy of a skops dump that states the given protocol."""
-    src = ZipFile(io.BytesIO(data))
-    schema = json.loads(src.read("schema.json"))
-    schema["protocol"] = protocol
-    buffer = io.BytesIO()
-    with ZipFile(buffer, "w") as out:
-        for name in src.namelist():
-            if name == "schema.json":
-                out.writestr(name, json.dumps(schema))
-            else:
-                out.writestr(name, src.read(name))
-    return buffer.getvalue()
+# Up to protocol 2 the keys of a dict are saved as JSON strings, along with the
+# type of each key, which the DictNode in skops.io.old calls on its key. The
+# tests below are about the checks of these key types.
+DICT_PROTOCOLS = pytest.mark.parametrize("protocol", [0, 1, 2])
 
 
-# Files up to protocol 2 are read by the DictNode in skops.io.old, which has its
-# own copy of the key-type checks, so each check is tested in both readers.
-DICT_PROTOCOLS = pytest.mark.parametrize("protocol", [0, 1, 2, PROTOCOL])
+@DICT_PROTOCOLS
+def test_dict_key_types_of_unexpected_node_type_is_rejected(protocol):
+    data = _replace_child(dumps_v2({"a": 1}, protocol), ["key_types"], SLICE_STATE)
+    msg = "Expected a node of type ListNode, got SliceNode"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
 
 
 @DICT_PROTOCOLS
@@ -706,8 +761,9 @@ def test_dict_key_type_of_unexpected_node_type_is_rejected(protocol):
     # so the list has to hold nothing but types. The check above only makes
     # sure that the list itself is a ListNode, which accepts any node as an
     # entry.
-    data = _replace_child(dumps({"a": 1}), ["key_types", "content", 0], SLICE_STATE)
-    data = _with_protocol(data, protocol)
+    data = _replace_child(
+        dumps_v2({"a": 1}, protocol), ["key_types", "content", 0], SLICE_STATE
+    )
     msg = "Expected a list of TypeNode as the key types of a dict, got SliceNode"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
@@ -723,7 +779,7 @@ def test_dict_key_type_aliased_to_earlier_node_is_rejected(protocol):
     # declares the estimator's own type, so it passes the check that an __id__
     # is reused only for the same type, and the key-type check is what catches
     # it.
-    data = dumps([LogisticRegression(), {"a": 1}])
+    data = dumps_v2([LogisticRegression(), {"a": 1}], protocol)
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     estimator_state = schema["content"][0]
     alias = {
@@ -733,7 +789,6 @@ def test_dict_key_type_aliased_to_earlier_node_is_rejected(protocol):
         "__id__": estimator_state["__id__"],
     }
     data = _replace_child(data, ["content", 1, "key_types", "content", 0], alias)
-    data = _with_protocol(data, protocol)
     msg = "Expected a list of TypeNode as the key types of a dict, got ObjectNode"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
@@ -746,13 +801,12 @@ def test_dict_key_type_aliased_to_earlier_node_is_rejected(protocol):
 def test_dict_key_type_count_mismatch_is_rejected(n_key_types, protocol):
     # ``DictNode._construct`` pairs key types with entries through ``zip``,
     # which silently truncates, so there has to be one key type per entry.
-    data = dumps({"a": 1})
+    data = dumps_v2({"a": 1}, protocol)
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     key_type_state = schema["key_types"]["content"][0]
     data = _replace_child(
         data, ["key_types", "content"], [key_type_state] * n_key_types
     )
-    data = _with_protocol(data, protocol)
     msg = f"Expected one key type per entry of the dict, got {n_key_types} key types"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
@@ -788,12 +842,11 @@ def test_dict_key_type_that_is_not_a_key_type_is_rejected(module, name, key, pro
     # on a string the file chose, e.g. ``eval("1+1")`` giving the key 2. Types
     # trusted by default such as ``tuple`` are no key type ``dumps`` writes
     # either, and would split a long key into one string per character.
-    data = dumps({key: 1})
+    data = dumps_v2({key: 1}, protocol)
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     key_type_state = schema["key_types"]["content"][0]
     key_type_state.update({"__module__": module, "__class__": name})
     data = _replace_child(data, ["key_types", "content", 0], key_type_state)
-    data = _with_protocol(data, protocol)
     CALLED_KEY_TYPES.clear()
     msg = (
         "Expected the type of a str, int, float or numpy scalar as the key type "
@@ -808,7 +861,7 @@ def test_dict_key_type_that_is_not_a_key_type_is_rejected(module, name, key, pro
 def test_dict_key_types_aliased_to_enclosing_list_is_rejected(protocol):
     # The key types refer through ``__id__`` to the list which holds the dict.
     # That list is still being loaded, so it has no content yet.
-    data = dumps([{"a": 1}])
+    data = dumps_v2([{"a": 1}], protocol)
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     alias = {
         "__class__": "list",
@@ -817,7 +870,6 @@ def test_dict_key_types_aliased_to_enclosing_list_is_rejected(protocol):
         "__id__": schema["__id__"],
     }
     data = _replace_child(data, ["content", 0, "key_types"], alias)
-    data = _with_protocol(data, protocol)
     msg = "got a list which is still being loaded"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
