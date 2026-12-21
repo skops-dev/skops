@@ -249,17 +249,18 @@ def read_schema(zip_file: ZipFile) -> tuple[dict[str, Any], LoadContext]:
 # pass the audit on a trust meant for the module's own loaders: the pandas
 # types, which users trust as a whole through ``skops.io.PANDAS_TYPES``, are
 # only loaded by the pandas loaders. ``CachedNode`` refers to a node built
-# earlier, and ``TypeNode`` yields the class object itself, e.g. a parameter
-# set to ``pandas.DataFrame``, without building anything; both are always
-# allowed. Checked when saving, in ``get_state``, and when loading, in
-# ``skops.io._audit.get_tree``.
+# earlier, and is always allowed. ``TypeNode``, which yields the class object
+# itself, is not: other trusted objects could call the class later with
+# arguments from the file, e.g. a FunctionTransformer whose func is
+# pandas.Series and whose kw_args name a time zone file. Checked when saving,
+# in ``get_state``, and when loading, in ``skops.io._audit.get_tree``.
 RESERVED_TYPE_LOADERS: dict[str, set[str]] = {}
 
 
 def is_allowed_loader(type_name: str, loader: str) -> bool:
     """Whether a file may declare ``type_name`` with ``loader``."""
     allowed = RESERVED_TYPE_LOADERS.get(type_name)
-    return allowed is None or loader in allowed or loader in ("CachedNode", "TypeNode")
+    return allowed is None or loader in allowed or loader == "CachedNode"
 
 
 @singledispatch
@@ -329,8 +330,9 @@ def get_state(value, save_context: SaveContext) -> dict[str, Any]:
     if not is_allowed_loader(type_name, res["__loader__"]):
         # a file like this would be refused when loaded
         raise UnsupportedTypeException(
-            f"Saving {type_name} with {res['__loader__']} is not supported: the"
-            " name is loaded by its own loaders only."
+            f"Saving {type_name} with {res['__loader__']} is not supported: only"
+            " its instances can be saved, not the class itself, e.g. as a"
+            " parameter value, nor one of their bound methods."
         )
     res["__id__"] = __id__
     return res

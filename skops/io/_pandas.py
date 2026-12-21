@@ -26,9 +26,9 @@ pandas is optional and slow to import, so ``skops.io`` does not import it. The
 saved, see :func:`register_if_imported`, and the nodes only import pandas when
 they construct an object.
 
-Not preserved: the ``freq`` of datetime-like arrays outside an index; an
-index keeps it, unless it is an offset whose arguments are not JSON scalars,
-which cannot be saved, see :func:`_freq`. A string dtype keeps its
+Not preserved: the ``freq`` of datetime-like indexes and arrays, since
+restoring it would call pandas' offset constructors with arguments from the
+file. Time zones are kept, see :func:`_zone`. A string dtype keeps its
 missing value, ``pandas.NA`` or ``NaN``, and its storage, python or pyarrow,
 when the loading environment has them, see :func:`_string_dtype`.
 
@@ -55,8 +55,11 @@ names, so a file cannot make the loader import any other part of pandas, such
 as its test suite, which ships with it. In
 particular, no name from the file is looked up in pandas' registry of extension
 dtypes, where any imported library can register a dtype whose parser would
-then run, and time zones are parsed here rather than by pandas, whose parser
-can open any file on disk.
+then run, and no time zone name reaches pandas, whose parser can open any
+file on disk: a zone is UTC or a fixed offset, built here, or a zoneinfo zone,
+which the user trusts as such. The pandas classes themselves cannot be saved,
+only their instances: trusting them would let other trusted objects, e.g. a
+function transformer, call them later with arguments from the file.
 """
 
 from __future__ import annotations
@@ -321,92 +324,8 @@ def _is_lexsorted(codes: list[np.ndarray]) -> bool:
     return True
 
 
-def _offset(parts: Any) -> Any:
-    """The offset of ``pandas.offsets`` that ``parts`` describe, see ``_freq``.
-
-    Only the offsets themselves can be built, from JSON scalars, and they
-    validate their arguments.
-    """
-    import pandas as pd
-
-    keys = {"name", "n", "normalize", "kwds"}
-    cls = None
-    if isinstance(parts, dict) and set(parts) == keys and type(parts["name"]) is str:
-        cls = getattr(pd.offsets, parts["name"], None)
-    if (
-        not isinstance(cls, type)
-        or not issubclass(cls, pd.offsets.BaseOffset)
-        or type(parts["n"]) is not int
-        or not isinstance(parts["normalize"], bool)
-        or not isinstance(parts["kwds"], dict)
-        or not all(
-            v is None or isinstance(v, (str, int, float))
-            for v in parts["kwds"].values()
-        )
-    ):
-        raise ValueError(
-            f"{parts!r} is not a pandas offset. This is probably due to a corrupted"
-            " or a malicious file."
-        )
-    kwargs = dict(parts["kwds"])
-    if parts["normalize"]:
-        # passed only when set: the offsets of fixed duration refuse it
-        kwargs["normalize"] = True
-    try:
-        return cls(parts["n"], **kwargs)
-    except (TypeError, ValueError, IndexError, OverflowError) as err:
-        # e.g. a weekday of 7, or a number of days beyond the int64 range
-        raise ValueError(
-            f"{parts!r} is not a valid pandas offset. This is probably due to a"
-            " corrupted or a malicious file."
-        ) from err
-
-
-def _offset_parts(freq: Any) -> dict[str, Any] | None:
-    """An offset as its class in ``pandas.offsets`` and its arguments.
-
-    Offsets are stored like this rather than by their alias, which changed
-    between pandas versions: pandas 2.0 calls the month end "M", the hour "H"
-    and the year end "A", which pandas 3 does not accept. ``None`` for an
-    offset whose arguments are not JSON scalars, e.g. the holiday calendar of
-    a ``CustomBusinessDay``, which cannot be saved.
-    """
-    kwds = {
-        key: value
-        for key, value in freq.kwds.items()
-        # the default of the business day offsets
-        if not (key == "offset" and value == datetime.timedelta(0))
-    }
-    parts = {
-        "name": type(freq).__name__,
-        "n": freq.n,
-        "normalize": freq.normalize,
-        "kwds": kwds,
-    }
-    try:
-        rebuilt = _offset(json.loads(json.dumps(parts)))
-    except (TypeError, ValueError):
-        return None
-    return parts if rebuilt == freq else None
-
-
-def _freq(obj: Any) -> dict[str, Any] | None:
-    # The freq of a DatetimeIndex or TimedeltaIndex, see ``_offset_parts``.
-    import pandas as pd
-
-    if not isinstance(obj, (pd.DatetimeIndex, pd.TimedeltaIndex)) or obj.freq is None:
-        return None
-    parts = _offset_parts(obj.freq)
-    if parts is None:
-        raise UnsupportedTypeException(
-            f"The freq {obj.freq!r} of the index cannot be saved. Save the index"
-            f" without it, as {type(obj).__name__}(index, freq=None)."
-        )
-    return parts
-
-
 def index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    content = {"values": _values(obj), "name": obj.name, "freq": _freq(obj)}
+    content = {"values": _values(obj), "name": obj.name}
     return _pandas_state(obj, "PandasIndexNode", content, save_context)
 
 
@@ -482,16 +401,17 @@ def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 _FIXED_OFFSET = re.compile(r"^UTC([+-])(\d{2}):(\d{2})(?::(\d{2}))?$")
 
 
-_ZONEINFO = "zoneinfo:"
+def _zone(tz: Any) -> str | zoneinfo.ZoneInfo:
+    """The time zone of a pandas object, as it is saved.
 
-
-def _timezone_name(tz: Any) -> str:
-    # The name of a time zone as written to the file: the key of a zoneinfo
-    # zone after "zoneinfo:", the key of a pytz zone, "UTC", or a fixed offset
-    # as "UTC+01:00", with its seconds as "UTC+00:19:32" if it has any. These
-    # are the only names ``_timezone`` accepts when loading. The zoneinfo
-    # zones are marked since pandas before 3.0 builds a pytz zone from a key,
-    # which it does not consider equal to the zoneinfo one.
+    "UTC" and fixed offsets, as "UTC+01:00" or "UTC+00:19:32" with seconds,
+    are stored by that name and built by skops when loading, without looking
+    anything up. A named zone is saved as a ``zoneinfo.ZoneInfo``, which the
+    user trusts explicitly, since loading it reads the zone's data from the
+    system's time zone database: ``get_untrusted_types`` lists it. A pytz
+    zone, the default of pandas before 3.0, is saved as the zoneinfo zone of
+    its name. Other zones, e.g. those of dateutil, cannot be saved.
+    """
     if isinstance(tz, zoneinfo.ZoneInfo):
         try:
             tz.__reduce__()
@@ -504,16 +424,16 @@ def _timezone_name(tz: Any) -> str:
                 " supported, since their time zone data cannot be loaded from a"
                 " key; create the zone with ZoneInfo(key) instead."
             ) from err
-        return _ZONEINFO + tz.key
+        return tz
     name = getattr(tz, "zone", None)
-    if name is not None:
-        return name
+    if name is not None and name != "UTC":
+        return zoneinfo.ZoneInfo(name)
     offset = tz.utcoffset(None)
     if offset is None or offset.microseconds:
         raise UnsupportedTypeException(
-            f"The time zone {tz!r} has neither a name nor a fixed offset of whole"
-            " seconds, so it cannot be saved. Zones of dateutil are not supported;"
-            " use the zone of zoneinfo or the name of the zone instead."
+            f"The time zone {tz!r} cannot be saved: only UTC, fixed offsets of"
+            " whole seconds and zoneinfo zones can. Zones of dateutil are not"
+            " supported; use zoneinfo.ZoneInfo with the name of the zone instead."
         )
     seconds = int(offset.total_seconds())
     if seconds == 0:
@@ -525,47 +445,34 @@ def _timezone_name(tz: Any) -> str:
     return name
 
 
-def _timezone(name: str) -> str | datetime.tzinfo:
-    # The time zone for a name from the file, parsed here rather than by
-    # pandas: pandas' own parser would also accept "tzlocal()" and
-    # "dateutil/<path>", the latter opening any file on disk, and it drops the
-    # seconds of a fixed offset. "UTC" and fixed offsets become the
-    # ``datetime.timezone`` objects pandas builds for them too. A zone key is
-    # checked with zoneinfo, which only looks in its own directories. A key
-    # marked as a zoneinfo zone becomes that zone; any other key is handed to
-    # pandas as a name, so that pandas builds the zone of its default
-    # implementation, pytz before pandas 3, and the loaded zone equals the
-    # saved one.
-    if not isinstance(name, str):
-        raise ValueError(
-            f"{name!r} is not a time zone name. This is probably due to a"
-            " corrupted or a malicious file."
-        )
-    if name == "UTC":
+def _timezone(value: Any) -> datetime.tzinfo:
+    # The time zone of a loaded pandas object, see _zone: a zoneinfo zone,
+    # which its own node built and the user trusted, or "UTC" or a fixed
+    # offset, built here. No name from the file reaches pandas, whose parser
+    # would also accept "tzlocal()" and "dateutil/<path>", the latter opening
+    # any file on disk.
+    message = "This is probably due to a corrupted or a malicious file."
+    if isinstance(value, zoneinfo.ZoneInfo):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"{value!r} is not a time zone. {message}")
+    if value == "UTC":
         return datetime.timezone.utc
-    match = _FIXED_OFFSET.match(name)
-    if match:
-        sign, hours, minutes, seconds = match.groups()
-        offset = datetime.timedelta(
-            hours=int(hours), minutes=int(minutes), seconds=int(seconds or 0)
-        )
-        try:
-            return datetime.timezone(-offset if sign == "-" else offset)
-        except ValueError as err:
-            # beyond the 24 hours datetime.timezone accepts
-            raise ValueError(
-                f"{name!r} is not a known time zone. This is probably due to a"
-                " corrupted or a malicious file."
-            ) from err
-    key = name[len(_ZONEINFO) :] if name.startswith(_ZONEINFO) else name
-    try:
-        zone = zoneinfo.ZoneInfo(key)
-    except (ValueError, KeyError, OSError) as err:
+    match = _FIXED_OFFSET.match(value)
+    if not match:
         raise ValueError(
-            f"{name!r} is not a known time zone. This is probably due to a"
-            " corrupted or a malicious file."
-        ) from err
-    return zone if name.startswith(_ZONEINFO) else name
+            f"{value!r} is neither UTC nor a fixed offset, the only time zones"
+            f" stored by name. {message}"
+        )
+    sign, hours, minutes, seconds = match.groups()
+    offset = datetime.timedelta(
+        hours=int(hours), minutes=int(minutes), seconds=int(seconds or 0)
+    )
+    try:
+        return datetime.timezone(-offset if sign == "-" else offset)
+    except ValueError as err:
+        # beyond the 24 hours datetime.timezone accepts
+        raise ValueError(f"{value!r} is not a valid fixed offset. {message}") from err
 
 
 def numpy_backed_array_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -576,7 +483,7 @@ def numpy_backed_array_get_state(obj: Any, save_context: SaveContext) -> dict[st
     values = obj if tz is None else obj.tz_convert("UTC").tz_localize(None)
     content = {
         "values": values.to_numpy(),
-        "tz": None if tz is None else _timezone_name(tz),
+        "tz": None if tz is None else _zone(tz),
     }
     return _pandas_state(obj, "PandasNumpyBackedArrayNode", content, save_context)
 
@@ -588,7 +495,7 @@ def timestamp_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     value = obj if tz is None else obj.tz_convert("UTC").tz_localize(None)
     content = {
         "value": value.to_datetime64(),
-        "tz": None if tz is None else _timezone_name(tz),
+        "tz": None if tz is None else _zone(tz),
     }
     return _pandas_state(obj, "PandasTimestampNode", content, save_context)
 
@@ -709,7 +616,7 @@ def _string_dtype(storage: str, nan: bool) -> Any:
 
 
 def datetime_tz_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    content = {"unit": obj.unit, "tz": _timezone_name(obj.tz)}
+    content = {"unit": obj.unit, "tz": _zone(obj.tz)}
     return _pandas_state(obj, "PandasDatetimeTZDtypeNode", content, save_context)
 
 
@@ -775,6 +682,14 @@ class _PandasNode(Node):
             for key, value in state["content"].items()
         }
         self.children = dict(self.content)
+        zone = self.content.get("tz")
+        if isinstance(zone, ConstructorFromReduceNode) and (
+            f"{zone.module_name}.{zone.class_name}" != "zoneinfo.ZoneInfo"
+        ):
+            raise ValueError(
+                "A time zone must be UTC, a fixed offset or a zoneinfo.ZoneInfo."
+                " This is probably due to a corrupted or a malicious file."
+            )
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
         # The node types each entry may hold, ``None`` for any: names for
@@ -815,8 +730,7 @@ class PandasIndexNode(_PandasNode):
     )
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        # the freq is a dict of the offset's parts, see _offset_parts, or None
-        return {"values": _VALUES_NODES, "name": None, "freq": (DictNode, JsonNode)}
+        return {"values": _VALUES_NODES, "name": None}
 
     def _build(self):
         import pandas as pd
@@ -825,30 +739,13 @@ class PandasIndexNode(_PandasNode):
         values = _array_values(content["values"])
         # The dtype is passed to prevent inference, and ``tupleize_cols`` keeps
         # an object Index of tuples from becoming a MultiIndex.
-        index = pd.Index(
+        return pd.Index(
             values,
             dtype=values.dtype,
             name=content["name"],
             tupleize_cols=False,
             copy=False,
         )
-        freq = content["freq"]
-        if freq is None:
-            return index
-        if not isinstance(index, (pd.DatetimeIndex, pd.TimedeltaIndex)):
-            raise ValueError(
-                "Only a DatetimeIndex or a TimedeltaIndex has a freq. This is"
-                " probably due to a corrupted or a malicious file."
-            )
-        offset = _offset(freq)
-        try:
-            # raises a ValueError if the values do not conform to the freq
-            return type(index)(index, freq=offset)
-        except OverflowError as err:
-            raise ValueError(
-                f"The freq {offset!r} does not fit the index. This is probably due"
-                " to a corrupted or a malicious file."
-            ) from err
 
 
 class PandasRangeIndexNode(_PandasNode):
@@ -914,6 +811,11 @@ class PandasMultiIndexNode(_PandasNode):
                 f"A MultiIndex needs codes of one length for each level. {message}"
             )
         for level, level_codes in zip(levels, codes):
+            if level.hasnans:
+                # pandas codes a missing value -1 and never puts it in a level
+                raise ValueError(
+                    f"The levels of a MultiIndex cannot hold missing values. {message}"
+                )
             if level_codes.dtype.kind not in "iu" or not level.is_unique:
                 raise ValueError(
                     "The codes of a MultiIndex must be integers into levels of"
@@ -1023,7 +925,7 @@ class PandasNumpyBackedArrayNode(_PandasNode):
     _classes = ("DatetimeArray", "TimedeltaArray")
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"values": (NdArrayNode,), "tz": (JsonNode,)}
+        return {"values": (NdArrayNode,), "tz": _TZ_NODES}
 
     def _build(self):
         import pandas as pd
@@ -1053,7 +955,7 @@ class PandasTimestampNode(_PandasNode):
     _classes = ("Timestamp",)
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"value": (NdArrayNode,), "tz": (JsonNode,)}
+        return {"value": (NdArrayNode,), "tz": _TZ_NODES}
 
     def _build(self):
         import pandas as pd
@@ -1257,7 +1159,7 @@ class PandasDatetimeTZDtypeNode(_PandasNode):
     _classes = ("DatetimeTZDtype",)
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"unit": (JsonNode,), "tz": (JsonNode,)}
+        return {"unit": (JsonNode,), "tz": _TZ_NODES}
 
     def _build(self):
         import pandas as pd
@@ -1284,6 +1186,8 @@ _ARRAY_NODES = (
 # values must be an array, see _array_values.
 _VALUES_NODES = (*_ARRAY_NODES, ObjectNode, ConstructorFromReduceNode)
 _INDEX_NODES = (PandasIndexNode, PandasRangeIndexNode, PandasMultiIndexNode)
+# a time zone: UTC or a fixed offset by name, or a zoneinfo zone, see _zone
+_TZ_NODES = (JsonNode, ConstructorFromReduceNode)
 
 
 _registered = False

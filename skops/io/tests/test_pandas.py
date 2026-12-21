@@ -50,7 +50,7 @@ INDEXES = [
     pd.RangeIndex(5),
     pd.RangeIndex(2, 20, 3, name="range"),
     pd.date_range("2024-01-01", periods=3, name="dates"),
-    pd.date_range("2024-01-01", periods=3, tz="Europe/Berlin"),
+    pd.date_range("2024-01-01", periods=3, tz=zoneinfo.ZoneInfo("Europe/Berlin")),
     pd.date_range("2024-01-01", periods=2, tz="UTC"),
     # a fixed offset parsed from the strings
     pd.to_datetime(["2024-01-01T00:00:00+01:00", "2024-01-02T00:00:00+01:00"]),
@@ -84,7 +84,9 @@ SERIES = [
     # pandas scalars in an object column
     pd.Series(
         [
-            pd.Timestamp("2024-01-01 00:00:00.000000001", tz="Europe/Berlin"),
+            pd.Timestamp(
+                "2024-01-01 00:00:00.000000001", tz=zoneinfo.ZoneInfo("Europe/Berlin")
+            ),
             pd.Timedelta(1, unit="ns"),
             pd.NA,
             pd.NaT,
@@ -102,7 +104,9 @@ FRAMES = [
             "o": pd.Series(["a", "b"], dtype=object),
             "n": pd.array([1, None], dtype="Int64"),
             "c": pd.Categorical(["x", "y"]),
-            "t": pd.date_range("2024-01-01", periods=2, tz="Europe/Berlin"),
+            "t": pd.date_range(
+                "2024-01-01", periods=2, tz=zoneinfo.ZoneInfo("Europe/Berlin")
+            ),
         }
     ),
     pd.DataFrame([[1, 2], [3, 4]], columns=["a", "a"]),
@@ -155,14 +159,14 @@ DTYPES = [
     pd.CategoricalDtype(["b", "a"], ordered=True),
     pd.CategoricalDtype(),
     pd.DatetimeTZDtype("ns", "UTC"),
-    pd.DatetimeTZDtype("us", "Europe/Berlin"),
+    pd.DatetimeTZDtype("us", zoneinfo.ZoneInfo("Europe/Berlin")),
     pd.DatetimeTZDtype("ns", dt.timezone(dt.timedelta(seconds=30))),
 ]
 
 
 SCALARS = [
     pd.Timestamp("2024-01-01 00:00:00.000000001"),
-    pd.Timestamp("2024-01-01", tz="Europe/Berlin"),
+    pd.Timestamp("2024-01-01", tz=zoneinfo.ZoneInfo("Europe/Berlin")),
     pd.Timestamp("2024-01-01", tz=dt.timezone(dt.timedelta(hours=1))),
     pd.Timestamp("2024-01-01").as_unit("s"),
     pd.Timedelta(1, unit="ns"),
@@ -176,12 +180,17 @@ def _id(obj):
     return f"{type(obj).__name__}-{getattr(obj, 'dtype', '')}"
 
 
+# what a file of pandas objects may need trusted: the pandas names, and the
+# zoneinfo zones of time zone aware objects, see test_named_zones_need_trust
+TRUSTED = [*PANDAS_TYPES, "zoneinfo.ZoneInfo"]
+
+
 def _loads(dumped):
     # pandas types are not trusted by default: a user passes PANDAS_TYPES,
     # which hold every pandas name a file can hold
     untrusted = get_untrusted_types(data=dumped)
-    assert untrusted and set(untrusted) <= set(PANDAS_TYPES)
-    return loads(dumped, trusted=PANDAS_TYPES)
+    assert untrusted and set(untrusted) <= set(TRUSTED)
+    return loads(dumped, trusted=TRUSTED)
 
 
 @pytest.mark.parametrize("obj", INDEXES + SERIES + FRAMES + ARRAYS + DTYPES, ids=_id)
@@ -212,77 +221,19 @@ def test_missing_value_singletons_keep_their_identity(singleton):
 
 
 @pytest.mark.parametrize(
-    "freq",
+    "index",
     [
-        pd.offsets.Day(2),
-        pd.offsets.Hour(),
-        pd.offsets.MonthEnd(),
-        pd.offsets.Week(weekday=6),
-        pd.offsets.QuarterEnd(startingMonth=3),
-        pd.offsets.BusinessDay(),
-        pd.offsets.MonthBegin(normalize=True),
+        pd.date_range("2024-01-01", periods=3, freq="D"),
+        pd.timedelta_range("1D", periods=2, freq="6h"),
     ],
-    ids=repr,
+    ids=["DatetimeIndex", "TimedeltaIndex"],
 )
-def test_index_freq_is_kept(freq):
-    # Stored as the offset's class and arguments: the aliases changed between
-    # pandas versions, e.g. the month end is "M" on pandas 2.0 and "ME" on 3.
-    # A time series index without its freq cannot be shifted.
-    index = pd.date_range("2024-01-01", periods=3, freq=freq)
-    loaded = _loads(dumps(pd.Series([1, 2, 3], index=index)))
-    assert loaded.index.freq == freq
-    assert loaded.index.shift(1).equals(index.shift(1))
-    timedeltas = pd.timedelta_range("1D", periods=2, freq="6h")
-    assert _loads(dumps(timedeltas)).freq == timedeltas.freq
-
-
-@pytest.mark.parametrize(
-    "freq",
-    [pd.offsets.CustomBusinessDay(holidays=["2024-01-02"]), pd.offsets.BusinessHour()],
-    ids=repr,
-)
-def test_index_freq_with_other_arguments_is_unsupported(freq):
-    # their arguments are a holiday calendar and times of day, not JSON
-    index = pd.date_range("2024-01-01", periods=3, freq=freq)
-    with pytest.raises(UnsupportedTypeException, match="freq=None"):
-        dumps(index)
-    # the hint in the message works
-    assert _loads(dumps(pd.DatetimeIndex(index, freq=None))).freq is None
-
-
-@pytest.mark.parametrize(
-    "freq, match",
-    [
-        # not an offset, or not one of pandas.offsets
-        ({"name": "BaseOffset", "n": 1, "normalize": False, "kwds": {"x": 1}}, "x"),
-        ({"name": "__class__", "n": 1, "normalize": False, "kwds": {}}, "offset"),
-        ({"name": "Day", "n": "1", "normalize": False, "kwds": {}}, "offset"),
-        ({"name": "Week", "n": 1, "normalize": False, "kwds": {"weekday": [6]}}, None),
-        ({"name": 5, "n": 1, "normalize": False, "kwds": {}}, "not a pandas offset"),
-        # arguments the offset itself refuses, or that overflow
-        ({"name": "Week", "n": 1, "normalize": False, "kwds": {"weekday": 7}}, "valid"),
-        ({"name": "Day", "n": 10**30, "normalize": False, "kwds": {}}, "valid"),
-        (
-            {
-                "name": "DateOffset",
-                "n": 1,
-                "normalize": False,
-                "kwds": {"years": 10**18},
-            },
-            "does not fit",
-        ),
-        # values that do not conform to the freq
-        ({"name": "Day", "n": 2, "normalize": False, "kwds": {}}, "conform"),
-    ],
-)
-def test_index_freq_is_validated(freq, match):
-    dumped = dumps(pd.date_range("2024-01-01", periods=3, freq="D"))
-
-    def edit(schema):
-        schema["content"]["freq"] = _state_of(freq)
-
-    with pytest.raises(ValueError, match=match):
-        _loads(_with_edited_schema(dumped, edit))
+def test_index_freq_is_not_kept(index):
+    # restoring it would call pandas' offset constructors with arguments from
+    # the file; usual workloads do not need it
+    loaded = _loads(dumps(index))
+    assert loaded.freq is None
+    assert loaded.equals(index)
 
 
 def _state_of(obj):
@@ -291,17 +242,6 @@ def _state_of(obj):
         state = json.loads(zip_file.read("schema.json"))
     del state["protocol"], state["_skops_version"]
     return state
-
-
-def test_freq_only_on_datetime_like_indexes():
-    dumped = dumps(pd.Index([1, 2, 3]))
-
-    def edit(schema):
-        parts = {"name": "Day", "n": 1, "normalize": False, "kwds": {}}
-        schema["content"]["freq"] = _state_of(parts)
-
-    with pytest.raises(ValueError, match="Only a DatetimeIndex"):
-        _loads(_with_edited_schema(dumped, edit))
 
 
 def test_attrs_and_flags_are_kept():
@@ -428,11 +368,10 @@ def test_dtype_node_refuses_other_classes(module, class_name):
 
 # The skops loaders that build an object from the class a file names, or hand
 # out the class itself, which a file could then call through other objects.
-# the loaders that build an instance from the file; TypeNode, which yields
-# the class object itself, may carry a pandas name
 GENERIC_LOADERS = [
     "ObjectNode",
     "ConstructorFromReduceNode",
+    "TypeNode",
     "FunctionNode",
     "MethodNode",
     "PartialNode",
@@ -479,16 +418,42 @@ def test_datetime_dtype_through_a_generic_loader_is_refused():
         loads(_with_edited_schema(dumped, edit), trusted=PANDAS_TYPES)
 
 
-@pytest.mark.parametrize("cls", [pd.DataFrame, pd.DatetimeTZDtype])
-def test_pandas_class_itself_round_trips(cls):
-    # The class itself, rather than an instance, e.g. a parameter set to
-    # pandas.DataFrame, is saved by TypeNode like any other class, under the
-    # name get_type_name gives it: the public one on pandas 3, which is one of
-    # PANDAS_TYPES, the defining module before. TypeNode yields the class
-    # object and builds nothing, so it may carry a pandas name.
-    dumped = dumps({"cls": cls})
-    assert get_untrusted_types(data=dumped) == [get_type_name(cls)]
-    assert loads(dumped, trusted=[get_type_name(cls)])["cls"] is cls
+@pytest.mark.parametrize("cls", [pd.DataFrame, pd.Series, pd.DatetimeTZDtype])
+def test_pandas_class_itself_cannot_be_saved(cls):
+    # Only instances: a trusted class object could be called later by another
+    # trusted object, with arguments from the file. On pandas before 3.0 the
+    # class reports its private module, which is not reserved: refused when
+    # loading the private name is then the user's explicit trust.
+    if get_type_name(cls) in PANDAS_TYPES:
+        with pytest.raises(UnsupportedTypeException, match="not the class itself"):
+            dumps({"cls": cls})
+
+
+def test_function_transformer_cannot_call_a_trusted_pandas_class(tmp_path):
+    # The case of the review: a FunctionTransformer, trusted by default, whose
+    # func is pandas.Series and whose kw_args name a time zone file, would make
+    # pandas read that file when the transformer runs.
+    from sklearn.preprocessing import FunctionTransformer
+
+    zone = tmp_path / "zone"
+    zone.write_bytes(b"not a zone")
+    dtype = f"datetime64[ns, dateutil/{zone}]"
+    transformer = FunctionTransformer(func=pd.Series, kw_args={"dtype": dtype})
+    if get_type_name(pd.Series) in PANDAS_TYPES:
+        with pytest.raises(UnsupportedTypeException, match="not the class itself"):
+            dumps(transformer)
+    # a file holding it anyway is refused while it is read
+    dumped = dumps(FunctionTransformer(func=np.log1p, kw_args={"dtype": dtype}))
+
+    def edit(schema):
+        func = schema["content"]["content"]["func"]
+        func.update(
+            {"__loader__": "TypeNode", "__module__": "pandas", "__class__": "Series"}
+        )
+        func.pop("content", None)
+
+    with pytest.raises(ValueError, match="not by TypeNode"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
 def test_array_node_refuses_other_classes():
@@ -609,19 +574,49 @@ def test_string_dtype_node_refuses_unknown_parts(storage, na_value):
 
 
 @pytest.mark.parametrize(
-    "name", ["dateutil//etc/localtime", "tzlocal()", "../../etc/localtime", "/x"]
+    "name",
+    ["dateutil//etc/localtime", "tzlocal()", "../../etc/localtime", "Europe/Berlin"],
 )
-def test_timezone_from_file_is_restricted(name):
+def test_time_zone_names_are_not_looked_up(name):
     # pandas' own parser would open any file on disk for "dateutil/<path>";
-    # only "UTC", fixed offsets and valid zoneinfo keys are accepted
+    # only "UTC" and fixed offsets are stored by name, named zones are
+    # zoneinfo.ZoneInfo objects the user trusts
     dumped = dumps(pd.date_range("2024-01-01", periods=2, tz="UTC"))
-    trusted = get_untrusted_types(data=dumped)
 
     def edit(schema):
         schema["content"]["values"]["content"]["tz"]["content"] = json.dumps(name)
 
-    with pytest.raises(ValueError, match="not a known time zone"):
-        loads(_with_edited_schema(dumped, edit), trusted=trusted)
+    with pytest.raises(ValueError, match="neither UTC nor a fixed offset"):
+        loads(_with_edited_schema(dumped, edit), trusted=TRUSTED)
+
+
+def test_zone_node_must_be_a_zoneinfo():
+    # the node of a named zone is checked to be a ZoneInfo while the file is
+    # read, whatever else the user trusts
+    zone = zoneinfo.ZoneInfo("Europe/Berlin")
+    dumped = dumps(pd.DatetimeTZDtype("ns", zone))
+
+    def edit(schema):
+        schema["content"]["tz"]["__module__"] = "pathlib"
+        schema["content"]["tz"]["__class__"] = "Path"
+
+    with pytest.raises(ValueError, match="UTC, a fixed offset or a zoneinfo"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+def test_named_zones_need_trust():
+    # a named zone is a zoneinfo zone, whose data loading reads from the time
+    # zone database: the user trusts it explicitly, while UTC and fixed
+    # offsets need nothing beyond the pandas names
+    named = dumps(
+        pd.date_range("2024-01-01", periods=2, tz=zoneinfo.ZoneInfo("Asia/Tokyo"))
+    )
+    assert "zoneinfo.ZoneInfo" in get_untrusted_types(data=named)
+    with pytest.raises(UntrustedTypesFoundException, match="zoneinfo.ZoneInfo"):
+        loads(named, trusted=PANDAS_TYPES)
+    for tz in ["UTC", dt.timezone(dt.timedelta(hours=-3))]:
+        fixed = dumps(pd.date_range("2024-01-01", periods=2, tz=tz))
+        assert set(get_untrusted_types(data=fixed)) <= set(PANDAS_TYPES)
 
 
 def test_file_backed_zone_is_unsupported():
@@ -1299,13 +1294,10 @@ def assert_same_data(expected, actual):
         assert_same_data(expected.to_frame(index=False), actual.to_frame(index=False))
     elif isinstance(expected, pd.Index):
         assert expected.name == actual.name
-        if isinstance(expected, (pd.DatetimeIndex, pd.TimedeltaIndex)):
-            assert expected.freq == actual.freq
         np.testing.assert_array_equal(_as_objects(expected), _as_objects(actual))
     elif isinstance(expected, pd.DatetimeTZDtype):
-        # The zone of the version that wrote the file: pandas 3 makes zoneinfo
-        # zones from names, which pandas 2 builds as pytz and does not
-        # consider equal. The same zone, by its name.
+        # Named zones load as zoneinfo zones, which pandas 2 does not consider
+        # equal to the pytz zone it makes from a name: the same zone, by name.
         assert expected.unit == actual.unit
         assert str(expected.tz) == str(actual.tz)
     elif isinstance(expected, pd.CategoricalDtype):
@@ -1356,8 +1348,8 @@ def assert_same_strings(key, actual):
 )
 def test_load_file_of_other_pandas_version(path):
     # the names in the file are the public ones, which every version resolves
-    assert set(get_untrusted_types(file=path)) <= set(PANDAS_TYPES)
-    loaded = load(path, trusted=PANDAS_TYPES)
+    assert set(get_untrusted_types(file=path)) <= set(TRUSTED)
+    loaded = load(path, trusted=TRUSTED)
     assert_same_data(cross_version_objects(), loaded["common"])
     assert loaded["strings"]
     for key, strings in loaded["strings"].items():
@@ -1459,6 +1451,14 @@ def test_multiindex_is_validated():
 
     with pytest.raises(ValueError, match="must be integers"):
         _loads(_with_edited_files(dumped, float_codes))
+
+    def nan_level(schema, files):
+        level = schema["content"]["levels"]["content"][0]["content"]["values"]
+        files[level["file"]] = _npy(np.array([0.0, np.nan]))
+
+    float_index = pd.MultiIndex.from_arrays([[1.0, 0.0]])
+    with pytest.raises(ValueError, match="cannot hold missing values"):
+        _loads(_with_edited_files(dumps(float_index), nan_level))
     # a sortorder that holds is kept
     index = pd.MultiIndex(levels=[[0, 1]], codes=[[0, 1]], sortorder=1)
     assert _loads(dumps(index)).sortorder == 1
@@ -1500,8 +1500,8 @@ def test_scalar_values_must_be_numpy_scalars(obj, kind):
 
 @pytest.mark.parametrize(
     "tz, match",
-    [(5, "not a time zone name"), (None, "not a time zone name")]
-    + [("UTC+99:00", "not a known time zone")],
+    [(5, "not a time zone"), (None, "not a time zone")]
+    + [("UTC+99:00", "not a valid fixed offset")],
 )
 def test_timezone_names_are_validated(tz, match):
     dumped = dumps(pd.DatetimeTZDtype("ns", "UTC"))
@@ -1574,12 +1574,12 @@ def test_pandas_classes_have_one_name():
     # every pandas version: a trusted class, a class saved as an object, and
     # the instances in the same file all agree.
     frame = pd.DataFrame({"a": [1]})
-    dumped = dumps({"frame": frame, "cls": pd.DataFrame, "cat": pd.Categorical})
+    dumped = dumps({"frame": frame, "cat": pd.Categorical(["a"])})
     untrusted = get_untrusted_types(data=dumped)
     assert set(untrusted) <= set(PANDAS_TYPES), untrusted
-    loaded = loads(dumped, trusted=PANDAS_TYPES)
-    assert loaded["cls"] is pd.DataFrame and loaded["cat"] is pd.Categorical
-    assert loads(dumps(pd.DataFrame), trusted=[pd.DataFrame]) is pd.DataFrame
+    loaded = loads(dumped, trusted=[pd.DataFrame, pd.Categorical, *PANDAS_TYPES])
+    assert isinstance(loaded["cat"], pd.Categorical)
+    assert get_type_name(pd.Categorical) == "pandas.arrays.Categorical"
 
 
 def test_trusted_class_does_not_open_generic_loaders():
@@ -1674,20 +1674,20 @@ def test_zoneinfo_zones_stay_zoneinfo(make):
         _assert_vals_equal(obj, loaded)
 
 
-def test_zone_names_load_as_pandas_builds_them():
-    # a zone given by its name, pytz on pandas before 3.0, is loaded the same
-    # way, so that it equals the saved one there too
-    index = pd.date_range("2024-01-01", periods=2, tz="Europe/Berlin")
+def test_pytz_zones_load_as_zoneinfo_zones():
+    # pandas before 3.0 makes pytz zones from names: they are saved as the
+    # zoneinfo zone of the same name, with the same values
+    index = pd.date_range("2024-03-30", periods=3, freq="D", tz="Europe/Berlin")
     loaded = _loads(dumps(index))
-    _assert_vals_equal(index, loaded)
-    assert type(loaded.tz) is type(index.tz)
+    assert type(loaded.tz) is zoneinfo.ZoneInfo and str(loaded.tz) == "Europe/Berlin"
+    assert loaded.asi8.tolist() == index.asi8.tolist()
 
 
 def test_dateutil_zones_are_unsupported():
     dateutil_tz = pytest.importorskip("dateutil.tz")
     zone = dateutil_tz.gettz("Europe/Berlin")
     with pytest.raises(UnsupportedTypeException, match="dateutil"):
-        dumps(pd.date_range("2024-01-01", periods=2, tz=zone))
+        dumps(pd.DatetimeTZDtype("ns", zone))
 
 
 def test_dtype_without_state_holds_no_entries():
@@ -1703,12 +1703,3 @@ def test_dtype_without_state_holds_no_entries():
 
     with pytest.raises(ValueError, match="Expected the entries"):
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
-
-
-def test_freq_is_stored_as_a_dict():
-    # readable in the file and in visualize, rather than JSON inside JSON
-    dumped = dumps(pd.date_range("2024-01-01", periods=2, freq="W-SUN"))
-    with ZipFile(io.BytesIO(dumped)) as zip_file:
-        freq = json.loads(zip_file.read("schema.json"))["content"]["freq"]
-    assert freq["__loader__"] == "DictNode"
-    assert set(freq["content"]) == {"name", "n", "normalize", "kwds"}

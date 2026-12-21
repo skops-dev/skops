@@ -54,13 +54,17 @@ v0.17
   from other libraries that keep pandas objects in their fitted attributes,
   such as ``category_encoders``, can now be persisted. The pandas types are not
   trusted by default: pass ``skops.io.PANDAS_TYPES``, the names of every pandas
-  class skops builds, along with the other types you trust. The dtypes are
-  kept, including the missing value and, with pyarrow installed, the storage of
-  a string dtype, and so are the time zone, the ``freq`` of an index and the
-  ``attrs`` and ``flags`` of a Series or DataFrame. The pyarrow backed arrays
-  and dtypes, those with an ``ArrowDtype``, the period, interval and sparse
-  arrays, dtypes and indexes, the plain ``NumpyExtensionArray`` and the time
-  zones of dateutil are not supported yet. Files written by earlier versions
+  class skops builds, along with the other types you trust. A named time zone
+  is saved as a ``zoneinfo.ZoneInfo``, which has to be trusted explicitly as
+  well, since loading it reads the zone's data; UTC and fixed offsets need no
+  more than the pandas names. The dtypes are kept, including the missing value
+  and, with pyarrow installed, the storage of a string dtype, and so are the
+  ``attrs`` and ``flags`` of a Series or DataFrame; the ``freq`` of an index
+  is not. The pandas classes themselves, rather than their instances, cannot be
+  saved. The pyarrow backed arrays and dtypes, those with an ``ArrowDtype``,
+  the period, interval and sparse arrays, dtypes and indexes, the plain
+  ``NumpyExtensionArray`` and the time zones of dateutil are not supported
+  yet. Files written by earlier versions
   of skops with pandas 3 that hold pandas objects saved them through their
   state, and are refused as possibly malicious: load them with the version
   that wrote them and save the objects again. Dict keys can now only be of a

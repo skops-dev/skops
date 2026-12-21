@@ -277,19 +277,27 @@ A loader only accepts the classes it builds, so a file cannot name another
 pandas class, or a module of pandas such as its test suite, under a trusted
 name. These names are only accepted on skops' pandas loaders, so trusting them
 does not let the generic loaders, which call a class with arguments from the
-file, build pandas objects either.
+file, build pandas objects either. For the same reason the pandas classes
+themselves, rather than their instances, cannot be saved: a trusted class
+object could be called later by another trusted object, with arguments from
+the file.
+
+Time zone aware objects with UTC or a fixed offset need no more than the
+pandas names. A named zone, such as ``Europe/Berlin``, is saved as a
+``zoneinfo.ZoneInfo``, which :func:`skops.io.get_untrusted_types` lists and
+which you trust explicitly, since loading it reads the zone's data from the
+time zone database. pytz zones, which pandas before 3.0 makes from names, load
+as the zoneinfo zone of the same name, and zones of dateutil cannot be saved.
 
 The dtypes are kept, including the missing value of a string dtype,
 ``pandas.NA`` or ``NaN``, where the loading pandas version has them: strings
 with ``NaN`` as missing value load as object arrays on pandas 2.0, and on 2.1
 and 2.2 without pyarrow. The storage of a string dtype, python or pyarrow, is
 kept when pyarrow is installed, except that pandas 2.1 and 2.2 have strings
-with ``NaN`` as missing value only with pyarrow storage. Time zones are kept,
-those of ``zoneinfo`` and of pytz, while those of dateutil cannot be saved. The
-``freq`` of an index, and the ``attrs`` and
-``flags`` of a ``Series`` or ``DataFrame``, are kept too; an index whose
-``freq`` is an offset with other arguments than numbers and strings, such as
-the holidays of a ``CustomBusinessDay``, cannot be saved. The pyarrow backed
+with ``NaN`` as missing value only with pyarrow storage. The ``attrs`` and
+``flags`` of a ``Series`` or ``DataFrame`` are kept too, while the ``freq`` of
+an index is not, since restoring it would call pandas' offset constructors with
+arguments from the file. The pyarrow backed
 arrays and dtypes, those with an ``ArrowDtype``, are not supported yet, and
 neither are the period, interval and sparse arrays, dtypes and indexes, and the
 plain ``NumpyExtensionArray``. Files written by skops before 0.17 with pandas
