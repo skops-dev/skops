@@ -9,11 +9,13 @@ from collections import defaultdict
 from contextlib import suppress
 from datetime import timezone
 from functools import partial
+from typing import Any
 from zipfile import ZipFile
 
 import numpy as np
 import pytest
 from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer
 from sklearn.tree import DecisionTreeClassifier
 
@@ -39,7 +41,8 @@ from skops.io._general import (
     operator_func_get_state,
 )
 from skops.io._protocol import PROTOCOL
-from skops.io._utils import LoadContext, get_state, gettype
+from skops.io._utils import LoadContext, get_state, gettype, read_schema
+from skops.io.exceptions import UntrustedTypesFoundException
 from skops.io.tests._utils import make_load_context, make_save_context
 
 
@@ -823,3 +826,214 @@ def test_dict_key_types_aliased_to_enclosing_list_is_rejected(protocol):
         get_untrusted_types(data=data)
     with pytest.raises(ValueError, match=msg):
         loads(data)
+
+
+# Files up to protocol 2 are read by the OperatorFuncNode in skops.io.old, which
+# shares the checks of the current one, so each is tested in both readers.
+OPERATOR_FUNC_PROTOCOLS = DICT_PROTOCOLS
+
+
+def _json_state(content: str) -> dict:
+    """The state of a JsonNode with the given content."""
+    return {
+        "__class__": "str",
+        "__module__": "builtins",
+        "__loader__": "JsonNode",
+        "content": content,
+    }
+
+
+def _get_node(data: bytes, trusted=None) -> Any:
+    """Return the root node of a skops dump."""
+    with ZipFile(io.BytesIO(data)) as zip_file:
+        schema, load_context = read_schema(zip_file)
+        return get_tree(schema, load_context, trusted=trusted)
+
+
+@pytest.mark.parametrize(
+    "func, names, arg",
+    [
+        (
+            operator.methodcaller("__getitem__", slice(1, None)),
+            ["operator.methodcaller.__getitem__"],
+            "banana",
+        ),
+        (
+            operator.attrgetter("real", "__class__.__name__"),
+            ["operator.attrgetter.__class__.__name__", "operator.attrgetter.real"],
+            3.5,
+        ),
+        # a name which is a NumPy string is saved as a plain string
+        (operator.attrgetter(np.str_("real")), ["operator.attrgetter.real"], 3.5),
+        (operator.itemgetter(0, "a"), [], {0: 1, "a": 2}),
+    ],
+    ids=["methodcaller", "attrgetter", "attrgetter-numpy-str", "itemgetter"],
+)
+@OPERATOR_FUNC_PROTOCOLS
+def test_operator_func_names_are_audited(func, names, arg, protocol):
+    # The type of a methodcaller or an attrgetter does not tell which method it
+    # calls or which attributes it reads, so these are reported next to the
+    # type, and a file is not loaded by trusting the type alone. The other
+    # arguments of a methodcaller are not names, and an itemgetter has none.
+    data = _with_protocol(dumps(func), protocol)
+    type_name = f"operator.{type(func).__name__}"
+    assert get_untrusted_types(data=data) == [type_name] + names
+
+    # every name has to be trusted
+    for name in names:
+        trusted = [type_name] + [other for other in names if other != name]
+        with pytest.raises(UntrustedTypesFoundException, match=re.escape(name)):
+            loads(data, trusted=trusted)
+        # which is what ``visualize`` marks the node as unsafe for
+        assert not _get_node(data, trusted).is_self_safe()
+
+    trusted = [type_name] + names
+    loaded = loads(data, trusted=trusted)
+    assert loaded(arg) == func(arg)
+    node = _get_node(data, trusted)
+    assert node.is_self_safe() and node.is_safe()
+
+
+def test_operator_func_names_in_pipeline_are_audited(monkeypatch):
+    # Each step of a pipeline hands its output to the next one, so a chain of
+    # methodcallers can walk from the input to any object reachable from it and
+    # call it. What such a file does when it is used is in the method names,
+    # which the audit used to leave out: it only listed
+    # ``operator.methodcaller``.
+    methods = ["__getattribute__", "__getitem__", "__call__"]
+    pipeline = make_pipeline(
+        *[FunctionTransformer(func=operator.methodcaller(name)) for name in methods]
+    )
+    data = dumps(pipeline)
+    names = sorted(f"operator.methodcaller.{name}" for name in methods)
+    assert get_untrusted_types(data=data) == ["operator.methodcaller"] + names
+
+    def unreachable_construct(self):
+        raise AssertionError("OperatorFuncNode._construct should not be reached")
+
+    monkeypatch.setattr(OperatorFuncNode, "_construct", unreachable_construct)
+    with pytest.raises(UntrustedTypesFoundException) as exc_info:
+        loads(data, trusted=["operator.methodcaller"])
+    for name in names:
+        assert name in str(exc_info.value)
+
+
+@pytest.mark.parametrize("name", ["call", "getitem"])
+@OPERATOR_FUNC_PROTOCOLS
+def test_operator_func_other_operator_name_is_rejected(monkeypatch, name, protocol):
+    # The node looks its class up in the operator module and calls it with the
+    # arguments of the file, so only the three types it is written for are
+    # accepted. ``operator.call``, which exists since Python 3.11, would call
+    # its first argument with the other ones. The name is checked before the
+    # arguments are read.
+    data = _replace_child(dumps(operator.itemgetter(0)), ["__class__"], name)
+    data = _with_protocol(data, protocol)
+
+    def unreachable_init(self, *args, **kwargs):
+        raise AssertionError("TupleNode.__init__ should not be reached")
+
+    monkeypatch.setattr(TupleNode, "__init__", unreachable_init)
+    msg = f"Expected one of attrgetter, itemgetter, methodcaller .* got {name}"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=[f"operator.{name}"])
+
+
+@pytest.mark.parametrize(
+    "func, index, name_state, got",
+    [
+        (operator.methodcaller("upper"), 0, SLICE_STATE, "SliceNode"),
+        (operator.methodcaller("upper"), 0, _json_state("1"), "int"),
+        (operator.methodcaller("upper"), 0, _json_state("not JSON"), "JsonNode"),
+        (operator.attrgetter("real", "imag"), 1, SLICE_STATE, "SliceNode"),
+    ],
+    ids=[
+        "methodcaller-node",
+        "methodcaller-number",
+        "methodcaller-invalid-json",
+        "attrgetter-node",
+    ],
+)
+@OPERATOR_FUNC_PROTOCOLS
+def test_operator_func_name_not_a_string_is_rejected(
+    func, index, name_state, got, protocol
+):
+    # The names are read from the file to be audited, so each of them has to be
+    # saved as a string. Any other node there, whose value is only known once
+    # it is constructed, is refused while the file is read.
+    data = _replace_child(dumps(func), ["attrs", "content", index], name_state)
+    data = _with_protocol(data, protocol)
+    type_name = f"operator.{type(func).__name__}"
+    msg = f"Expected a string as the name used by {type_name}, got {got}"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=[type_name])
+
+
+@OPERATOR_FUNC_PROTOCOLS
+def test_operator_func_attrs_aliased_to_enclosing_tuple_is_rejected(protocol):
+    # Through ``__id__`` a file can point the arguments at a tuple which holds
+    # the function and is still being loaded, so there is no name to read yet.
+    data = dumps((operator.methodcaller("upper"),))
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    alias = {
+        "__class__": "tuple",
+        "__module__": "builtins",
+        "__loader__": "TupleNode",
+        "__id__": schema["__id__"],
+    }
+    data = _replace_child(data, ["content", 0, "attrs"], alias)
+    data = _with_protocol(data, protocol)
+    msg = "got a tuple which is still being loaded"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=["operator.methodcaller"])
+
+
+@OPERATOR_FUNC_PROTOCOLS
+def test_operator_func_name_is_not_copied(protocol):
+    # A file can refer to one name any number of times through its ``__id__``.
+    # The nodes then share one string instead of holding a copy each, so that
+    # the audit does not need more memory than the file accounts for.
+    funcs = (operator.attrgetter("real", "real"), operator.attrgetter("real"))
+    first, second = _get_node(_with_protocol(dumps(funcs), protocol)).content
+    assert first.names[0] is first.names[1] is second.names[0]
+
+
+@pytest.mark.parametrize("loader", ["ConstructorFromReduceNode", "LossNode"])
+@pytest.mark.parametrize(
+    "module, name",
+    [
+        ("operator", "methodcaller"),
+        ("_operator", "methodcaller"),
+        ("operator", "attrgetter"),
+    ],
+)
+def test_operator_func_from_another_node_is_rejected(loader, module, name):
+    # These nodes call the type named in the file with arguments of the file
+    # too. A methodcaller built that way would call a method the audit does not
+    # report, so it is only loaded from its own node, whichever module the file
+    # names its type through.
+    args = {
+        "__class__": "tuple",
+        "__module__": "builtins",
+        "__loader__": "TupleNode",
+        "content": [_json_state('"upper"')],
+    }
+    state = {
+        "__class__": name,
+        "__module__": module,
+        "__loader__": loader,
+        # the arguments of a ConstructorFromReduceNode and of a LossNode
+        "content": args,
+        "__reduce__": {"args": args},
+    }
+    data = _replace_child(dumps([None]), ["content", 0], state)
+    type_name = f"{module}.{name}"
+    assert get_untrusted_types(data=data) == [type_name]
+    msg = f"Expected operator.{name} to be saved as an OperatorFuncNode"
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=[type_name])

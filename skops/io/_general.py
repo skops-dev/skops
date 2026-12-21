@@ -739,7 +739,9 @@ class ConstructorFromReduceNode(Node):
         self.children = {"content": self.content}
 
     def _construct(self):
-        return gettype(self.module_name, self.class_name)(*self.content.construct())
+        cls = gettype(self.module_name, self.class_name)
+        _check_not_operator_func(cls)
+        return cls(*self.content.construct())
 
 
 class ObjectNode(Node):
@@ -949,6 +951,13 @@ def operator_func_get_state(obj: Any, save_context: SaveContext) -> dict[str, An
             f"Unsupported __reduce__ output for {obj.__class__.__name__}: "
             f"{obj.__reduce__()!r}"
         )
+    if not isinstance(obj, operator.itemgetter):
+        # The names, i.e. every argument of an attrgetter and the first one of
+        # a methodcaller, are saved as plain strings for ``OperatorFuncNode``
+        # to audit them. A subclass of str such as ``np.str_`` would be saved
+        # through another node.
+        n_names = 1 if isinstance(obj, operator.methodcaller) else len(args)
+        args = tuple(str.__str__(arg) for arg in args[:n_names]) + args[n_names:]
     res = {
         "__class__": obj.__class__.__name__,
         "__module__": "operator",
@@ -957,6 +966,85 @@ def operator_func_get_state(obj: Any, save_context: SaveContext) -> dict[str, An
         "kwargs": get_state(kwargs, save_context),
     }
     return res
+
+
+# The only callables an ``OperatorFuncNode`` builds. It looks its class up in
+# the ``operator`` module, where e.g. ``call`` would call an object taken from
+# the file with arguments taken from the file.
+_OPERATOR_FUNCS = ("attrgetter", "itemgetter", "methodcaller")
+
+
+def _check_operator_func_class(class_name: str) -> None:
+    """Raise ``ValueError`` if ``class_name`` is not one of ``_OPERATOR_FUNCS``."""
+    if class_name not in _OPERATOR_FUNCS:
+        raise ValueError(
+            f"Expected one of {', '.join(_OPERATOR_FUNCS)} from the operator "
+            f"module, got {class_name}. This is probably due to a corrupted or a "
+            "malicious file."
+        )
+
+
+def _check_not_operator_func(cls: Any) -> None:
+    """Raise ``ValueError`` if ``cls`` is ``attrgetter`` or ``methodcaller``.
+
+    Called by the nodes which call a type named in the file with arguments
+    from the file, so that only ``OperatorFuncNode``, which audits the names,
+    builds one of them. The type itself is compared, since a file can name it
+    through another module, e.g. ``_operator``.
+    """
+    if cls is operator.attrgetter or cls is operator.methodcaller:
+        raise ValueError(
+            f"Expected operator.{cls.__name__} to be saved as an "
+            "OperatorFuncNode. This is probably due to a corrupted or a malicious "
+            "file."
+        )
+
+
+def _get_operator_func_names(class_name: str, attrs: Node) -> list[str]:
+    """Return the names an operator function looks up, to be audited.
+
+    A ``methodcaller`` calls the method named by its first argument and an
+    ``attrgetter`` reads the attributes named by its arguments, so the type
+    alone does not tell what loading it gives access to. ``OperatorFuncNode``
+    reports each name as ``operator.<class>.<name>``, like the
+    ``<type>.<method>`` reported by ``MethodNode``, and it has to be trusted as
+    well. The names are read while the file is read, so each has to be saved
+    as a string.
+
+    An ``itemgetter`` only does ``obj[item]``: an item picks an entry of the
+    object it is given and names nothing to look up or call, so it has no
+    names. Used by the ``OperatorFuncNode`` of every protocol.
+    """
+    if class_name == "itemgetter":
+        return []
+    # A ``__id__`` can alias the arguments to a tuple which is still being
+    # loaded, e.g. one that encloses the function, and has no content yet.
+    content = getattr(attrs, "content", None)
+    if not isinstance(content, list):
+        raise ValueError(
+            f"Expected a tuple of arguments for operator.{class_name}, got a "
+            "tuple which is still being loaded. This is probably due to a "
+            "corrupted or a malicious file."
+        )
+    # every argument of an attrgetter is a name, only the first of a methodcaller
+    nodes = content if class_name == "attrgetter" else content[:1]
+    names = []
+    for node in nodes:
+        try:
+            # A ``JsonNode`` only parses JSON, and keeps the value, which is
+            # the one the function is built with. A node referenced many times
+            # through its ``__id__`` gives the same string each time, not a copy.
+            name = node.construct() if isinstance(node, JsonNode) else node
+        except (TypeError, ValueError):
+            name = node
+        if not isinstance(name, str):
+            raise ValueError(
+                f"Expected a string as the name used by operator.{class_name}, "
+                f"got {type(name).__name__}. This is probably due to a corrupted "
+                "or a malicious file."
+            )
+        names.append(name)
+    return names
 
 
 class OperatorFuncNode(Node):
@@ -972,16 +1060,30 @@ class OperatorFuncNode(Node):
                 f"Expected module 'operator', got {self.module_name}. This is probably"
                 " due to a corrupted or a malicious file."
             )
+        _check_operator_func_class(self.class_name)
         self.trusted = self._get_trusted(trusted, [])
         self.attrs = get_tree(
             state["attrs"], load_context, trusted=trusted, allowed_types=(TupleNode,)
         )
+        self.names = _get_operator_func_names(self.class_name, self.attrs)
         # ``kwargs`` was added in protocol 3; older files are read by the node
         # in ``skops/io/old/_general_v2.py``
         self.kwargs = get_tree(
             state["kwargs"], load_context, trusted=trusted, allowed_types=(DictNode,)
         )
         self.children = {"attrs": self.attrs, "kwargs": self.kwargs}
+
+    def _get_untrusted_names(self) -> set[str]:
+        """The names which are not trusted, as the audit reports them."""
+        prefix = f"operator.{self.class_name}."
+        return {prefix + name for name in set(self.names)} - set(self.trusted)
+
+    def is_self_safe(self) -> bool:
+        # the names have to be trusted as well as the type
+        return super().is_self_safe() and not self._get_untrusted_names()
+
+    def get_unsafe_set(self) -> set[str]:
+        return super().get_unsafe_set() | self._get_untrusted_names()
 
     def _construct(self):
         op = getattr(operator, self.class_name)

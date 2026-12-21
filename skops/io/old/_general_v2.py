@@ -15,20 +15,24 @@ PROTOCOL = 2
 # state so that ``methodcaller`` objects with keyword arguments round trip, and
 # the current ``OperatorFuncNode`` in ``skops.io._general`` requires it. Files
 # up to protocol 2 have no such entry and are read here as before, with the
-# positional arguments only.
-class OperatorFuncNode(Node):
+# positional arguments only. The class derives from the current node for its
+# audit, ``is_self_safe`` and ``get_unsafe_set``, which is the same for every
+# protocol.
+class OperatorFuncNode(_general.OperatorFuncNode):
     def __init__(
         self,
         state: dict[str, Any],
         load_context: LoadContext,
         trusted: TrustedTypes | None = None,
     ) -> None:
-        super().__init__(state, load_context, trusted)
+        Node.__init__(self, state, load_context, trusted)
         if self.module_name != "operator":  # pragma: no cover
             raise ValueError(
                 f"Expected module 'operator', got {self.module_name}. This is probably"
                 " due to a corrupted or a malicious file."
             )
+        # the same checks as the current ``OperatorFuncNode``
+        _general._check_operator_func_class(self.class_name)
         self.trusted = self._get_trusted(trusted, [])
         self.attrs = get_tree(
             state["attrs"],
@@ -36,6 +40,7 @@ class OperatorFuncNode(Node):
             trusted=trusted,
             allowed_types=(_general.TupleNode,),
         )
+        self.names = _general._get_operator_func_names(self.class_name, self.attrs)
         self.children = {"attrs": self.attrs}
 
     def _construct(self):

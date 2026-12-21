@@ -1442,22 +1442,25 @@ def test_persist_operator(op):
 
 
 @pytest.mark.parametrize(
-    "func",
+    "func, method",
     [
-        operator.methodcaller("upper"),
-        operator.methodcaller("replace", "a", "b"),
-        operator.methodcaller("split", "a", maxsplit=1),
-        operator.methodcaller("split", maxsplit=1),
+        (operator.methodcaller("upper"), "upper"),
+        (operator.methodcaller("replace", "a", "b"), "replace"),
+        (operator.methodcaller("split", "a", maxsplit=1), "split"),
+        (operator.methodcaller("split", maxsplit=1), "split"),
+        (operator.methodcaller(np.str_("split"), maxsplit=1), "split"),
     ],
-    ids=["no-args", "args", "args-and-kwargs", "kwargs"],
+    ids=["no-args", "args", "args-and-kwargs", "kwargs", "numpy-str-name"],
 )
-def test_persist_methodcaller(func):
+def test_persist_methodcaller(func, method):
     # methodcaller with keyword arguments reduces to a partial that holds the
     # method name and the keyword arguments; they used to be dropped when
     # saving, so the file could not be loaded.
     dumped = dumps(func)
-    assert get_untrusted_types(data=dumped) == ["operator.methodcaller"]
-    loaded = loads(dumped, trusted=["operator.methodcaller"])
+    # the method it calls is reported next to the type and has to be trusted
+    untrusted = ["operator.methodcaller", f"operator.methodcaller.{method}"]
+    assert get_untrusted_types(data=dumped) == untrusted
+    loaded = loads(dumped, trusted=untrusted)
     assert type(loaded) is operator.methodcaller
     assert loaded("a b a") == func("a b a")
 

@@ -338,16 +338,20 @@ def test_random_generator_v1_wrong_child_type_is_rejected(save_context):
 
 
 @pytest.mark.parametrize(
-    "func, arg",
+    "func, arg, names",
     [
-        (operator.attrgetter("real"), 3.5),
-        (operator.itemgetter(1), "banana"),
-        (operator.methodcaller("replace", "a", "b"), "banana"),
+        (operator.attrgetter("real"), 3.5, ["operator.attrgetter.real"]),
+        (operator.itemgetter(1), "banana", []),
+        (
+            operator.methodcaller("replace", "a", "b"),
+            "banana",
+            ["operator.methodcaller.replace"],
+        ),
     ],
     ids=["attrgetter", "itemgetter", "methodcaller"],
 )
 @pytest.mark.parametrize("protocol", [0, 1, 2])
-def test_operator_func_v2(save_context, func, arg, protocol):
+def test_operator_func_v2(save_context, func, arg, names, protocol):
     # Up to protocol 2 an OperatorFuncNode state had no "kwargs" entry. Such
     # files, whichever of these protocols they were written with, are read by
     # the protocol-2 node in skops.io.old, and load and behave as before.
@@ -373,9 +377,11 @@ def test_operator_func_v2(save_context, func, arg, protocol):
         node = get_tree(schema, load_context, trusted=None)
     assert isinstance(node, OperatorFuncNodeV2)
 
-    type_name = f"operator.{type(func).__name__}"
-    assert get_untrusted_types(data=downgraded) == [type_name]
-    loaded = loads(downgraded, trusted=[type_name])
+    # as for the current node, the attribute or method the function looks up is
+    # reported next to its type
+    untrusted = [f"operator.{type(func).__name__}"] + names
+    assert get_untrusted_types(data=downgraded) == untrusted
+    loaded = loads(downgraded, trusted=untrusted)
     assert loaded(arg) == func(arg)
 
 

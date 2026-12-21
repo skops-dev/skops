@@ -5,7 +5,13 @@ from typing import Any
 from sklearn.tree._tree import Tree
 
 from ._audit import Node, get_tree
-from ._general import DictNode, TupleNode, TypeNode, unsupported_get_state
+from ._general import (
+    DictNode,
+    TupleNode,
+    TypeNode,
+    _check_not_operator_func,
+    unsupported_get_state,
+)
 from ._protocol import PROTOCOL
 from ._utils import (
     LoadContext,
@@ -188,8 +194,9 @@ class ReduceNode(Node):
         }
 
     def _construct(self):
-        args = self.args.construct()
         constructor = gettype(self.constructor.module_name, self.constructor.class_name)
+        _check_not_operator_func(constructor)
+        args = self.args.construct()
         instance = constructor(*args)
         attrs = self.attrs.construct()
         if not attrs:
