@@ -1349,6 +1349,15 @@ class TestTableSection:
         else:
             assert "<details>" not in output
 
+    def test_pipe_in_header_and_entry(self):
+        table = {"P(y|x)": ["wet|dry", r"wet\|dry"], "score": [0.9, 0.8]}
+        section = TableSection(title="", content="", table=table)
+
+        header, _, first, second = section.format().splitlines()
+        assert _strip_multiple_chars(header, " ") == r"| P(y\|x) | score |"
+        assert _strip_multiple_chars(first, " ") == r"| wet\|dry | 0.9 |"
+        assert _strip_multiple_chars(second, " ") == r"| wet\|dry | 0.8 |"
+
     def test_line_break_in_entry(self, table_dict):
         # Line breaks are not allowed inside markdown tables, so check that
         # they're removed. We test 3 conditions here:
