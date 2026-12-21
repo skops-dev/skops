@@ -11,6 +11,20 @@ skops Changelog
 
 v0.17
 -----
+- Dicts are now loaded exactly as they were saved: a key is stored like any
+  other object instead of as a JSON string. Keys of any type which can be
+  persisted are supported, such as ``None``, tuples and ``frozenset``, every
+  key keeps its type and value, where a ``False`` key used to be loaded as
+  ``True``, and keys which are the same once written as JSON, such as ``1``
+  and ``"1"``, ``True`` and ``"true"``, or two NaN keys, are all kept. The
+  keys are audited like the values, so a key of an untrusted type is reported
+  by :func:`skops.io.get_untrusted_types`. This changes how protocol 3 stores
+  dicts; files written with an earlier protocol load as before, while files
+  written by a development version of v0.17 have to be saved again.
+  :pr:`583` by `Adrin Jalali`_.
+- Saving an object which holds many NumPy scalars or arrays, such as a
+  ``CountVectorizer`` with ``max_features``, no longer takes a time which is
+  quadratic in their number. :pr:`583` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
@@ -40,21 +54,17 @@ v0.17
   ``functools.partial`` are stored as a dict. A file that does not is refused
   with an error while it is read, before anything in it is audited or
   constructed, instead of failing with an unrelated error, or being accepted,
-  during construction. The key types of a dict are likewise required to be a
-  list with one type entry per key, which is checked while the file is read.
-  Since each key type is called on its key when the dict is built, each must
-  also be the type of a key skops can save, a str, int, float or NumPy scalar
-  type, which is checked before any of them is called. A function named there,
-  such as ``builtins.eval`` trusted by the user, or a type trusted by default
-  such as ``tuple``, is refused instead of being called on a key taken from
-  the file. Both checks apply in the current and in older protocols. Saving a
-  dict that holds a ``property`` object as a value used to keep the key type
-  of that skipped entry, which paired the remaining key types with the wrong
-  keys on load; it no longer does. Saving a dict whose keys would be written
-  as the same JSON key, such as ``1`` and ``"1"``, ``True`` and ``"true"``, or
-  two NaN keys, now raises an ``UnsupportedTypeException`` instead of writing
-  a file that keeps only one of them. Files saved by earlier versions from a
-  dict holding a ``property`` value, or with such colliding keys, are now
+  during construction. In files written with protocol 2 or earlier, where the
+  keys of a dict are stored as JSON strings along with their types, the key
+  types are likewise required to be a list with one type entry per key, which
+  is checked while the file is read. Since each key type is called on its key
+  when the dict is built, each must also be the type of a key these versions
+  could save, a str, int, float or NumPy scalar type, which is checked before
+  any of them is called. A function named there, such as ``builtins.eval``
+  trusted by the user, or a type trusted by default such as ``tuple``, is
+  refused instead of being called on a key taken from the file. Files saved by
+  these versions from a dict holding a ``property`` value, or with keys which
+  were written as the same JSON key, such as ``1`` and ``"1"``, are now
   refused when they are loaded. :pr:`547` and :pr:`570` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to

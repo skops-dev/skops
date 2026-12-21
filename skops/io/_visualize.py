@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import io
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 from zipfile import ZipFile
 
 from ._audit import VALID_NODE_CHILD_TYPES, Node, get_tree
-from ._general import BytearrayNode, BytesNode, FunctionNode, JsonNode, ListNode
+from ._general import BytearrayNode, BytesNode, DictNode, FunctionNode, JsonNode
 from ._numpy import NdArrayNode
 from ._scipy import SparseMatrixNode
 from ._utils import TrustedTypes, read_schema
@@ -198,6 +199,52 @@ def pretty_print_tree(
             print(f" {node.key}: {label}")
 
 
+def _get_dict_key_name(key: Node) -> str | None:
+    """Return the name to show the value of a dict entry under, if any.
+
+    This is the key itself if it is a str, int, float, bool or None.
+    """
+    if not isinstance(key, JsonNode):
+        return None
+    try:
+        name = json.loads(key.content)
+    except (TypeError, ValueError, RecursionError):
+        # not what skops writes; the key is shown as the node it is instead
+        return None
+    # a str as it is, anything else as JSON, e.g. 1, true or null
+    return name if isinstance(name, str) else key.content
+
+
+def _get_dict_children(node: DictNode) -> list[tuple[str, Node]]:
+    """Return the children of a dict node and the names to show them under.
+
+    A value is shown under its key if the key has a name, see
+    ``_get_dict_key_name``. Any other key is a node of its own, shown as "key"
+    and followed by its value, shown as "value".
+    """
+    content: Any = node.content
+    if "key_types" in node.children:
+        # A file up to protocol 2, where the keys are JSON strings. The list
+        # of their types, which skops added to get the keys back, is noise and
+        # only shown if it is not safe.
+        key_types: Any = node.children["key_types"]
+        children = list(content.items())
+        if not key_types.is_safe():
+            children.insert(0, ("key_types", key_types))
+        return children
+
+    children = []
+    for key, value in content:
+        name = _get_dict_key_name(key)
+        if name is None:
+            children += [("key", key), ("value", value)]
+        else:
+            children.append((name, value))
+    if node.attrs is not None:
+        children.append(("attrs", node.attrs))
+    return children
+
+
 def walk_tree(
     node: VALID_NODE_CHILD_TYPES | dict[str, VALID_NODE_CHILD_TYPES],
     node_name: str = "root",
@@ -225,8 +272,7 @@ def walk_tree(
         The current node to visit. Children are visited recursively.
 
     node_name: str (default="root")
-        The key to the current node. If "key_types" is encountered, it is
-        skipped.
+        The key to the current node.
 
     level: int (default=0)
         The current level of nesting.
@@ -245,17 +291,6 @@ def walk_tree(
         A dataclass containing the aforementioned information.
 
     """
-    # key_types is not helpful, as it is artificially added by skops to
-    # circumvent the fact that json only allows keys to be strings. It is not
-    # useful to the user and adds a lot of noise, thus skip key_types.
-    if node_name == "key_types":
-        if isinstance(node, ListNode) and node.is_safe():
-            return
-        raise ValueError(
-            "An invalid 'key_types' node was encountered, please report the issue "
-            "here: https://github.com/skops-dev/skops/issues"
-        )
-
     if isinstance(node, dict):
         num_nodes = len(node)
         for i, (key, val) in enumerate(node.items(), start=1):
@@ -309,11 +344,24 @@ def walk_tree(
     if isinstance(node, SKIPPED_TYPES) or is_circular:
         return
 
+    _ancestors = _ancestors | {id(node)}
+    if isinstance(node, DictNode):
+        children = _get_dict_children(node)
+        for i, (name, child) in enumerate(children, start=1):
+            yield from walk_tree(
+                child,
+                node_name=name,
+                level=level + 1,
+                is_last=i == len(children),
+                _ancestors=_ancestors,
+            )
+        return
+
     yield from walk_tree(
         node.children,
         node_name=node_name,
         level=level + 1,
-        _ancestors=_ancestors | {id(node)},
+        _ancestors=_ancestors,
     )
 
 

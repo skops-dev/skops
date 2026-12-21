@@ -49,7 +49,12 @@ def ndarray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
             # ephemeral objects, the same id might otherwise be reused.
             obj_id = save_context.memoize(obj)
             f_name = f"{obj_id}.npy"
-            if f_name not in save_context.zip_file.namelist():
+            # ``getinfo`` is a dict lookup, where looking through ``namelist()``
+            # for each array makes saving many of them, e.g. the NumPy scalar
+            # keys of a dict, quadratic.
+            try:
+                save_context.zip_file.getinfo(f_name)
+            except KeyError:
                 save_context.zip_file.writestr(f_name, data_buffer.getbuffer())
             res.update(type="numpy", file=f_name)
     except ValueError:
@@ -303,10 +308,10 @@ class RandomGeneratorNode(Node):
         # We close that gap by pulling the name out here and declaring it in
         # ``get_unsafe_set`` as ``numpy.random.<name>``, so it goes through the
         # same trust review as every other type we load.
-        self.bit_generator_name = self._get_bit_generator_name(
+        bit_generator_name = self._get_bit_generator_name(
             state["content"]["bit_generator"]
         )
-        if self.bit_generator_name is None:
+        if bit_generator_name is None:
             # A genuine file always stores the name where we expect it, so not
             # finding it means the file is corrupted or has been tampered with.
             # We can't build the object and there is no meaningful type to put
@@ -318,17 +323,28 @@ class RandomGeneratorNode(Node):
                 "numpy.random.Generator state. This is probably due to a "
                 "corrupted or a malicious file."
             )
+        self.bit_generator_name = bit_generator_name
 
     @staticmethod
     def _get_bit_generator_name(bit_generator_state: dict[str, Any]) -> str | None:
         # Read the class name out of the raw (not-yet-constructed) state. numpy
         # stores it under the ``bit_generator`` key of the state dict, which we
-        # serialise as a ``DictNode`` whose values are ``JsonNode``s -- hence
-        # the ``["content"]["bit_generator"]["content"]`` path and ``json.loads``
-        # of the stored literal. Return ``None`` if the file doesn't have that
-        # exact shape; the caller turns that into an error.
+        # serialise as a ``DictNode`` whose keys and values are ``JsonNode``s --
+        # hence the ``json.loads`` of the stored literal. Return ``None`` if the
+        # file doesn't have that exact shape; the caller turns that into an
+        # error.
         try:
-            name_state = bit_generator_state["content"]["bit_generator"]
+            content = bit_generator_state["content"]
+            if isinstance(content, dict):
+                # up to protocol 2 the entries of a dict are a JSON object
+                name_state = content["bit_generator"]
+            else:
+                # [key, value] pairs, of which exactly one has to hold the name
+                (name_state,) = [
+                    value
+                    for key, value in content
+                    if key["content"] == '"bit_generator"'
+                ]
             name = json.loads(name_state["content"])
         except (KeyError, TypeError, ValueError):
             return None
@@ -354,7 +370,8 @@ class RandomGeneratorNode(Node):
         seed_seq = seed_seq_cls(**seed_seq_state)
 
         bit_generator_state = self.bit_generator_state.construct()
-        bit_generator_name = bit_generator_state["bit_generator"]
+        # the name which was audited, see ``get_unsafe_set``
+        bit_generator_name = self.bit_generator_name
         bit_generator_cls = gettype("numpy.random", bit_generator_name)
         # Second line of defence, independent of the audit above. ``gettype`` is
         # just ``getattr(numpy.random, name)``; retrieving the attribute is

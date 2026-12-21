@@ -1,9 +1,9 @@
+import enum
 import importlib
 import inspect
 import io
 import json
 import operator
-import re
 import struct
 import sys
 import warnings
@@ -971,11 +971,14 @@ def test_metainfo():
             "__module__": "sklearn.linear_model",
         },
     }
+
+    def get_entries(state):
+        # the entries of a dict are saved as [key, value] pairs
+        return {json.loads(key["content"]): val for key, val in state["content"]}
+
     # check both the top level state and the nested state
-    states = (
-        schema["content"]["content"],
-        schema["content"]["content"]["nested_"]["content"],
-    )
+    attrs = get_entries(schema["content"])
+    states = (attrs, get_entries(attrs["nested_"]))
     for key, val_expected in expected.items():
         for state in states:
             val_state = state[key]
@@ -1575,9 +1578,7 @@ def test_dictionary(cls):
 
 
 def test_dictionary_with_property_value():
-    # A ``property`` value is not saved, and the type of its key has to be
-    # dropped with it, otherwise the remaining key types are paired with the
-    # wrong keys on load, here giving the str key "1" instead of the int 1.
+    # an entry whose value is a ``property`` is not saved
     obj = {"skipped": property(), 1: 5}
     loaded_obj = loads(dumps(obj))
     assert loaded_obj == {1: 5}
@@ -1588,59 +1589,151 @@ def test_dictionary_with_property_value():
     [
         {1: "a", "1": "b"},
         {True: "a", "true": "b"},
+        {False: "a", True: "b"},
+        {None: "a", "null": "b"},
         {1.5: "a", "1.5": "b"},
-        {np.float64(1.0): "a", "1.0": "b"},
-        {np.int64(1): "a", "1": "b"},
-        {float("nan"): "a", float("nan"): "b"},
         {float("inf"): "a", "Infinity": "b"},
-        OrderedDict({1: "a", "1": "b"}),
+        {np.int64(1): "a", "1": "b"},
+        {np.float32(1.5): "a", "1.5": "b"},
+        {np.bool_(False): "a", np.bool_(True): "b"},
+        {np.str_("x"): "a", 2: "b"},
+        {(1, 2): "a", (1, (2, "3")): "b"},
+        {b"key": "a", "key": "b"},
+        {"a": {1: {None: "b"}, "1": {(1,): "c"}}},
+        OrderedDict([(2, "a"), ("2", "b"), (1, "c")]),
         defaultdict(str, {1: "a", "1": "b"}),
     ],
     ids=[
         "int",
         "bool",
+        "false",
+        "none",
         "float",
-        "numpy-float",
-        "numpy-int",
-        "nan",
         "inf",
+        "numpy-int",
+        "numpy-float",
+        "numpy-bool",
+        "numpy-str",
+        "tuple",
+        "bytes",
+        "nested",
         "ordered",
         "default",
     ],
 )
-def test_dictionary_with_keys_colliding_in_json_raises(obj):
-    # The keys of a dict are written as JSON strings, so these would be saved
-    # under the same key and only one entry read back. Loading refuses such a
-    # file, since its key types no longer match its entries, so it is refused
-    # when it is saved. The error names the keys as they are in the dict.
-    first_key = next(iter(obj))
-    msg = re.escape(f"the keys {first_key!r} and")
-    with pytest.raises(UnsupportedTypeException, match=msg):
-        dumps(obj)
-
-
-@pytest.mark.parametrize("key", [(1, 2), 1j], ids=["tuple", "complex"])
-def test_dictionary_with_key_not_supported_by_json_raises(key):
-    # JSON only has keys of these types, so ``json.dumps`` refuses the rest
-    msg = "keys must be str, int, float, bool or None"
-    with pytest.raises(TypeError, match=msg):
-        dumps({key: 1})
-
-
-def test_dictionary_with_mixed_key_types():
-    # bool keys are left out: they are rebuilt with ``bool("false")``, which
-    # gives True, a separate issue
-    obj = {
-        1: "int",
-        "x": "str",
-        "2": "digit str",
-        2.5: "float",
-        np.int64(3): "numpy int",
-        np.float32(4.5): "numpy float",
-    }
+def test_dictionary_keys_round_trip(obj):
+    # A key is saved like any other object, so it is loaded with the type and
+    # the value it had. As the key of a JSON object it would be a string, and
+    # 1 and "1" the same key.
     loaded_obj = loads(dumps(obj))
-    assert loaded_obj == obj
+    assert type(loaded_obj) is type(obj)
+    assert list(loaded_obj.items()) == list(obj.items())
     assert [type(key) for key in loaded_obj] == [type(key) for key in obj]
+
+
+def test_dictionary_with_nan_keys():
+    # NaN is not equal to itself, so each NaN object is a key of its own
+    nan = float("nan")
+    obj = [nan, {nan: "a", float("nan"): "b", np.float64("nan"): "c"}]
+    loaded_nan, loaded_dict = loads(dumps(obj))
+    assert list(loaded_dict.values()) == ["a", "b", "c"]
+    assert [type(key) for key in loaded_dict] == [float, float, np.float64]
+    assert all(np.isnan(key) for key in loaded_dict)
+    # and an object used twice is loaded once
+    assert loaded_dict[loaded_nan] == "a"
+
+
+class StrKey(str):
+    pass
+
+
+class StrEnumKey(str, enum.Enum):
+    A = "a"
+
+
+class IntEnumKey(enum.IntEnum):
+    ONE = 1
+
+
+class FloatKey(float):
+    pass
+
+
+@pytest.mark.parametrize(
+    "key, json_type",
+    [
+        (StrKey("x"), str),
+        (StrEnumKey.A, str),
+        (IntEnumKey.ONE, int),
+        (FloatKey(1.5), float),
+    ],
+    ids=["str", "str-enum", "int-enum", "float"],
+)
+def test_dictionary_with_key_of_json_type_subclass(key, json_type):
+    # An instance of a subclass of str, int or float is saved as JSON, so it
+    # is loaded as a plain str, int or float. As a key it keeps its type, as it
+    # did when keys were JSON strings, and the type has to be trusted. The
+    # same object is still loaded as JSON where it is a value.
+    obj = {key: "a", "value": key}
+    dumped = dumps(obj)
+    type_name = f"test_persist.{type(key).__name__}"
+    assert get_untrusted_types(data=dumped) == [type_name]
+    with pytest.raises(UntrustedTypesFoundException, match=type_name):
+        loads(dumped)
+    loaded_obj = loads(dumped, trusted=[type_name])
+    assert loaded_obj == obj
+    assert [type(k) for k in loaded_obj] == [type(key), str]
+    assert type(loaded_obj["value"]) is json_type
+
+
+def test_numpy_scalars_are_saved_without_listing_the_file(monkeypatch):
+    # Each NumPy scalar or array is a file of its own in the zip file, and the
+    # names of all the files used to be listed for each one, which made saving
+    # a dict with many NumPy scalar keys quadratic.
+    def namelist(self):
+        raise AssertionError("ZipFile.namelist should not be called")
+
+    obj = {np.int64(1): np.float64(2.5), np.int64(3): np.arange(3)}
+    with monkeypatch.context() as patch:
+        patch.setattr(ZipFile, "namelist", namelist)
+        dumped = dumps(obj)
+    loaded_obj = loads(dumped)
+    assert [type(key) for key in loaded_obj] == [np.int64, np.int64]
+    assert loaded_obj[1] == 2.5
+    np.testing.assert_array_equal(loaded_obj[3], np.arange(3))
+
+
+class HashableKey:
+    """Object which is hashed by its value."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return type(other) is HashableKey and self.value == other.value
+
+    def __hash__(self):
+        return hash(self.value)
+
+
+@pytest.mark.parametrize(
+    "key, type_name",
+    [
+        (frozenset({1, 2}), "builtins.frozenset"),
+        (HashableKey(1), "test_persist.HashableKey"),
+    ],
+    ids=["frozenset", "object"],
+)
+def test_dictionary_with_untrusted_key_type(key, type_name):
+    # the keys of a dict are audited like its values
+    obj = {key: "a"}
+    dumped = dumps(obj)
+    assert get_untrusted_types(data=dumped) == [type_name]
+    with pytest.raises(UntrustedTypesFoundException, match=type_name):
+        loads(dumped)
+    loaded_obj = loads(dumped, trusted=[type_name])
+    assert loaded_obj == obj
+    assert type(next(iter(loaded_obj))) is type(key)
 
 
 def test_datetime():
@@ -1852,6 +1945,27 @@ def test_circular_reference_in_dict(dict_type):
     assert loaded["self"] is loaded
 
 
+class KeyWithOwner:
+    """Object which refers to the dict it is a key of."""
+
+    owner: object
+
+
+def test_circular_reference_through_dict_key():
+    obj: dict[object, object] = {}
+    key = KeyWithOwner()
+    key.owner = obj
+    obj[key] = "value"
+    # and the dict as the value of a key which is a node of its own
+    obj[(1, 2)] = obj
+    dumped = dumps(obj)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    loaded_key = next(iter(loaded))
+    assert loaded_key.owner is loaded
+    assert loaded[loaded_key] == "value"
+    assert loaded[(1, 2)] is loaded
+
+
 def test_circular_reference_in_list():
     obj: list[object] = [1]
     obj.append(obj)
@@ -1922,6 +2036,15 @@ def test_container_subclasses_keep_attributes(plain_subclass, with_attrs, items)
     loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
     assert type(loaded) is with_attrs
     assert loaded == obj
+    assert loaded.name == "foo"
+
+
+def test_dict_subclass_with_any_keys_keeps_attributes():
+    obj = DictWithAttrs("foo", {1: "a", "1": "b", (1, 2): "c", None: "d"})
+    dumped = dumps(obj)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded) is DictWithAttrs
+    assert list(loaded.items()) == list(obj.items())
     assert loaded.name == "foo"
 
 

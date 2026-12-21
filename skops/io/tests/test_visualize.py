@@ -1,7 +1,11 @@
 """Tests for skops.io.visualize"""
 
+import io
+import json
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
+import numpy as np
 import pytest
 import sklearn
 from sklearn.linear_model import LogisticRegression
@@ -16,6 +20,7 @@ from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 import skops.io as sio
 from skops.io import get_untrusted_types
+from skops.io.tests._utils import dumps_v2
 
 
 def get_Tree_str(tree):
@@ -351,6 +356,109 @@ def test_visualize_circular_reference(capsys):
         "root: builtins.list",
         "├── content: json-type(1)",
         "└── content: builtins.list (circular reference)",
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected)
+
+
+class DictWithAttrs(dict):
+    name: str
+
+
+def test_visualize_dict_keys(capsys):
+    # A value is shown under its key if the key is a str, int, float, bool or
+    # None. Any other key is a node of its own, shown before its value.
+    obj = DictWithAttrs(
+        {"a": 1, 2: "b", False: 3, None: 4, (1, "x"): 5, np.int64(6): 7}
+    )
+    obj.name = "foo"
+    sio.visualize(sio.dumps(obj))
+
+    expected = [
+        "root: test_visualize.DictWithAttrs [UNSAFE]",
+        "├── a: json-type(1)",
+        '├── 2: json-type("b")',
+        "├── false: json-type(3)",
+        "├── null: json-type(4)",
+        "├── key: builtins.tuple",
+        "│   ├── content: json-type(1)",
+        '│   └── content: json-type("x")',
+        "├── value: json-type(5)",
+        "├── key: numpy.int64",
+        "├── value: json-type(7)",
+        "└── attrs: builtins.dict",
+        '    └── name: json-type("foo")',
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected)
+
+
+def test_visualize_untrusted_dict_key(capsys):
+    # a key of an untrusted type is shown as such
+    sio.visualize(sio.dumps({"a": 1, frozenset({1}): 2}), show="untrusted")
+
+    expected = [
+        "root: builtins.dict",
+        "└── key: builtins.frozenset [UNSAFE]",
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected)
+
+
+@pytest.mark.parametrize("dumps", [sio.dumps, dumps_v2], ids=["current", "protocol-2"])
+def test_visualize_dict_key_named_key_types(dumps, capsys):
+    # an entry is shown under its key whatever the key is
+    sio.visualize(dumps({"key_types": [1], "b": "x"}))
+
+    expected = [
+        "root: builtins.dict",
+        "├── key_types: builtins.list",
+        "│   └── content: json-type(1)",
+        '└── b: json-type("x")',
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected)
+
+
+def test_visualize_dict_key_which_is_not_json(capsys):
+    # A key which claims to be JSON and cannot be decoded is not what skops
+    # writes. It is shown as the node it is.
+    src = ZipFile(io.BytesIO(sio.dumps({"a": 1})))
+    schema = json.loads(src.read("schema.json"))
+    key_state, _ = schema["content"][0]
+    key_state["content"] = "{"
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        out.writestr("schema.json", json.dumps(schema))
+    sio.visualize(buffer.getvalue())
+
+    expected = [
+        "root: builtins.dict",
+        "├── key: json-type({)",
+        "└── value: json-type(1)",
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected)
+
+
+class StrKey(str):
+    pass
+
+
+def test_visualize_dict_of_protocol_2(capsys):
+    # Up to protocol 2 the keys of a dict are JSON strings, and the list of
+    # their types is only shown if it holds an untrusted type.
+    sio.visualize(dumps_v2({"a": 1, 2: "b"}))
+    sio.visualize(dumps_v2({StrKey("a"): 1}))
+
+    expected = [
+        "root: builtins.dict",
+        "├── a: json-type(1)",
+        '└── 2: json-type("b")',
+        "root: builtins.dict",
+        "├── key_types: builtins.list",
+        "│   └── content: test_visualize.StrKey [UNSAFE]",
+        "└── a: json-type(1)",
     ]
     stdout, _ = capsys.readouterr()
     assert stdout.strip() == "\n".join(expected)
