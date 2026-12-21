@@ -1722,6 +1722,22 @@ class TestFoldedSection:
 
 
 class TestCardSaveWithPlots:
+    @pytest.mark.parametrize("in_destination", [False, True])
+    def test_link_to_copied_plot(self, tmp_path, model_card, in_destination):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        plot = (repo if in_destination else tmp_path) / "roc.png"
+        plot.write_bytes(b"plot data")
+        model_card.add_plot(**{"Evaluation/ROC": plot}, alt_text="ROC curve")
+        original = model_card.render()
+
+        readme = repo / "README.md"
+        model_card.save(readme, copy_files=True)
+
+        assert (repo / "roc.png").read_bytes() == b"plot data"
+        assert "![ROC curve](roc.png)" in readme.read_text(encoding="utf-8")
+        assert model_card.render() == original
+
     def test_copy_plots(self, destination_path, model_card):
         import matplotlib.pyplot as plt
 

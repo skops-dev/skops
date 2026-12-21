@@ -11,6 +11,8 @@ skops Changelog
 
 v0.17
 -----
+- Fix ``Card.save(copy_files=True)`` linking to the original plot instead of
+  the copy next to the card, and avoid copying a plot onto itself.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
