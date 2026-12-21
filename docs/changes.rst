@@ -21,10 +21,10 @@ v0.17
   by :func:`skops.io.get_untrusted_types`. This changes how protocol 3 stores
   dicts; files written with an earlier protocol load as before, while files
   written by a development version of v0.17 have to be saved again.
-  :pr:`NNN` by `Adrin Jalali`_.
+  :pr:`583` by `Adrin Jalali`_.
 - Saving an object which holds many NumPy scalars or arrays, such as a
   ``CountVectorizer`` with ``max_features``, no longer takes a time which is
-  quadratic in their number. :pr:`NNN` by `Adrin Jalali`_.
+  quadratic in their number. :pr:`583` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
