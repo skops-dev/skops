@@ -137,7 +137,7 @@ class DictNode(_general.DictNode):
         self._constructed = content
         key_types = _general._construct_dict_key_types(self.key_types)
         for k_type, (key, val) in zip(key_types, self.content.items()):
-            content[k_type(key)] = val.construct()
+            content[_general._construct_dict_key(k_type, key)] = val.construct()
         return content
 
 

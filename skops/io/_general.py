@@ -157,6 +157,14 @@ def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     return res
 
 
+def _construct_dict_key(key_type: Any, key: str) -> Any:
+    # Keys are saved as JSON object keys, which turns True and False into
+    # "true" and "false", and bool("false") is True.
+    if key_type in (bool, np.bool_):
+        return key_type(key == "true")
+    return key_type(key)
+
+
 def _check_dict_key_types(key_types: Node, n_entries: int) -> None:
     """Check the key types of a dict while its file is read.
 
@@ -255,7 +263,7 @@ class DictNode(Node):
         self._constructed = instance
         key_types = _construct_dict_key_types(self.key_types)
         for k_type, (key, val) in zip(key_types, self.content.items()):
-            instance[k_type(key)] = val.construct()
+            instance[_construct_dict_key(k_type, key)] = val.construct()
         _set_attrs(instance, self.attrs)
         return instance
 
