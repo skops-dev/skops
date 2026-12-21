@@ -78,6 +78,44 @@ if not _sklearn_validates_libsvm_load(
         # defensive style of the internal-type imports above.
         pass
 
+# Online-learning estimators are not trusted by default either. Their
+# ``partial_fit`` (and, for some, ``fit`` with ``warm_start=True``) writes
+# into saved fitted arrays (``coef_``, the averaged ``_average_coef`` of the
+# SGD family, and ``MiniBatchKMeans._counts``) in compiled code that does not
+# check the arrays' lengths. A file can store these too short, and continuing
+# training writes out of bounds, crashing the process. No scikit-learn version
+# validates these arrays at load time yet, so unlike the SVMs above there is
+# no version to gate on; revisit once scikit-learn does.
+try:
+    from sklearn.cluster import MiniBatchKMeans
+    from sklearn.linear_model import (
+        Perceptron,
+        SGDClassifier,
+        SGDOneClassSVM,
+        SGDRegressor,
+    )
+
+    _SKLEARN_UNTRUSTED_TYPES.extend(
+        [MiniBatchKMeans, Perceptron, SGDClassifier, SGDOneClassSVM, SGDRegressor]
+    )
+except ImportError:  # pragma: no cover
+    # Present in every supported scikit-learn; mirrors the guard above.
+    pass
+
+# Separate import: these are deprecated since scikit-learn 1.8 and due for
+# removal, which must not make the types above trusted again.
+try:
+    from sklearn.linear_model import (
+        PassiveAggressiveClassifier,
+        PassiveAggressiveRegressor,
+    )
+
+    _SKLEARN_UNTRUSTED_TYPES.extend(
+        [PassiveAggressiveClassifier, PassiveAggressiveRegressor]
+    )
+except ImportError:  # pragma: no cover
+    pass
+
 SKLEARN_UNTRUSTED_ESTIMATOR_TYPE_NAMES = [
     get_type_name(t) for t in _SKLEARN_UNTRUSTED_TYPES
 ]
@@ -90,8 +128,8 @@ SKLEARN_ESTIMATOR_TYPE_NAMES = [
 ]
 
 # Internal sklearn types used by GradientBoosting and HistGradientBoosting models.
-# These are not public estimators but are safe internal types (loss functions, link
-# functions, binning, and predictor objects) needed for serialization of fitted models.
+# These are not public estimators but are safe internal types (loss and link
+# functions) needed for serialization of fitted models.
 _SKLEARN_INTERNAL_TYPES: list[type] = []
 
 try:
@@ -139,19 +177,15 @@ try:
 except ImportError:
     pass
 
-try:
-    from sklearn.ensemble._hist_gradient_boosting.binning import _BinMapper
-
-    _SKLEARN_INTERNAL_TYPES.extend([_BinMapper])
-except ImportError:
-    pass
-
 # NOTE: sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor is
 # deliberately *not* added to `_SKLEARN_INTERNAL_TYPES`. skops can only check
 # that a loaded object is of a trusted type, not that its content is safe.
 # TreePredictor's ``nodes`` array holds raw child/feature indices that
 # scikit-learn indexes into without bounds checks, so a crafted file can
 # crash the process the first time the model runs inference.
+# The same holds for
+# sklearn.ensemble._hist_gradient_boosting.binning._BinMapper: Cython code
+# indexes into its ``bin_thresholds_`` without bounds checks.
 # See https://github.com/scikit-learn/scikit-learn/pull/34558 and
 # `UNTRUSTED_TYPE_REASONS` in `exceptions.py`.
 
