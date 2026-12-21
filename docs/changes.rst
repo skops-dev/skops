@@ -11,6 +11,21 @@ skops Changelog
 
 v0.17
 -----
+- :func:`skops.io.get_untrusted_types` now also reports what an
+  ``operator.methodcaller`` or ``operator.attrgetter`` object looks up: the
+  method a ``methodcaller`` calls, as ``operator.methodcaller.<method>``, and
+  each attribute an ``attrgetter`` reads, as ``operator.attrgetter.<attribute>``.
+  These entries have to be trusted in addition to the type for the file to
+  load. Trusting the type alone used to accept any method or attribute name,
+  so a file could hide what the loaded object does when it is used. A model
+  saved with e.g. ``FunctionTransformer(func=methodcaller("toarray"))`` now
+  needs ``"operator.methodcaller.toarray"`` in ``trusted`` as well. The entry
+  of such an object in a file is refused with a ``ValueError`` if it names
+  anything else in the ``operator`` module, such as ``operator.call``, or
+  does not store these names as strings; this includes files saved by earlier
+  versions from a ``methodcaller`` or ``attrgetter`` whose name is a NumPy
+  string, which is now saved as a plain string. This applies to the current
+  and to older protocols. :pr:`NNN` by `Adrin Jalali`_ and :user:`3rdn4Li`.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of

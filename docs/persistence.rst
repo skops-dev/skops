@@ -83,6 +83,15 @@ Note that everything in the above list is safe to load. We already have many
 types included as trusted by default, and some of the above values might be
 added to that list in the future.
 
+Besides types, the list can hold entries of the form ``<type>.<name>``: the
+method of a bound method saved in the file, the method an
+``operator.methodcaller`` calls, e.g. ``operator.methodcaller.toarray``, and the
+attributes an ``operator.attrgetter`` reads. Review these names as well, since
+they decide what the loaded object does when it is used. Only the names of
+such objects saved in the file are reported: if the file holds the type
+``operator.methodcaller`` itself, e.g. as the function of a
+``functools.partial``, the list shows the type alone.
+
 Once you check the list and you validate that everything in the list is safe,
 you can load the file with ``trusted=unknown_types``:
 
