@@ -33,6 +33,7 @@ from sklearn.exceptions import SkipTestWarning
 from sklearn.experimental import enable_halving_search_cv  # noqa
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model._sgd_fast import Hinge
 from sklearn.model_selection import (
     GridSearchCV,
     GroupKFold,
@@ -1627,6 +1628,36 @@ def test_zoneinfo_from_file_unsupported():
     assert repr(obj) == repr(ZoneInfo("UTC"))
     with pytest.raises(UnsupportedTypeException, match="ZoneInfo.from_file"):
         dumps(obj)
+
+
+@pytest.mark.parametrize("protocol", range(PROTOCOL + 1))
+@pytest.mark.parametrize("name", ["builtins.eval", "numpy.typing.NDArray"])
+@pytest.mark.parametrize(
+    "obj", [ZoneInfo("UTC"), Hinge(1.0)], ids=["ConstructorFromReduceNode", "LossNode"]
+)
+def test_reduce_nodes_only_call_a_class(obj, name, protocol, tmp_path):
+    # Both objects are saved as a call of their class with one argument. A file
+    # naming something else must not get it called with the argument it gives,
+    # even once the name is trusted: neither a function, here ``eval``, nor an
+    # alias such as ``NDArray``, which ``isinstance`` takes for a class before
+    # Python 3.11. These nodes have no old reader, so every protocol reaches
+    # the same check.
+    marker = tmp_path / "marker"
+    module, _, attr = name.rpartition(".")
+    with ZipFile(io.BytesIO(dumps(obj))) as zip_file:
+        schema = json.loads(zip_file.read("schema.json"))
+    args = schema["__reduce__"]["args"] if "__reduce__" in schema else schema["content"]
+    args["content"][0]["content"] = json.dumps(f"open({str(marker)!r}, 'w')")
+    schema.update({"__module__": module, "__class__": attr, "protocol": protocol})
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+    data = buffer.getvalue()
+
+    assert get_untrusted_types(data=data) == [name]
+    with pytest.raises(ValueError, match=f"Expected a class, got {name}"):
+        loads(data, trusted=[name])
+    assert not marker.exists()
 
 
 def test_slice():

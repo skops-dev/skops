@@ -648,7 +648,16 @@ class ConstructorFromReduceNode(Node):
         self.children = {"content": self.content}
 
     def _construct(self):
-        return gettype(self.module_name, self.class_name)(*self.content.construct())
+        cls = gettype(self.module_name, self.class_name)
+        # The writers only store a class here. Anything else, e.g. a function,
+        # must not be called with arguments from the file. ``isinstance`` is not
+        # used since it takes ``list[int]`` for a class before Python 3.11.
+        if not issubclass(type(cls), type):
+            raise ValueError(
+                f"Expected a class, got {self.format()}. This is probably due to a"
+                " corrupted or a malicious file."
+            )
+        return cls(*self.content.construct())
 
 
 class ObjectNode(Node):
