@@ -24,7 +24,7 @@ v0.17
   ``ndarray.view``: its ``__new__`` and ``__init__`` are not called when it is
   loaded, so attributes which ``__array_finalize__`` does not set are
   missing, and a file of a subclass whose ``__array_finalize__`` does not
-  accept a plain array is no longer loaded. :pr:`NNN` by `Adrin Jalali`_.
+  accept a plain array is no longer loaded. :pr:`586` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
