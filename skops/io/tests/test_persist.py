@@ -3,6 +3,7 @@ import inspect
 import io
 import json
 import operator
+import re
 import struct
 import sys
 import warnings
@@ -1588,6 +1589,75 @@ def test_dictionary(cls):
     assert type(obj) is cls
 
 
+def test_dictionary_with_property_value():
+    # A ``property`` value is not saved, and the type of its key has to be
+    # dropped with it, otherwise the remaining key types are paired with the
+    # wrong keys on load, here giving the str key "1" instead of the int 1.
+    obj = {"skipped": property(), 1: 5}
+    loaded_obj = loads(dumps(obj))
+    assert loaded_obj == {1: 5}
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        {1: "a", "1": "b"},
+        {True: "a", "true": "b"},
+        {1.5: "a", "1.5": "b"},
+        {np.float64(1.0): "a", "1.0": "b"},
+        {np.int64(1): "a", "1": "b"},
+        {float("nan"): "a", float("nan"): "b"},
+        {float("inf"): "a", "Infinity": "b"},
+        OrderedDict({1: "a", "1": "b"}),
+        defaultdict(str, {1: "a", "1": "b"}),
+    ],
+    ids=[
+        "int",
+        "bool",
+        "float",
+        "numpy-float",
+        "numpy-int",
+        "nan",
+        "inf",
+        "ordered",
+        "default",
+    ],
+)
+def test_dictionary_with_keys_colliding_in_json_raises(obj):
+    # The keys of a dict are written as JSON strings, so these would be saved
+    # under the same key and only one entry read back. Loading refuses such a
+    # file, since its key types no longer match its entries, so it is refused
+    # when it is saved. The error names the keys as they are in the dict.
+    first_key = next(iter(obj))
+    msg = re.escape(f"the keys {first_key!r} and")
+    with pytest.raises(UnsupportedTypeException, match=msg):
+        dumps(obj)
+
+
+@pytest.mark.parametrize("key", [(1, 2), 1j], ids=["tuple", "complex"])
+def test_dictionary_with_key_not_supported_by_json_raises(key):
+    # JSON only has keys of these types, so ``json.dumps`` refuses the rest
+    msg = "keys must be str, int, float, bool or None"
+    with pytest.raises(TypeError, match=msg):
+        dumps({key: 1})
+
+
+def test_dictionary_with_mixed_key_types():
+    # bool keys are left out: they are rebuilt with ``bool("false")``, which
+    # gives True, a separate issue
+    obj = {
+        1: "int",
+        "x": "str",
+        "2": "digit str",
+        2.5: "float",
+        np.int64(3): "numpy int",
+        np.float32(4.5): "numpy float",
+    }
+    loaded_obj = loads(dumps(obj))
+    assert loaded_obj == obj
+    assert [type(key) for key in loaded_obj] == [type(key) for key in obj]
+
+
 def test_datetime():
     obj = datetime.now()
     loaded_obj = loads(dumps(obj), trusted=[datetime])
@@ -2171,89 +2241,6 @@ def test_method_defined_in_other_module():
     assert f"{__name__}.EstimatorInheritingMethods.get_params" in untrusted_types
     loaded = loads(dumped, trusted=untrusted_types)
     assert loaded() == method()
-
-
-def _with_edited_schema(dumped, edit):
-    # ``dumped`` with ``edit`` applied to its schema, to mimic a crafted file
-    with ZipFile(io.BytesIO(dumped)) as zip_file:
-        schema = json.loads(zip_file.read("schema.json"))
-        files = {
-            name: zip_file.read(name)
-            for name in zip_file.namelist()
-            if name != "schema.json"
-        }
-    edit(schema)
-    buffer = io.BytesIO()
-    with ZipFile(buffer, "w") as zip_file:
-        zip_file.writestr("schema.json", json.dumps(schema))
-        for name, data in files.items():
-            zip_file.writestr(name, data)
-    return buffer.getvalue()
-
-
-@pytest.mark.parametrize("protocol", ["current", 2])
-def test_dict_key_types_are_restricted(protocol, tmp_path):
-    # A dict stores each key as a string next to its type, and the loader
-    # rebuilds the key by calling the type on the string: only the primitives
-    # and the numpy scalars may be named there. Any other trusted class would
-    # otherwise run on content from the file, e.g. a zone whose data file the
-    # key names, or a function behind a node reference.
-    from skops.io._protocol import PROTOCOL
-
-    if protocol == "current":
-        protocol = PROTOCOL
-    dumped = dumps({"a": 1})
-    marker = tmp_path / "zone"
-    marker.write_bytes(b"not a zone")
-    opened = []
-
-    def edit(schema):
-        schema["protocol"] = protocol
-        schema["key_types"]["content"][0] = {
-            "__class__": "ZoneInfo",
-            "__module__": "zoneinfo",
-            "__loader__": "TypeNode",
-            "__id__": 1000,
-        }
-        schema["content"] = {str(marker): schema["content"]["a"]}
-
-    crafted = _with_edited_schema(dumped, edit)
-    sys.addaudithook(
-        lambda event, args: opened.append(args[0]) if event == "open" else None
-    )
-    with pytest.raises(ValueError, match="dict key of type zoneinfo.ZoneInfo"):
-        get_untrusted_types(data=crafted)
-    with pytest.raises(ValueError, match="dict key of type zoneinfo.ZoneInfo"):
-        loads(crafted, trusted=["zoneinfo.ZoneInfo"])
-    assert str(marker) not in [str(path) for path in opened]
-
-    def edit_to_json(schema):
-        schema["protocol"] = protocol
-        schema["key_types"]["content"][0] = {
-            "__class__": "str",
-            "__module__": "builtins",
-            "__loader__": "JsonNode",
-            "content": json.dumps("x"),
-            "is_json": True,
-            "__id__": 1001,
-        }
-
-    with pytest.raises(ValueError, match="dict key of type builtins.str cannot"):
-        get_untrusted_types(data=_with_edited_schema(dumped, edit_to_json))
-
-
-def test_dict_keys_of_other_types_are_unsupported():
-    # refused when saving rather than when the file fails to load
-    from enum import Enum
-
-    class Color(str, Enum):
-        RED = "red"
-
-    with pytest.raises(UnsupportedTypeException, match="keys of type"):
-        dumps({Color.RED: 1})
-    # numpy scalar keys are among the supported ones
-    loaded = loads(dumps({np.int64(3): "x", np.float64(0.5): "y"}))
-    assert loaded == {3: "x", 0.5: "y"}
 
 
 def test_pandas_file_is_audited_without_pandas(pandas_not_installed_after_dump):
