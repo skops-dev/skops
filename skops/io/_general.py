@@ -724,6 +724,30 @@ def zoneinfo_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     }
 
 
+def _check_reduce_class(cls: Any, name: str) -> None:
+    """Check what ``ConstructorFromReduceNode`` and ``ReduceNode`` call.
+
+    Both call it with arguments from the file, so it has to be what their
+    writers store: a class, and not a NumPy array or scalar type, which are
+    saved through ``ndarray_get_state``.
+    """
+    # The writers only store a class here. Anything else, e.g. a function, must
+    # not be called with arguments from the file. ``isinstance`` is not used
+    # since it takes ``list[int]`` for a class before Python 3.11.
+    if not issubclass(type(cls), type):
+        raise ValueError(
+            f"Expected a class, got {name}. This is probably due to a corrupted or"
+            " a malicious file."
+        )
+    # A trusted ``numpy.memmap`` would e.g. create or truncate a file named in
+    # the file.
+    if issubclass(cls, (np.ndarray, np.generic)):
+        raise ValueError(
+            f"Expected a class other than a NumPy array or scalar type, got {name}."
+            " This is probably due to a corrupted or a malicious file."
+        )
+
+
 class ConstructorFromReduceNode(Node):
     def __init__(
         self,
@@ -739,7 +763,9 @@ class ConstructorFromReduceNode(Node):
         self.children = {"content": self.content}
 
     def _construct(self):
-        return gettype(self.module_name, self.class_name)(*self.content.construct())
+        cls = gettype(self.module_name, self.class_name)
+        _check_reduce_class(cls, self.format())
+        return cls(*self.content.construct())
 
 
 class ObjectNode(Node):

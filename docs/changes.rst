@@ -11,6 +11,17 @@ skops Changelog
 
 v0.17
 -----
+- Loading an object that is saved as a call of its class, e.g. a
+  ``datetime.timezone``, a ``zoneinfo.ZoneInfo`` or a scikit-learn loss, now
+  checks that the name in the file refers to a class. A crafted file could
+  name a function there, which was called with arguments from the file once
+  the user trusted that name. Such a file is now refused with a
+  ``ValueError``, and so is a file of an object whose class is not what its
+  name refers to in its module, e.g. a class decorated with
+  ``functools.lru_cache``. A NumPy array or scalar class named there, such as
+  ``numpy.memmap``, which once trusted would create or truncate a file at a
+  path given in the file, is refused as well, since NumPy arrays and scalars
+  are never saved this way. :pr:`579` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of

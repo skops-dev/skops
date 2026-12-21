@@ -177,7 +177,7 @@ class TestUpdate:
 
         See the CVE-style report: an attacker can declare an arbitrary callable
         as a LossNode constructor. ``get_untrusted_types`` surfaces it (here as
-        ``os.system``), and blindly trusting that output would execute it.
+        ``os.system``), and ``skops update`` must not trust that output itself.
         """
         schema = {
             "__class__": "system",
