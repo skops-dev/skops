@@ -56,6 +56,33 @@ v0.17
   a file that keeps only one of them. Files saved by earlier versions from a
   dict holding a ``property`` value, or with such colliding keys, are now
   refused when they are loaded. :pr:`547` and :pr:`570` by `Adrin Jalali`_.
+- Add support for pandas objects: :class:`~pandas.DataFrame`,
+  :class:`~pandas.Series`, the indexes ``Index``, ``RangeIndex``,
+  ``MultiIndex``, ``DatetimeIndex``, ``TimedeltaIndex`` and
+  ``CategoricalIndex``, the extension arrays and extension dtypes of pandas
+  itself, and the scalars
+  :class:`~pandas.Timestamp`, :class:`~pandas.Timedelta`, ``pandas.NA`` and
+  ``pandas.NaT`` can now be saved and loaded with pandas 2.0 or later. They are
+  stored as the numpy arrays and scalars they are made of and rebuilt through
+  the public pandas constructors, so no pandas internals end up in the file,
+  and a file written with one pandas version loads with any other. Estimators
+  from other libraries that keep pandas objects in their fitted attributes,
+  such as ``category_encoders``, can now be persisted. The pandas types are not
+  trusted by default: pass ``skops.io.PANDAS_TYPES``, the names of every pandas
+  class skops builds, along with the other types you trust. A named time zone
+  is saved as a ``zoneinfo.ZoneInfo``, which has to be trusted explicitly as
+  well, since loading it reads the zone's data; UTC and fixed offsets need no
+  more than the pandas names. The dtypes are kept, including the missing value
+  and, with pyarrow installed, the storage of a string dtype, and so are the
+  ``attrs`` and ``flags`` of a Series or DataFrame; the ``freq`` of an index
+  is not. The pandas classes themselves, rather than their instances, cannot be
+  saved. The pyarrow backed arrays and dtypes, those with an ``ArrowDtype``,
+  the period, interval and sparse arrays, dtypes and indexes, the plain
+  ``NumpyExtensionArray`` and the time zones of dateutil are not supported
+  yet. Files written by earlier versions
+  of skops with pandas 3 that hold pandas objects saved them through their
+  state, and are refused as possibly malicious: load them with the version
+  that wrote them and save the objects again. :pr:`552` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to
   detect a plain constructor call, but Cython extension types with a

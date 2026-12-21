@@ -250,7 +250,61 @@ Supported libraries
 Skops intends to support all of **scikit-learn**, that is, not only its
 estimators, but also other classes like cross validation splitters. Furthermore,
 most types from **numpy** and **scipy** should be supported, such as (sparse)
-arrays, dtypes, random generators, and ufuncs.
+arrays, dtypes, random generators, and ufuncs. **pandas** objects, that is
+``DataFrame``, ``Series``, the indexes ``Index``, ``RangeIndex``,
+``MultiIndex``, ``DatetimeIndex``, ``TimedeltaIndex`` and
+``CategoricalIndex``, the extension arrays and extension dtypes of pandas
+itself, and the scalars ``Timestamp``,
+``Timedelta``, ``NA`` and ``NaT``, are supported as well with pandas 2.0 or
+later. They are stored as the arrays they are made of and rebuilt through the
+public pandas constructors, so that no pandas internals end up in the file,
+and a file written with one pandas version loads with any other.
+
+The pandas types are not trusted by default. ``skops.io.PANDAS_TYPES`` holds
+the public names of every pandas class skops builds, and is what to pass to
+load the pandas objects of a file, along with the other types you trust:
+
+.. code-block:: python
+
+    from skops.io import PANDAS_TYPES, get_untrusted_types, load
+
+    unknown_types = get_untrusted_types(file="my-model.skops")
+    # review the names that are not pandas ones
+    print(sorted(set(unknown_types) - set(PANDAS_TYPES)))
+    loaded = load("my-model.skops", trusted=[*PANDAS_TYPES, MyEstimator])
+
+A loader only accepts the classes it builds, so a file cannot name another
+pandas class, or a module of pandas such as its test suite, under a trusted
+name. These names are only accepted on skops' pandas loaders, so trusting them
+does not let the generic loaders, which call a class with arguments from the
+file, build pandas objects either. For the same reason the pandas classes
+themselves, rather than their instances, cannot be saved: a trusted class
+object could be called later by another trusted object, with arguments from
+the file.
+
+Time zone aware objects with UTC or a fixed offset need no more than the
+pandas names. A named zone, such as ``Europe/Berlin``, is saved as a
+``zoneinfo.ZoneInfo``, which :func:`skops.io.get_untrusted_types` lists and
+which you trust explicitly, since loading it reads the zone's data from the
+time zone database. pytz zones, which pandas before 3.0 makes from names, load
+as the zoneinfo zone of the same name, and zones of dateutil cannot be saved.
+
+The dtypes are kept, including the missing value of a string dtype,
+``pandas.NA`` or ``NaN``, where the loading pandas version has them: strings
+with ``NaN`` as missing value load as object arrays on pandas 2.0, and on 2.1
+and 2.2 without pyarrow. The storage of a string dtype, python or pyarrow, is
+kept when pyarrow is installed, except that pandas 2.1 and 2.2 have strings
+with ``NaN`` as missing value only with pyarrow storage. The ``attrs`` and
+``flags`` of a ``Series`` or ``DataFrame`` are kept too, while the ``freq`` of
+an index is not, since restoring it would call pandas' offset constructors with
+arguments from the file. The pyarrow backed
+arrays and dtypes, those with an ``ArrowDtype``, are not supported yet, and
+neither are the period, interval and sparse arrays, dtypes and indexes, and the
+plain ``NumpyExtensionArray``. Files written by skops before 0.17 with pandas
+3, which saved pandas objects through their state, are refused as possibly
+malicious: load them with the skops version that wrote them and save the
+objects again. The extension arrays and dtypes of other libraries
+are saved through their state under their own class, as any other object.
 
 Apart from this core, we plan to support machine learning libraries commonly
 used be the community. So far, we have tested the following libraries:

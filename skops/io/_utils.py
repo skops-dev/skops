@@ -106,7 +106,30 @@ def get_module(obj: Any) -> str:
         Name of the module.
 
     """
-    return whichmodule(obj, obj.__name__)
+    return _pandas_public_module(obj) or whichmodule(obj, obj.__name__)
+
+
+def _pandas_public_module(obj: Any) -> str | None:
+    # The public module of a pandas class, "pandas.arrays" for the array
+    # classes and "pandas" for the others, rather than the private module
+    # that defines it, which pandas before 3.0 reports and which moves between
+    # versions. The pandas loaders write these names too, so a class has one
+    # name in a file and in a trusted list on every pandas version. pandas is
+    # necessarily imported when one of its classes is seen.
+    pd = sys.modules.get("pandas")
+    if (
+        pd is None
+        or not isinstance(obj, type)
+        or obj.__module__.partition(".")[0] != "pandas"
+    ):
+        return None
+    with warnings.catch_warnings():
+        # deprecated aliases, e.g. pandas.arrays.PandasArray, warn on access
+        warnings.simplefilter("ignore")
+        for module in (getattr(pd, "arrays", None), pd):
+            if module is not None and getattr(module, obj.__name__, None) is obj:
+                return module.__name__
+    return None
 
 
 @dataclass(frozen=True)
@@ -219,6 +242,27 @@ def read_schema(zip_file: ZipFile) -> tuple[dict[str, Any], LoadContext]:
     return schema, LoadContext(src=zip_file, protocol=protocol)
 
 
+# Type names that only some loaders may declare, mapped to the names of those
+# loaders. A module that saves a type with loaders of its own registers it
+# here, so that a file cannot declare the type with another loader, e.g. a
+# generic one that calls its constructor with arguments from the file, and
+# pass the audit on a trust meant for the module's own loaders: the pandas
+# types, which users trust as a whole through ``skops.io.PANDAS_TYPES``, are
+# only loaded by the pandas loaders. ``CachedNode`` refers to a node built
+# earlier, and is always allowed. ``TypeNode``, which yields the class object
+# itself, is not: other trusted objects could call the class later with
+# arguments from the file, e.g. a FunctionTransformer whose func is
+# pandas.Series and whose kw_args name a time zone file. Checked when saving,
+# in ``get_state``, and when loading, in ``skops.io._audit.get_tree``.
+RESERVED_TYPE_LOADERS: dict[str, set[str]] = {}
+
+
+def is_allowed_loader(type_name: str, loader: str) -> bool:
+    """Whether a file may declare ``type_name`` with ``loader``."""
+    allowed = RESERVED_TYPE_LOADERS.get(type_name)
+    return allowed is None or loader in allowed or loader == "CachedNode"
+
+
 @singledispatch
 def _get_state(obj, save_context: SaveContext):
     # This function should never be called directly. Instead, it is used to
@@ -264,6 +308,13 @@ def get_state(value, save_context: SaveContext) -> dict[str, Any]:
             "__id__": __id__,
         }
 
+    if type(value).__module__.partition(".")[0] == "pandas":
+        # The pandas handlers are registered once pandas is imported, which may
+        # happen while an object is being saved, e.g. in its __getstate__.
+        from . import _pandas
+
+        _pandas.register_if_imported()
+
     save_context.in_progress[__id__] = False
     try:
         res = _get_state(value, save_context)
@@ -275,6 +326,14 @@ def get_state(value, save_context: SaveContext) -> dict[str, Any]:
     finally:
         del save_context.in_progress[__id__]
 
+    type_name = f"{res.get('__module__')}.{res.get('__class__')}"
+    if not is_allowed_loader(type_name, res["__loader__"]):
+        # a file like this would be refused when loaded
+        raise UnsupportedTypeException(
+            f"Saving {type_name} with {res['__loader__']} is not supported: only"
+            " its instances can be saved, not the class itself, e.g. as a"
+            " parameter value, nor one of their bound methods."
+        )
     res["__id__"] = __id__
     return res
 
