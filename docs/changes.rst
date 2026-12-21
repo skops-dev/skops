@@ -18,7 +18,7 @@ v0.17
   the user trusted that name. Such a file is now refused with a
   ``ValueError``, and so is a file of an object whose class is not what its
   name refers to in its module, e.g. a class decorated with
-  ``functools.lru_cache``. :pr:`NNN` by `Adrin Jalali`_.
+  ``functools.lru_cache``. :pr:`579` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
