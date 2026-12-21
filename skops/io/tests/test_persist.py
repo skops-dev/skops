@@ -688,6 +688,60 @@ def test_libsvm_validation_version_gate():
 
 
 @pytest.mark.parametrize(
+    "cls",
+    [
+        pytest.param(sklearn.linear_model.Lasso, id="Lasso"),
+        pytest.param(sklearn.linear_model.ElasticNet, id="ElasticNet"),
+        pytest.param(sklearn.linear_model.LassoCV, id="LassoCV"),
+        pytest.param(sklearn.linear_model.ElasticNetCV, id="ElasticNetCV"),
+        pytest.param(sklearn.linear_model.MultiTaskLasso, id="MultiTaskLasso"),
+        pytest.param(
+            sklearn.linear_model.MultiTaskElasticNet, id="MultiTaskElasticNet"
+        ),
+    ],
+)
+def test_coordinate_descent_estimators_not_trusted_by_default(cls):
+    """These estimators' fit indexes into a saved coef_ (with warm_start=True)
+    or a saved Gram matrix (precompute) without checking its shape, so a file
+    storing a wrong shape used to load by default and crash the process in
+    .fit(). They are now reported as untrusted, and a genuine model still loads
+    when trusted."""
+    name = cls.__name__
+    multi_task = name.startswith("MultiTask")
+    X, y = make_regression(
+        n_samples=N_SAMPLES,
+        n_features=N_FEATURES,
+        n_targets=2 if multi_task else 1,
+        random_state=0,
+    )
+    estimator = cls().fit(X, y)
+
+    expected_type = f"sklearn.linear_model._coordinate_descent.{name}"
+    assert expected_type in SKLEARN_UNTRUSTED_ESTIMATOR_TYPE_NAMES
+    assert expected_type in UNTRUSTED_TYPE_REASONS
+
+    # Store a wrong shape, as a crafted file would. Never call fit on the
+    # result.
+    if name.endswith("CV"):
+        crafted = cls(fit_intercept=False, precompute=np.zeros((1000, N_FEATURES)))
+    else:
+        crafted = cls(warm_start=True).fit(X, y)
+        crafted.coef_ = np.zeros((1, N_FEATURES) if multi_task else 1)
+
+    for data in (dumps(estimator), dumps(crafted)):
+        assert get_untrusted_types(data=data) == [expected_type]
+        with pytest.raises(UntrustedTypesFoundException) as exc_info:
+            loads(data)
+        msg = str(exc_info.value)
+        assert expected_type in msg
+        assert ".fit()" in msg
+
+    loaded = loads(dumps(estimator), trusted=[expected_type])
+    assert_params_equal(estimator.__dict__, loaded.__dict__)
+    assert_method_outputs_equal(estimator, loaded, X)
+
+
+@pytest.mark.parametrize(
     "estimator",
     [
         pytest.param(SVC(random_state=0), id="SVC"),
