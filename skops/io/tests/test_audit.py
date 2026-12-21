@@ -10,10 +10,12 @@ from contextlib import suppress
 from datetime import timezone
 from functools import partial
 from zipfile import ZipFile
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
 from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model._sgd_fast import Hinge
 from sklearn.preprocessing import FunctionTransformer
 from sklearn.tree import DecisionTreeClassifier
 
@@ -150,6 +152,89 @@ def test_gettype_error():
     # ImportError if the module cannot be imported
     with pytest.raises(ImportError):
         gettype(module_name="invalid-module", cls_or_func="invalid-type")
+
+
+# ``isinstance(_ALIAS, type)`` is true before Python 3.11
+_ALIAS = list[int]
+
+
+@pytest.mark.parametrize(
+    "module_name, name",
+    [
+        ("builtins", "eval"),
+        ("os", "path"),
+        ("sys", "version_info"),
+        (__name__, "_ALIAS"),
+    ],
+    ids=["function", "module", "instance", "alias"],
+)
+def test_gettype_only_returns_a_class(module_name, name):
+    msg = re.escape(f"Expected a class, got {module_name}.{name}.")
+    with pytest.raises(ValueError, match=msg):
+        gettype(module_name=module_name, cls_or_func=name)
+
+
+# Called by test_non_class_is_not_called if a function named in place of a
+# class were ever called.
+CALLS: list = []
+
+
+def _not_a_class(*args, **kwargs):
+    CALLS.append((args, kwargs))
+
+
+@pytest.mark.parametrize("protocol", range(PROTOCOL + 1))
+@pytest.mark.parametrize(
+    "obj",
+    [
+        [1],
+        {1},
+        {"a": 1},
+        np.arange(3),
+        np.random.RandomState(0),
+        np.random.default_rng(0),
+        Hinge(1.0),
+        ZoneInfo("UTC"),
+    ],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_non_class_is_not_called(obj, protocol):
+    # The nodes of these objects call what the file names as their class: the
+    # readers of list, set and dict up to protocol 2, and the others in every
+    # protocol, the last two with arguments from the file. A function named
+    # there must not be called, even once the user trusts that name.
+    if protocol == 0 and isinstance(obj, np.random.Generator):
+        pytest.skip("A Generator of protocol 0 cannot be loaded.")
+
+    name = f"{__name__}._not_a_class"
+    src = ZipFile(io.BytesIO(dumps(obj)))
+    schema = json.loads(src.read("schema.json"))
+    schema.update(
+        {"__module__": __name__, "__class__": "_not_a_class", "protocol": protocol}
+    )
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for file_name in src.namelist():
+            if file_name == "schema.json":
+                out.writestr(file_name, json.dumps(schema))
+            else:
+                out.writestr(file_name, src.read(file_name))
+    data = buffer.getvalue()
+
+    CALLS.clear()
+    assert get_untrusted_types(data=data) == [name]
+    with pytest.raises(ValueError, match=re.escape(f"Expected a class, got {name}.")):
+        loads(data, trusted=[name])
+    assert CALLS == []
+
+
+@pytest.mark.parametrize("module_name, name", [("numpy", ""), ("", "sqrt")])
+def test_function_node_unknown_name(module_name, name):
+    # FunctionNode imports a function, hence without ``gettype``
+    state = {"__class__": name, "__module__": module_name, "__loader__": "FunctionNode"}
+    node = get_tree(state, make_load_context(), trusted=None)
+    with pytest.raises(ValueError, match="is unknown"):
+        node.construct()
 
 
 @pytest.mark.parametrize(
@@ -321,20 +406,28 @@ def test_random_generator_missing_name_is_rejected():
         loads(broken)
 
 
-def test_random_generator_construct_rejects_non_bit_generator():
+@pytest.mark.parametrize(
+    "name, msg",
+    [
+        ("set_bit_generator", "Expected a class"),
+        ("RandomState", "Expected a numpy.random bit generator"),
+    ],
+)
+def test_random_generator_construct_rejects_non_bit_generator(name, msg):
     # Defense in depth: even if the smuggled name is explicitly trusted, the
     # node must refuse to instantiate anything that is not a real bit generator
-    # instead of calling an arbitrary numpy.random attribute.
+    # instead of calling an arbitrary numpy.random attribute. A function is
+    # refused by ``gettype``, and a class which is no bit generator by the node.
     np = pytest.importorskip("numpy")
 
     from skops.io import loads
 
     data = dumps(np.random.default_rng(42))
-    evil = _tamper_bit_generator_name(data, "set_bit_generator")
+    evil = _tamper_bit_generator_name(data, name)
 
     state_before = np.random.get_state()
-    with pytest.raises(ValueError, match="Expected a numpy.random bit generator"):
-        loads(evil, trusted=["numpy.random.set_bit_generator"])
+    with pytest.raises(ValueError, match=msg):
+        loads(evil, trusted=[f"numpy.random.{name}"])
     assert np.random.get_state()[0] == state_before[0]
 
 

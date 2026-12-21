@@ -288,14 +288,21 @@ def test_random_generator_v1_smuggled_bit_generator_is_surfaced(save_context):
         loads(evil)
 
 
-def test_random_generator_v1_construct_rejects_non_bit_generator(save_context):
+@pytest.mark.parametrize(
+    "name, msg",
+    [
+        ("set_bit_generator", "Expected a class"),
+        ("RandomState", "Expected a numpy.random bit generator"),
+    ],
+)
+def test_random_generator_v1_construct_rejects_non_bit_generator(
+    save_context, name, msg
+):
     rng = np.random.default_rng(42)
     rng.random(5)
-    evil = _tamper_v1_bit_generator_name(
-        _dump_v1_generator(save_context, rng), "set_bit_generator"
-    )
-    with pytest.raises(ValueError, match="Expected a numpy.random bit generator"):
-        loads(evil, trusted=["numpy.random.set_bit_generator"])
+    evil = _tamper_v1_bit_generator_name(_dump_v1_generator(save_context, rng), name)
+    with pytest.raises(ValueError, match=msg):
+        loads(evil, trusted=[f"numpy.random.{name}"])
 
 
 def test_random_generator_v1_missing_name_is_rejected(save_context):

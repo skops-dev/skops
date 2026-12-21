@@ -80,14 +80,24 @@ def whichmodule(obj: Any, name: str) -> str:
 
 
 def _import_obj(module: str, cls_or_func: str, package: str | None = None) -> Any:
-    return getattr(importlib.import_module(module, package=package), cls_or_func)
+    if module and cls_or_func:
+        return getattr(importlib.import_module(module, package=package), cls_or_func)
+
+    raise ValueError(f"Object {cls_or_func!r} of module {module!r} is unknown")
 
 
 def gettype(module_name: str, cls_or_func: str) -> Type[Any]:
-    if module_name and cls_or_func:
-        return _import_obj(module_name, cls_or_func)
-
-    raise ValueError(f"Object {cls_or_func!r} of module {module_name!r} is unknown")
+    obj = _import_obj(module_name, cls_or_func)
+    # The nodes create an instance from what is returned here, and the writers
+    # only store a class. Anything else a file names, e.g. a function, must not
+    # be called. ``isinstance`` is not used since it takes ``list[int]`` for a
+    # class before Python 3.11.
+    if not issubclass(type(obj), type):
+        raise ValueError(
+            f"Expected a class, got {module_name}.{cls_or_func}. This is probably"
+            " due to a corrupted or a malicious file."
+        )
+    return obj
 
 
 def get_module(obj: Any) -> str:
