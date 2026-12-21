@@ -27,7 +27,7 @@ v0.17
   source still load by passing the reported types to ``trusted``.
   HistGradientBoosting models already needed ``TreePredictor`` to be trusted
   and now also list ``_BinMapper``.
-  :pr:`XXX` by `Adrin Jalali`_.
+  :pr:`580` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
