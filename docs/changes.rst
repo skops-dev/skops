@@ -109,6 +109,18 @@ v0.17
   3.11 and later. Subclasses of ``defaultdict`` are now loaded as their own
   type, with their instance attributes; they used to be loaded as a plain
   ``defaultdict``. :pr:`554` by `Adrin Jalali`_.
+- Loading a NumPy ``RandomState`` or ``Generator`` now checks its state before
+  NumPy reads it. The state may only hold dicts, lists, tuples, numbers,
+  strings and arrays of these, without a reference to itself: a container such
+  as a ``defaultdict``, whose default factory NumPy would call for a missing
+  key, or a list holding itself, on which NumPy recursed until the interpreter
+  crashed, is refused with a ``ValueError``. Building a ``SeedSequence`` takes
+  time proportional to its ``pool_size`` times the size of its entropy, so the
+  ``pool_size`` has to be from 4 to 1024 and the product at most ``2**24``
+  32-bit words. Saving a ``Generator`` whose ``SeedSequence`` does not meet
+  these, e.g. one with a ``range`` or a masked array as its entropy, now raises
+  an ``UnsupportedTypeException``, and such files written by earlier versions
+  are refused when loaded. :pr:`NNN` by `Adrin Jalali`_.
 
 v0.16
 -----

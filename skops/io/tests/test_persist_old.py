@@ -228,6 +228,24 @@ def test_random_generator_v1(save_context, rng):
     loads(downgraded, trusted=[])
 
 
+def test_random_generator_v1_with_defaultdict_is_rejected(save_context):
+    # as in the current reader, see ``test_random_state_with_other_containers``
+    from collections import defaultdict
+
+    rng = np.random.default_rng(0)
+    state = rng.bit_generator.state
+    state["state"] = defaultdict(int, state["state"])
+    old_state = {
+        "__class__": "Generator",
+        "__module__": "numpy.random._generator",
+        "__loader__": "RandomGeneratorNode",
+        "content": {"bit_generator": get_state(state, save_context)},
+    }
+    data = downgrade_state(data=dumps(rng), keys=None, old_state=old_state, protocol=1)
+    with pytest.raises(ValueError, match="arrays in a numpy random state"):
+        loads(data)
+
+
 def _dump_v1_generator(save_context, rng) -> bytes:
     """Produce a protocol-1 ``RandomGeneratorNode`` file for a Generator."""
 
