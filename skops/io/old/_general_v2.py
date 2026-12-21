@@ -30,7 +30,12 @@ class OperatorFuncNode(Node):
                 " due to a corrupted or a malicious file."
             )
         self.trusted = self._get_trusted(trusted, [])
-        self.attrs = get_tree(state["attrs"], load_context, trusted=trusted)
+        self.attrs = get_tree(
+            state["attrs"],
+            load_context,
+            trusted=trusted,
+            allowed_types=(_general.TupleNode,),
+        )
         self.children = {"attrs": self.attrs}
 
     def _construct(self):
@@ -117,6 +122,8 @@ class DictNode(_general.DictNode):
         self.key_types = get_tree(
             state["key_types"], load_context, trusted=trusted, allowed_types=(ListNode,)
         )
+        # the same checks as the current ``DictNode``
+        _general._check_dict_key_types(self.key_types, len(state["content"]))
         self.content = {
             key: get_tree(value, load_context, trusted=trusted)
             for key, value in state["content"].items()
@@ -128,7 +135,7 @@ class DictNode(_general.DictNode):
         # Make the dict available to children which refer back to it, see
         # ``Node.construct``.
         self._constructed = content
-        key_types = self.key_types.construct()
+        key_types = _general._construct_dict_key_types(self.key_types)
         for k_type, (key, val) in zip(key_types, self.content.items()):
             content[k_type(key)] = val.construct()
         return content

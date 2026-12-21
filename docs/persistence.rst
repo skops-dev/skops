@@ -281,8 +281,11 @@ incompatible with existing skops files, the protocol will be bumped to the next
 higher number (the protocol can be checked in the schema of the skops file). At
 the same time, we will ensure that existing skops files with lower protocol
 versions still load as always, even if they contained a bug (in which case we
-will warn about it). Therefore, it is generally safe to assume that your skops
-files will keep on working with future versions of skops.
+will warn about it). The exceptions are files which a security fix requires to
+be refused, for instance because their content no longer matches its own
+description; the changelog lists these cases. Therefore, it is generally safe
+to assume that your skops files will keep on working with future versions of
+skops.
 
 You may want to periodically load and dump old skops files using newer versions
 of skops to benefit from the updates to the protocol.
