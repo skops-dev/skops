@@ -1,3 +1,4 @@
+import copy
 import importlib
 import inspect
 import io
@@ -20,6 +21,7 @@ import pytest
 import sklearn
 from scipy import sparse, special, stats
 from sklearn.base import BaseEstimator, is_regressor
+from sklearn.cluster import MiniBatchKMeans
 from sklearn.compose import ColumnTransformer
 from sklearn.datasets import load_sample_images, make_classification, make_regression
 from sklearn.decomposition import SparseCoder
@@ -33,7 +35,13 @@ from sklearn.ensemble import (
 from sklearn.exceptions import SkipTestWarning
 from sklearn.experimental import enable_halving_search_cv  # noqa
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import (
+    LogisticRegression,
+    Perceptron,
+    SGDClassifier,
+    SGDOneClassSVM,
+    SGDRegressor,
+)
 from sklearn.model_selection import (
     GridSearchCV,
     GroupKFold,
@@ -81,7 +89,14 @@ from skops.io._trusted_types import (
     SKLEARN_UNTRUSTED_ESTIMATOR_TYPE_NAMES,
     _sklearn_validates_libsvm_load,
 )
-from skops.io._utils import LoadContext, _get_state, get_module, get_state, gettype
+from skops.io._utils import (
+    LoadContext,
+    _get_state,
+    get_module,
+    get_state,
+    get_type_name,
+    gettype,
+)
 from skops.io.exceptions import (
     UNTRUSTED_TYPE_REASONS,
     UnsupportedTypeException,
@@ -565,11 +580,11 @@ def test_gradient_boosting_estimators_trust_internals_except_tree_types(
 ):
     """Fitted GB/HGB models save and load with the non-public sklearn
     internals they rely on (loss functions, link functions, Cython loss
-    classes, _BinMapper) trusted by default, but not their raw tree storage
-    (``sklearn.tree._tree.Tree`` / ``TreePredictor``): loading their content is
-    not validated, so a crafted file can crash the process at predict time.
-    These remain loadable by explicitly trusting that one type, e.g.
-    ``trusted=["sklearn.tree._tree.Tree"]``."""
+    classes) trusted by default, but not their raw tree storage
+    (``sklearn.tree._tree.Tree`` / ``TreePredictor``) or HGB's ``_BinMapper``:
+    loading their content is not validated, so a crafted file can crash the
+    process at predict time. These remain loadable by explicitly trusting
+    those types, e.g. ``trusted=["sklearn.tree._tree.Tree"]``."""
     set_random_state(estimator, random_state=0)
 
     if problem_type == "binary":
@@ -609,20 +624,23 @@ def test_gradient_boosting_estimators_trust_internals_except_tree_types(
     dumped = dumps(estimator)
 
     # GB models embed their trees via sklearn.tree._tree.Tree, HGB models via
-    # their own TreePredictor; neither is trusted by default.
-    expected_type = (
-        "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor"
+    # their own TreePredictor and a _BinMapper; none is trusted by default.
+    expected_types = (
+        [
+            "sklearn.ensemble._hist_gradient_boosting.binning._BinMapper",
+            "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor",
+        ]
         if type(estimator).__name__.startswith("HistGradientBoosting")
-        else "sklearn.tree._tree.Tree"
+        else ["sklearn.tree._tree.Tree"]
     )
-    assert get_untrusted_types(data=dumped) == [expected_type]
+    assert get_untrusted_types(data=dumped) == expected_types
 
-    with pytest.raises(UntrustedTypesFoundException, match=expected_type):
+    with pytest.raises(UntrustedTypesFoundException, match=expected_types[-1]):
         loads(dumped)
 
-    # Trust exactly (and only) the one type known to be needed here, rather
+    # Trust exactly (and only) the types known to be needed here, rather
     # than blindly trusting everything `get_untrusted_types` reports.
-    loaded = loads(dumped, trusted=[expected_type])
+    loaded = loads(dumped, trusted=expected_types)
     assert_params_equal(estimator.__dict__, loaded.__dict__)
     assert_method_outputs_equal(estimator, loaded, X)
 
@@ -637,6 +655,10 @@ def test_gradient_boosting_estimators_trust_internals_except_tree_types(
         (
             HistGradientBoostingClassifier(max_iter=5, random_state=0),
             "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor",
+        ),
+        (
+            HistGradientBoostingClassifier(max_iter=5, random_state=0),
+            "sklearn.ensemble._hist_gradient_boosting.binning._BinMapper",
         ),
     ],
 )
@@ -657,6 +679,45 @@ def test_untrusted_tree_types_explain_the_risk(estimator, expected_type):
     assert expected_type in msg
     assert "predict" in msg
     assert "segfault" in msg or "crash" in msg
+
+
+def test_bin_mapper_not_trusted_by_default():
+    """A _BinMapper whose bin_thresholds_ was emptied in the file used to load
+    by default and crash the process in .predict(), since scikit-learn's
+    Cython binning code indexes into it without bounds checks. It is now
+    reported as untrusted, and a genuine one still loads when trusted."""
+    from sklearn.ensemble._hist_gradient_boosting.binning import _BinMapper
+
+    bin_mapper_type = "sklearn.ensemble._hist_gradient_boosting.binning._BinMapper"
+    X, y = make_classification(
+        n_samples=N_SAMPLES, n_features=N_FEATURES, random_state=0
+    )
+    estimator = Pipeline([("bin", _BinMapper()), ("clf", LogisticRegression())])
+    estimator.fit(X, y)
+    dumped = dumps(estimator)
+
+    # Empty bin_thresholds_ in the file; never call predict on the result.
+    out = io.BytesIO()
+    with ZipFile(io.BytesIO(dumped), "r") as src, ZipFile(out, "w") as dst:
+        for name in src.namelist():
+            content = src.read(name)
+            if name == "schema.json":
+                schema = json.loads(content)
+                steps = schema["content"]["content"]["steps"]["content"]
+                attrs = steps[0]["content"][1]["content"]["content"]
+                attrs["bin_thresholds_"]["content"] = []
+                content = json.dumps(schema).encode()
+            dst.writestr(name, content)
+    crafted = out.getvalue()
+
+    for data in (dumped, crafted):
+        assert get_untrusted_types(data=data) == [bin_mapper_type]
+        with pytest.raises(UntrustedTypesFoundException, match=bin_mapper_type):
+            loads(data)
+
+    loaded = loads(dumped, trusted=[bin_mapper_type])
+    assert_params_equal(estimator.__dict__, loaded.__dict__)
+    assert_method_outputs_equal(estimator, loaded, X)
 
 
 def test_untrusted_estimator_names_have_reasons():
@@ -734,6 +795,87 @@ def test_libsvm_estimators_not_trusted_by_default(estimator):
 
     # Trust exactly (and only) the one type known to be needed here.
     loaded = loads(dumped, trusted=[expected_type])
+    assert_params_equal(estimator.__dict__, loaded.__dict__)
+    assert_method_outputs_equal(estimator, loaded, X)
+
+
+@pytest.mark.parametrize(
+    ("estimator", "short_attr"),
+    [
+        pytest.param(SGDRegressor(random_state=0), "coef_", id="SGDRegressor"),
+        pytest.param(
+            "PassiveAggressiveRegressor", "coef_", id="PassiveAggressiveRegressor"
+        ),
+        pytest.param(
+            SGDClassifier(average=True, random_state=0),
+            "_average_coef",
+            id="SGDClassifier",
+        ),
+        pytest.param(Perceptron(random_state=0), "_average_coef", id="Perceptron"),
+        pytest.param(
+            "PassiveAggressiveClassifier",
+            "_average_coef",
+            id="PassiveAggressiveClassifier",
+        ),
+        pytest.param(
+            SGDOneClassSVM(average=True, random_state=0),
+            "_average_coef",
+            id="SGDOneClassSVM",
+        ),
+        pytest.param(
+            MiniBatchKMeans(n_clusters=2, n_init=1, random_state=0),
+            "_counts",
+            id="MiniBatchKMeans",
+        ),
+    ],
+)
+def test_online_estimators_not_trusted_by_default(estimator, short_attr):
+    """These estimators' partial_fit writes into saved fitted arrays without
+    checking their length, so a file storing one too short used to load by
+    default and crash the process in .partial_fit(). They are now reported as
+    untrusted, and a genuine model still loads when trusted."""
+    if isinstance(estimator, str):
+        # PassiveAggressive* are deprecated and may be gone from scikit-learn.
+        import sklearn.linear_model
+
+        if not hasattr(sklearn.linear_model, estimator):  # pragma: no cover
+            pytest.skip(f"{estimator} is not in this scikit-learn")
+        estimator = getattr(sklearn.linear_model, estimator)(random_state=0)
+    X, y = make_classification(
+        n_samples=N_SAMPLES, n_features=N_FEATURES, random_state=0
+    )
+    if is_regressor(estimator):
+        _, y = make_regression(
+            n_samples=N_SAMPLES, n_features=N_FEATURES, random_state=0
+        )
+    if isinstance(estimator, (SGDOneClassSVM, MiniBatchKMeans)):
+        estimator.fit(X)
+    else:
+        estimator.fit(X, y)
+
+    expected_type = get_type_name(type(estimator))
+    assert expected_type in SKLEARN_UNTRUSTED_ESTIMATOR_TYPE_NAMES
+    assert expected_type in UNTRUSTED_TYPE_REASONS
+
+    # Store the array too short, as a crafted file would. Never call
+    # partial_fit on the result.
+    crafted = copy.deepcopy(estimator)
+    if short_attr == "_average_coef":
+        # The file can turn averaging on, even for Perceptron.
+        crafted.average = True
+        crafted._standard_coef = crafted.coef_
+        crafted._standard_intercept = crafted._average_intercept = np.zeros(1)
+    setattr(crafted, short_attr, np.zeros(1))
+
+    for data in (dumps(estimator), dumps(crafted)):
+        assert get_untrusted_types(data=data) == [expected_type]
+        with pytest.raises(UntrustedTypesFoundException) as exc_info:
+            loads(data)
+        msg = str(exc_info.value)
+        assert expected_type in msg
+        assert "partial_fit" in msg
+
+    loaded = loads(dumps(estimator), trusted=[expected_type])
     assert_params_equal(estimator.__dict__, loaded.__dict__)
     assert_method_outputs_equal(estimator, loaded, X)
 

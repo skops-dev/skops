@@ -11,6 +11,23 @@ skops Changelog
 
 v0.17
 -----
+- ``sklearn.ensemble._hist_gradient_boosting.binning._BinMapper`` and the
+  online-learning estimators ``sklearn.linear_model.SGDClassifier``,
+  ``SGDRegressor``, ``SGDOneClassSVM``, ``Perceptron``,
+  ``PassiveAggressiveClassifier``, ``PassiveAggressiveRegressor`` and
+  ``sklearn.cluster.MiniBatchKMeans`` are no longer trusted by default: skops
+  validates that a loaded object is of a trusted type, but not the contents of
+  its raw state. scikit-learn's compiled code indexes into ``_BinMapper``'s
+  ``bin_thresholds_`` in ``.transform()`` and ``.predict()``, and writes into
+  the estimators' fitted arrays (such as ``coef_``, ``_average_coef`` or
+  ``_counts``) in ``.partial_fit()`` or a warm-started ``.fit()``, without
+  checking their lengths. A crafted file loads successfully and the first such
+  call accesses memory out of bounds, crashing the process. The raised
+  ``UntrustedTypesFoundException`` explains the risk, and files from a trusted
+  source still load by passing the reported types to ``trusted``.
+  HistGradientBoosting models already needed ``TreePredictor`` to be trusted
+  and now also list ``_BinMapper``.
+  :pr:`580` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of

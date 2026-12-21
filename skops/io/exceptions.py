@@ -32,6 +32,18 @@ UNTRUSTED_TYPE_REASONS: dict[str, str] = {
         "load it with trusted=["
         '"sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor"].'
     ),
+    "sklearn.ensemble._hist_gradient_boosting.binning._BinMapper": (
+        "sklearn.ensemble._hist_gradient_boosting.binning._BinMapper "
+        "(used by HistGradientBoosting* models) stores per-feature bin "
+        "thresholds (bin_thresholds_) that scikit-learn indexes into without "
+        "bounds checking. A malicious file can make these inconsistent with "
+        "the rest of the object: skops loads it successfully, but calling "
+        ".transform() or .predict() on it can then crash the process "
+        "(segfault) or access out-of-bounds memory. If you created the file "
+        "yourself or otherwise fully trust its source, you can load it with "
+        "trusted=["
+        '"sklearn.ensemble._hist_gradient_boosting.binning._BinMapper"].'
+    ),
 }
 
 # The libsvm-backed SVM estimators (SVC, NuSVC, SVR, NuSVR, OneClassSVM) all
@@ -59,6 +71,30 @@ for _svm_type in (
         f'its source, you can load it with trusted=["{_svm_type}"].'
     )
 del _svm_type
+
+# Online-learning estimators whose partial_fit (or warm-started fit) writes
+# into saved fitted arrays without checking their length. These keys must match
+# ``SKLEARN_UNTRUSTED_ESTIMATOR_TYPE_NAMES`` in ``_trusted_types.py``.
+for _online_type in (
+    "sklearn.cluster._kmeans.MiniBatchKMeans",
+    "sklearn.linear_model._passive_aggressive.PassiveAggressiveClassifier",
+    "sklearn.linear_model._passive_aggressive.PassiveAggressiveRegressor",
+    "sklearn.linear_model._perceptron.Perceptron",
+    "sklearn.linear_model._stochastic_gradient.SGDClassifier",
+    "sklearn.linear_model._stochastic_gradient.SGDOneClassSVM",
+    "sklearn.linear_model._stochastic_gradient.SGDRegressor",
+):
+    UNTRUSTED_TYPE_REASONS[_online_type] = (
+        f"{_online_type} stores fitted arrays (coef_, _average_coef for the "
+        "SGD-based estimators, _counts for MiniBatchKMeans) that scikit-learn "
+        "writes into without checking their length. A malicious file can store "
+        "them too short: skops loads the object successfully, but calling "
+        ".partial_fit(), or .fit() with warm_start=True, on it can then crash "
+        "the process (segfault) or write out-of-bounds memory. If you created "
+        "the file yourself or otherwise "
+        f'fully trust its source, you can load it with trusted=["{_online_type}"].'
+    )
+del _online_type
 
 
 class UntrustedTypesFoundException(TypeError):
