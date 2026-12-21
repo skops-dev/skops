@@ -1660,6 +1660,36 @@ def test_reduce_nodes_only_call_a_class(obj, name, protocol, tmp_path):
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("name", ["numpy.memmap", "numpy.ndarray", "numpy.float64"])
+@pytest.mark.parametrize(
+    "obj", [ZoneInfo("UTC"), Hinge(1.0)], ids=["ConstructorFromReduceNode", "LossNode"]
+)
+def test_reduce_nodes_refuse_numpy_classes(obj, name, tmp_path):
+    # NumPy arrays and scalars are saved through ``NdArrayNode``, so a file
+    # naming one of their classes here is crafted. Called with the arguments
+    # below, a trusted ``numpy.memmap`` would create the file.
+    path = tmp_path / "memmap"
+    module, _, attr = name.rpartition(".")
+    with ZipFile(io.BytesIO(dumps(obj))) as zip_file:
+        schema = json.loads(zip_file.read("schema.json"))
+    with ZipFile(io.BytesIO(dumps((str(path), "uint8", "w+", 0, (4,))))) as zip_file:
+        args = json.loads(zip_file.read("schema.json"))
+    del args["protocol"], args["_skops_version"]
+    if "__reduce__" in schema:
+        schema["__reduce__"]["args"] = args
+    else:
+        schema["content"] = args
+    schema.update({"__module__": module, "__class__": attr})
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+    data = buffer.getvalue()
+
+    with pytest.raises(ValueError, match=f"NumPy array or scalar type, got {name}"):
+        loads(data, trusted=[name])
+    assert not path.exists()
+
+
 def test_slice():
     obj = slice(1, 2, 3)
     loaded_obj = loads(dumps(obj))

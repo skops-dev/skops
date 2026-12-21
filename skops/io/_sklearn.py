@@ -5,7 +5,13 @@ from typing import Any
 from sklearn.tree._tree import Tree
 
 from ._audit import Node, get_tree
-from ._general import DictNode, TupleNode, TypeNode, unsupported_get_state
+from ._general import (
+    DictNode,
+    TupleNode,
+    TypeNode,
+    _check_reduce_class,
+    unsupported_get_state,
+)
 from ._protocol import PROTOCOL
 from ._utils import (
     LoadContext,
@@ -189,12 +195,7 @@ class ReduceNode(Node):
 
     def _construct(self):
         constructor = gettype(self.constructor.module_name, self.constructor.class_name)
-        # as in ``ConstructorFromReduceNode``, only a class is called
-        if not issubclass(type(constructor), type):
-            raise ValueError(
-                f"Expected a class, got {self.constructor.format()}. This is probably"
-                " due to a corrupted or a malicious file."
-            )
+        _check_reduce_class(constructor, self.constructor.format())
         args = self.args.construct()
         instance = constructor(*args)
         attrs = self.attrs.construct()
