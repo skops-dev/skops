@@ -25,7 +25,7 @@ v0.17
   does not store these names as strings; this includes files saved by earlier
   versions from a ``methodcaller`` or ``attrgetter`` whose name is a NumPy
   string, which is now saved as a plain string. This applies to the current
-  and to older protocols. :pr:`NNN` by `Adrin Jalali`_ and :user:`3rdn4Li`.
+  and to older protocols. :pr:`582` by `Adrin Jalali`_ and :user:`3rdn4Li`.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
