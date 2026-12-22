@@ -40,7 +40,7 @@ v0.17
   file is refused with a ``ValueError``. For the same reason a masked array of
   a structured dtype which holds no record, or has a field without a size,
   can no longer be saved (``UnsupportedTypeException``), and files of such
-  arrays saved by earlier versions are refused. :pr:`NNN` by `Adrin Jalali`_.
+  arrays saved by earlier versions are refused. :pr:`588` by `Adrin Jalali`_.
 - Fix ``skops update`` failing when a relative output path contains a
   directory, including updates with ``--inplace``.
 - Loading a skops file now checks that each part of the file holds the kind of
