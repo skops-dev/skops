@@ -848,6 +848,149 @@ def test_cross_validator(cv):
         np.testing.assert_equal(split_est, split_loaded)
 
 
+class PlainArray(np.ndarray):
+    """An ndarray subclass with the constructor of ``np.ndarray``."""
+
+
+class ArrayWithUnit(np.ndarray):
+    """An ndarray subclass with an attribute, written as NumPy documents it."""
+
+    def __new__(cls, values, unit="m"):
+        obj = np.asarray(values).view(cls)
+        obj.unit = unit
+        return obj
+
+    def __array_finalize__(self, obj):
+        self.unit = getattr(obj, "unit", "m")
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        np.array([3, 4]).view(PlainArray),
+        np.array([[1.5, 2.5], [3.5, 4.5]]).view(PlainArray),
+        np.array(7).view(PlainArray),
+        np.array([], dtype="float32").view(PlainArray),
+        ArrayWithUnit([1, 2, 3]),
+        np.arange(4).reshape(2, 2).view(np.matrix),
+        np.rec.array([(1, 2.5), (3, 4.5)], dtype=[("a", "i4"), ("b", "f8")]),
+    ],
+    ids=["ints", "floats", "0-d", "empty", "attribute", "matrix", "recarray"],
+)
+def test_numpy_ndarray_subclass(obj):
+    # The array is loaded as a view of its class on the saved values. The class
+    # is not called on them: ``PlainArray([3, 4])`` is an uninitialised array
+    # of shape (3, 4), and ``np.recarray`` takes a shape as well.
+    dumped = dumps(obj)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded) is type(obj)
+    assert loaded.dtype == obj.dtype
+    assert loaded.shape == obj.shape
+    assert loaded.tolist() == obj.tolist()
+
+
+def test_numpy_ndarray_subclass_attributes_are_not_saved():
+    # The loaded array has the attributes ``__array_finalize__`` gives a view
+    # of a plain array, since ``__new__`` is not called.
+    obj = ArrayWithUnit([1, 2, 3], unit="s")
+    dumped = dumps(obj)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert loaded.unit == "m"
+
+
+class FloatWithUnit(np.float64):
+    """A NumPy scalar subclass whose constructor takes another argument."""
+
+    def __new__(cls, value, unit):
+        obj = super().__new__(cls, value)
+        obj.unit = unit
+        return obj
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        *[
+            np.dtype(char).type(1)
+            for char in np.typecodes["AllInteger"] + np.typecodes["AllFloat"] + "?"
+        ],
+        np.str_("héllo"),
+        np.str_(""),
+        np.void(b"\x01\x02\x03"),
+        np.array([(1, 2.5)], dtype=[("a", "i4"), ("b", "f8")])[0],
+        np.datetime64("2020-01-02T03:04:05", "ms"),
+        np.timedelta64(5, "h"),
+        FloatWithUnit(1.5, "m"),
+    ],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_numpy_scalar(obj):
+    # A scalar is saved as a 0-d array and loaded with its own class, also when
+    # that class shares its dtype with another one, as ``np.longlong`` does
+    # with ``np.int64`` on Linux, hence one scalar per C type. The class is
+    # not called: ``FloatWithUnit(np.float64(1.5))`` lacks an argument.
+    dumped = dumps(obj)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded) is type(obj)
+    assert loaded.dtype == obj.dtype
+    assert loaded == obj
+
+
+@pytest.mark.filterwarnings("ignore:Stored array in format 3.0:UserWarning")
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        [("a", "<i4"), ("b", "<u8")],
+        np.dtype([("a", "i1"), ("b", "<i8"), ("c", "i1")], align=True),
+        {
+            "names": ["a", "b"],
+            "formats": ["<i4", "<u8"],
+            "offsets": [4, 16],
+            "itemsize": 32,
+        },
+        [(("title of a", "a"), "<i4"), ("b", "<u8")],
+        [("point", [("x", "<i4"), ("y", "<i4")]), ("id", "<i8")],
+        [("matrix", "<i4", (2, 3)), ("vector", ">i2", (4,))],
+        [("points", np.dtype([("x", "i1"), ("y", "<i8")], align=True), (3,))],
+        [("a", "S0"), ("b", "<i4")],
+        [("a", "S0"), ("b", "<U0")],
+        [("a", "<i4", (0,)), ("b", "u1")],
+        [("é", "<i4"), ("b", "<u8")],
+        [("α", "<i4"), ("名前", "<u8")],
+    ],
+    ids=[
+        "packed",
+        "aligned",
+        "padded",
+        "titles",
+        "nested",
+        "sub-arrays",
+        "sub-array-of-aligned",
+        "field-without-size",
+        "no-size",
+        "empty-sub-array",
+        "latin-1-names",
+        "other-names",
+    ],
+)
+def test_numpy_structured_array(dtype):
+    # The fields of the dtype in the file are checked to lie within an item
+    # before the array is read. They do in each of these, with padding between
+    # them or after them, and when they take no space at all.
+    dtype = np.dtype(dtype)
+    obj = np.ndarray(3, dtype=dtype, buffer=bytes(range(3 * dtype.itemsize)))
+    loaded = loads(dumps(obj))
+    assert loaded.dtype == obj.dtype
+    assert loaded.dtype.fields == obj.dtype.fields
+    np.testing.assert_array_equal(loaded, obj)
+
+    # a dtype is saved as an empty array of it
+    dumped = dumps(dtype)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert loaded == dtype
+    assert loaded.fields == dtype.fields
+
+
 class EstimatorWith2dObjectArray(BaseEstimator):
     def fit(self, X, y=None, **fit_params):
         self.obj_array_ = np.array([[1, "2"], [3.0, None]])
