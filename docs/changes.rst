@@ -120,7 +120,7 @@ v0.17
   32-bit words. Saving a ``Generator`` whose ``SeedSequence`` does not meet
   these, e.g. one with a ``range`` or a masked array as its entropy, now raises
   an ``UnsupportedTypeException``, and such files written by earlier versions
-  are refused when loaded. :pr:`NNN` by `Adrin Jalali`_.
+  are refused when loaded. :pr:`587` by `Adrin Jalali`_.
 
 v0.16
 -----
