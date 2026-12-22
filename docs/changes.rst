@@ -33,6 +33,14 @@ v0.17
   shape of its saved items. A file where the two disagree is refused with a
   ``ValueError`` when it is loaded, instead of being loaded with the shape of
   its items as in v0.16. :pr:`566` by `Adrin Jalali`_.
+- Loading a NumPy masked array now checks that its mask is ``nomask`` or holds
+  a boolean for each value of the data, instead of leaving it to NumPy to
+  repeat, convert or create a mask, which let a file of a kilobyte make
+  ``load`` allocate memory, or compute, for each value it declared. Such a
+  file is refused with a ``ValueError``. For the same reason a masked array of
+  a structured dtype which holds no record, or has a field without a size,
+  can no longer be saved (``UnsupportedTypeException``), and files of such
+  arrays saved by earlier versions are refused. :pr:`588` by `Adrin Jalali`_.
 - Fix ``skops update`` failing when a relative output path contains a
   directory, including updates with ``--inplace``.
 - Loading a skops file now checks that each part of the file holds the kind of

@@ -633,6 +633,103 @@ def _traced_peak(func) -> int:
     return peak - before
 
 
+def _masked_array_file(
+    data: np.ndarray | np.generic, mask: np.ndarray | np.generic
+) -> bytes:
+    """Return the dump of a masked array with the given data and mask.
+
+    Each is an array or a NumPy scalar and is saved as it is, whether or not
+    the two make a masked array. Anything else of the dump is kept.
+    """
+    src = ZipFile(io.BytesIO(dumps(np.ma.MaskedArray([0], mask=[0]))))
+    schema = json.loads(src.read("schema.json"))
+    saved = {}
+    for key, value in (("data", data), ("mask", mask)):
+        state = schema["content"][key]
+        state["__class__"] = type(value).__name__
+        saved[state["file"]] = value
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            elif name in saved:
+                with out.open(name, "w") as npy_file:
+                    np.save(npy_file, saved[name], allow_pickle=False)
+            else:
+                out.writestr(name, src.read(name))
+    return buffer.getvalue()
+
+
+MASKED_ARRAY_MSG = "are not those of a saved masked array"
+
+
+@pytest.mark.parametrize(
+    "data, mask",
+    [
+        (np.ndarray(10_000_000, dtype="S0"), np.array(True)),
+        (np.ndarray(10_000_000, dtype="S0"), np.ndarray(10_000_000, dtype="S0")),
+        (np.ndarray(10_000_000, dtype=[("a", "S0")]), np.ma.nomask),
+        (
+            np.zeros((), dtype=[("a", [("b", "S0")], 10_000_000), ("c", "i1")]),
+            np.ma.nomask,
+        ),
+        (np.ndarray((), dtype=[("a", [("b", "i1", 0)], 10_000_000)]), np.ma.nomask),
+        (
+            np.ndarray(0, dtype=[("a", "i1", 10_000_000)]),
+            np.ndarray(0, dtype=[("a", "?", 10_000_000)]),
+        ),
+    ],
+    ids=[
+        "one-item-mask",
+        "mask-of-another-dtype",
+        "field-without-size",
+        "sub-array-without-size",
+        "items-without-size",
+        "no-record",
+    ],
+)
+def test_masked_array_is_not_added_to_when_loaded(data, mask):
+    # Each file is about a kilobyte and declares ten million values or items
+    # which it does not hold: they have no size, or there is no record of
+    # them. NumPy would create a mask or a fill value for them, see
+    # ``_is_saved_masked_array``, so the file is refused before it does.
+    data = _masked_array_file(data, mask)
+    assert len(data) < 2_000
+    assert get_untrusted_types(data=data) == []
+    loads(dumps(np.ma.MaskedArray([0], mask=[0])))  # imports and caches
+
+    def load():
+        with pytest.raises(ValueError, match=MASKED_ARRAY_MSG):
+            loads(data)
+
+    assert _traced_peak(load) < 1_000_000
+
+
+@pytest.mark.parametrize(
+    "data, mask",
+    [
+        (np.zeros((2, 3)), np.zeros(3, dtype=bool)),
+        (np.zeros(3), np.zeros(3, dtype="i1")),
+        (np.zeros((), dtype=[("a", "i1", 2)]), np.zeros((), dtype=[("a", "?")])),
+        (np.float64(0), np.ma.nomask),
+    ],
+    ids=["size", "dtype", "sub-array", "scalar-as-data"],
+)
+def test_masked_array_mask_not_matching_data_is_rejected(data, mask):
+    # the same check with nothing to allocate
+    data = _masked_array_file(data, mask)
+    with pytest.raises(ValueError, match=MASKED_ARRAY_MSG):
+        loads(data)
+
+
+def test_masked_array_mask_of_the_size_of_the_data_is_loaded():
+    # NumPy gives such a mask the shape of the data, which creates nothing. A
+    # masked ``np.matrix`` has one after being reshaped.
+    data = _masked_array_file(np.zeros((1, 3)), np.array([False, True, False]))
+    assert loads(data).mask.tolist() == [[False, True, False]]
+
+
 def test_object_array_shape_is_checked_before_allocating():
     # The shape stated in the file is not what decides how much memory loading
     # an object array takes: a file of a few hundred bytes stating a shape of a

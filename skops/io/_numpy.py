@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 from typing import Any
 
 import numpy as np
@@ -172,6 +173,13 @@ class NdArrayNode(Node):
 
 
 def maskedarray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    if not _is_saved_masked_array(obj.data, obj.mask):
+        # what would not be loaded is not saved
+        raise UnsupportedTypeException(
+            "numpy masked arrays are only supported if their mask has a boolean"
+            " for each value of the data, and structured ones if they hold a"
+            " record of which each field has a size."
+        )
     res = {
         "__class__": obj.__class__.__name__,
         "__module__": get_module(type(obj)),
@@ -182,6 +190,55 @@ def maskedarray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]
         },
     }
     return res
+
+
+def _record_size(dtype: np.dtype) -> int:
+    """Return the size of an item of ``dtype`` in bytes, 0 if a part has none.
+
+    The sizes of the fields are added up here: ``dtype.itemsize`` is not their
+    sum if that does not fit into a C int, which NumPy does not notice.
+    """
+    if dtype.subdtype is not None:
+        base, shape = dtype.subdtype
+        return math.prod(shape) * _record_size(base)
+    if dtype.names is None:
+        return dtype.itemsize
+    sizes = [_record_size(dtype.fields[name][0]) for name in dtype.names]
+    return sum(sizes) if all(sizes) else 0
+
+
+def _is_saved_masked_array(data: Any, mask: Any) -> bool:
+    """Return whether ``data`` and ``mask`` are those of a saved masked array.
+
+    ``np.ma.MaskedArray`` makes any mask fit the data: a mask of one item is
+    repeated, and a mask of another dtype is converted. For structured data it
+    also creates a mask if it gets none, and a record as the fill value. A file
+    needs no space to have these created at any size: data of a dtype without
+    a size, such as ``S0``, has any shape, and so do the fields of a record.
+
+    So the mask has to be ``nomask``, or to hold a boolean for each value of
+    the data, and structured data has to hold a record of which each value
+    takes space. What NumPy creates is then bounded by what the file holds.
+    """
+    if not isinstance(data, np.ndarray):
+        return False
+    dtype = data.dtype
+    if dtype.names is not None and not (
+        data.size and 0 < _record_size(dtype) <= dtype.itemsize
+    ):
+        return False
+    if mask is np.ma.nomask:
+        return True
+    mask_dtype = np.ma.make_mask_descr(dtype)
+    # The mask of fields taken from a record keeps their offsets, so the
+    # fields are compared, and the size, since fields can overlap. NumPy gives
+    # a mask with as many items as the data the shape of the data.
+    return (
+        isinstance(mask, (np.ndarray, np.generic))
+        and np.can_cast(mask.dtype, mask_dtype, "equiv")
+        and mask.dtype.itemsize >= mask_dtype.itemsize
+        and mask.size == data.size
+    )
 
 
 class MaskedArrayNode(Node):
@@ -212,6 +269,12 @@ class MaskedArrayNode(Node):
     def _construct(self):
         data = self.data.construct()
         mask = self.mask.construct()
+        if not _is_saved_masked_array(data, mask):
+            raise ValueError(
+                "The data and the mask of a NumPy masked array are not those of a"
+                " saved masked array. This is probably due to a corrupted or a"
+                " malicious file."
+            )
         return np.ma.MaskedArray(data, mask)
 
 
