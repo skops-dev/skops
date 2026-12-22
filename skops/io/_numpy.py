@@ -215,6 +215,88 @@ class MaskedArrayNode(Node):
         return np.ma.MaskedArray(data, mask)
 
 
+# ``SeedSequence`` hashes each 32-bit word of its entropy into each word of its
+# pool, and both are read from the file. numpy's default pool size is 4.
+_SEED_SEQUENCE_KEYS = {"entropy", "spawn_key", "pool_size", "n_children_spawned"}
+_MAX_POOL_SIZE = 1024
+_MAX_SEED_SEQUENCE_WORK = 2**24
+
+
+def _state_size(value: Any, sizes: dict[int, int | None]) -> int | None:
+    """Return the size of a random state in 32-bit words.
+
+    ``None`` is returned if the state holds anything numpy's own states don't:
+    dicts, lists, tuples, numbers, strings and arrays of these.
+    numpy reads a state with ``state[key]``, so e.g. a ``defaultdict`` would
+    have its default factory called for a missing key, and it recurses into
+    the items of a list, so a list which holds itself would crash it.
+    """
+    if type(value) in (bool, float, str, type(None)):
+        return 1
+    if type(value) is int:
+        return 1 + value.bit_length() // 32
+    if isinstance(value, (np.number, np.bool_)):
+        return max(1, value.itemsize // 4)
+    if type(value) is np.ndarray and not value.dtype.hasobject:
+        return value.size * max(1, value.itemsize // 4)
+    if type(value) is np.ndarray and value.dtype == object:
+        items = list(value.flat)
+    elif type(value) is dict:
+        items = list(value.values())
+    elif type(value) in (list, tuple):
+        items = value
+    else:
+        return None
+    if id(value) in sizes:
+        # ``None`` while its items are being checked, i.e. if it holds itself
+        return sizes[id(value)]
+    sizes[id(value)] = None
+    size = 0
+    for item in items:
+        item_size = _state_size(item, sizes)
+        if item_size is None:
+            return None
+        size += item_size
+    sizes[id(value)] = size
+    return size
+
+
+def _check_random_state(state: Any, seed_seq_state: Any = None) -> str | None:
+    """Return why a random state can't be given to numpy, if it can't."""
+    not_plain = (
+        "Expected only dicts, lists, tuples, numbers, strings and arrays in a "
+        "numpy random state."
+    )
+    sizes: dict[int, int | None] = {}
+    if _state_size(state, sizes) is None:
+        return not_plain
+    if seed_seq_state is None:
+        return None
+    seed_seq_size = _state_size(seed_seq_state, sizes)
+    if seed_seq_size is None:
+        return not_plain
+    # ``RandomGeneratorNode`` only reads a dict here
+    if not set(seed_seq_state) <= _SEED_SEQUENCE_KEYS:
+        return f"Expected a dict with the keys {sorted(_SEED_SEQUENCE_KEYS)}."
+    pool_size = seed_seq_state.get("pool_size", 4)
+    if not (type(pool_size) is int and 4 <= pool_size <= _MAX_POOL_SIZE):
+        return f"Expected a SeedSequence pool_size from 4 to {_MAX_POOL_SIZE}."
+    if pool_size * seed_seq_size > _MAX_SEED_SEQUENCE_WORK:
+        return (
+            "Expected the pool_size times the size of the entropy of a "
+            f"SeedSequence to be at most {_MAX_SEED_SEQUENCE_WORK} words."
+        )
+    return None
+
+
+def _raise_on_bad_random_state(state: Any, seed_seq_state: Any = None) -> None:
+    problem = _check_random_state(state, seed_seq_state)
+    if problem is not None:
+        raise ValueError(
+            f"{problem} This is probably due to a corrupted or a malicious file."
+        )
+
+
 def random_state_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     content = get_state(obj.get_state(legacy=False), save_context)
     res = {
@@ -243,13 +325,21 @@ class RandomStateNode(Node):
 
     def _construct(self):
         random_state = gettype(self.module_name, self.class_name)()
-        random_state.set_state(self.content.construct())
+        state = self.content.construct()
+        _raise_on_bad_random_state(state)
+        random_state.set_state(state)
         return random_state
 
 
 def random_generator_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    bit_generator_state = get_state(obj.bit_generator.state, save_context)
-    seed_seq_state = get_state(obj.bit_generator.seed_seq.state, save_context)
+    bit_generator_state = obj.bit_generator.state
+    seed_seq_state = obj.bit_generator.seed_seq.state
+    # never write what ``RandomGeneratorNode`` would refuse
+    problem = _check_random_state(bit_generator_state, seed_seq_state)
+    if problem is not None:
+        raise UnsupportedTypeException(problem)
+    bit_generator_state = get_state(bit_generator_state, save_context)
+    seed_seq_state = get_state(seed_seq_state, save_context)
     res = {
         "__class__": obj.__class__.__name__,
         "__module__": get_module(type(obj)),
@@ -351,6 +441,7 @@ class RandomGeneratorNode(Node):
             "SeedSequence",
         )
         seed_seq_state = self.seed_seq_state.construct()
+        _raise_on_bad_random_state(self.bit_generator_state.construct(), seed_seq_state)
         seed_seq = seed_seq_cls(**seed_seq_state)
 
         bit_generator_state = self.bit_generator_state.construct()
