@@ -1705,9 +1705,36 @@ class DequeSubclass(deque):
     pass
 
 
-def test_deque_subclass_unsupported():
-    with pytest.raises(UnsupportedTypeException, match="subclass of collections.deque"):
-        dumps(DequeSubclass([1, 2]))
+class ComplexSubclass(complex):
+    pass
+
+
+@pytest.mark.parametrize(
+    "obj, match",
+    [
+        (DequeSubclass([1, 2]), "subclass of collections.deque"),
+        (ComplexSubclass(1, 2), "subclass of complex"),
+    ],
+)
+def test_complex_and_deque_subclass_unsupported(obj, match):
+    with pytest.raises(UnsupportedTypeException, match=match):
+        dumps(obj)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_numpy_complex_scalar(dtype):
+    # np.complex128 is a subclass of complex, but has its own get_state
+    obj = dtype(1 + 2j)
+    loaded_obj = loads(dumps(obj))
+    assert type(loaded_obj) is dtype
+    assert loaded_obj == obj
+
+
+def test_complex_and_deque_untrusted():
+    dumped = dumps([1j, deque([1])])
+    assert get_untrusted_types(data=dumped) == ["builtins.complex", "collections.deque"]
+    with pytest.raises(UntrustedTypesFoundException):
+        loads(dumped)
 
 
 def test_zoneinfo_from_file_unsupported():

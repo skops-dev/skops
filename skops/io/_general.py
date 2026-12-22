@@ -728,6 +728,13 @@ def complex_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     # ``complex`` has no ``__reduce__`` of its own (pickle special-cases it), and
     # neither ``__getstate__`` nor ``__dict__`` hold its value, so
     # ``object_get_state`` would only save the type, which loads as ``0j``.
+    if type(obj) is not complex:
+        # The constructor of a subclass may have another signature, and its
+        # attributes would be lost. NumPy scalars are not dispatched here.
+        raise UnsupportedTypeException(
+            f"{type(obj).__name__} is a subclass of complex, which is not supported,"
+            " since its value or attributes would be lost; use a complex instead."
+        )
     return {
         "__class__": type(obj).__name__,
         "__module__": get_module(type(obj)),
