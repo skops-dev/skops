@@ -6,6 +6,7 @@ import operator
 import re
 import struct
 import sys
+import tracemalloc
 import warnings
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, time, timedelta, timezone
@@ -68,6 +69,7 @@ import skops
 from skops.io import dump, dumps, get_untrusted_types, load, loads, visualize
 from skops.io._audit import NODE_TYPE_MAPPING, Node, get_tree
 from skops.io._general import dict_get_state, list_get_state, set_get_state
+from skops.io._numpy import _read_npy_dtype
 from skops.io._protocol import PROTOCOL
 from skops.io._sklearn import UNSUPPORTED_TYPES, loss_get_state
 from skops.io._trusted_types import (
@@ -81,7 +83,14 @@ from skops.io._trusted_types import (
     SKLEARN_UNTRUSTED_ESTIMATOR_TYPE_NAMES,
     _sklearn_validates_libsvm_load,
 )
-from skops.io._utils import LoadContext, _get_state, get_module, get_state, gettype
+from skops.io._utils import (
+    LoadContext,
+    _get_state,
+    get_module,
+    get_state,
+    get_type_name,
+    gettype,
+)
 from skops.io.exceptions import (
     UNTRUSTED_TYPE_REASONS,
     UnsupportedTypeException,
@@ -1516,8 +1525,9 @@ def test_sparse_matrix(call_has_canonical_format):
             x.has_canonical_format
 
         dumped = dumps(x)
-        untrusted_types = get_untrusted_types(data=dumped)
-        y = loads(dumped, trusted=untrusted_types)
+        # sparse matrices are trusted by default
+        assert get_untrusted_types(data=dumped) == []
+        y = loads(dumped)
 
         assert_params_equal(x.__dict__, y.__dict__)
 
@@ -1539,11 +1549,591 @@ def test_sparse_array(call_has_canonical_format):
     with ZipFile(io.BytesIO(dumped), "r") as input_zip:
         assert sum(1 for f in input_zip.namelist() if f.endswith(".npz")) == 1
 
-    untrusted_types = get_untrusted_types(data=dumped)
-    y = loads(dumped, trusted=untrusted_types)
+    # sparse arrays are trusted by default
+    assert get_untrusted_types(data=dumped) == []
+    y = loads(dumped)
 
     assert isinstance(y, sparray_type)
     assert_params_equal(x.__dict__, y.__dict__)
+
+
+SPARSE_FORMATS = ["csr", "csc", "bsr", "coo", "dia"]
+# Every sparse class skops can load from an npz file.
+SPARSE_TYPES = [
+    getattr(sparse, f"{fmt}_{kind}")
+    for kind in ["matrix", "array"]
+    for fmt in SPARSE_FORMATS
+    if hasattr(sparse, f"{fmt}_{kind}")
+]
+
+
+def _make_sparse(sparse_type):
+    # constructing a sparse *matrix* warns on scipy 2.0; the matrix is deliberate
+    with suppress_spmatrix_deprecation():
+        return sparse_type(np.arange(16.0).reshape(4, 4))
+
+
+def _rewrite_zip(data: bytes, rewrite) -> bytes:
+    """Apply ``rewrite(files)`` to the ``{name: bytes}`` contents of a skops file."""
+    with ZipFile(io.BytesIO(data)) as src:
+        files = {name: src.read(name) for name in src.namelist()}
+    rewrite(files)
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name, content in files.items():
+            out.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _rewrite_sparse_npz(data: bytes, rewrite) -> bytes:
+    """Apply ``rewrite(arrays)`` to the ``{name: array}`` npz of a sparse dump."""
+
+    def rewrite_files(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        with np.load(io.BytesIO(files[name]), allow_pickle=False) as loaded:
+            arrays = dict(loaded)
+        rewrite(arrays)
+        buffer = io.BytesIO()
+        np.savez(buffer, **arrays)
+        files[name] = buffer.getvalue()
+
+    return _rewrite_zip(data, rewrite_files)
+
+
+def _sparse_dump_with_declared_type(module, class_name, x=None) -> bytes:
+    """Dump ``x``, a csr sparse array by default, then rewrite the declared type
+    in its schema."""
+
+    def rewrite(files):
+        schema = json.loads(files["schema.json"])
+        schema["__module__"] = module
+        schema["__class__"] = class_name
+        files["schema.json"] = json.dumps(schema).encode()
+
+    if x is None:
+        x = sparse.csr_array(np.eye(2))
+    return _rewrite_zip(dumps(x), rewrite)
+
+
+@pytest.mark.parametrize("sparse_type", SPARSE_TYPES, ids=lambda t: t.__name__)
+def test_sparse_trusted_by_default(sparse_type):
+    # Also covers scipy 1.10, which has sparse arrays but no ``sparray``.
+    x = _make_sparse(sparse_type)
+    dumped = dumps(x)
+    assert get_untrusted_types(data=dumped) == []
+    # e.g. ``bsr_matrix.toarray`` builds a ``coo_matrix``, which warns on 2.0
+    with suppress_spmatrix_deprecation():
+        y = loads(dumped)
+        np.testing.assert_array_equal(y.toarray(), x.toarray())
+    assert type(y) is sparse_type
+
+
+@pytest.mark.parametrize("fmt", SPARSE_FORMATS)
+def test_sparse_array_stored_without_is_array(fmt):
+    # scipy 1.10 writes no ``_is_array`` entry; such a file still loads as the
+    # declared array.
+    x = getattr(sparse, f"{fmt}_array")(np.arange(16.0).reshape(4, 4))
+    dumped = _rewrite_sparse_npz(dumps(x), lambda arrays: arrays.pop("_is_array", None))
+    with ZipFile(io.BytesIO(dumped)) as input_zip:
+        (npz,) = [f for f in input_zip.namelist() if f.endswith(".npz")]
+        with np.load(io.BytesIO(input_zip.read(npz))) as loaded:
+            assert "_is_array" not in loaded.files
+
+    # on scipy 2.0, ``load_npz`` building the intermediate matrix warns
+    with suppress_spmatrix_deprecation():
+        y = loads(dumped)
+    assert type(y) is type(x)
+    np.testing.assert_array_equal(y.toarray(), x.toarray())
+
+
+def test_sparse_matrix_declared_but_array_stored_is_rejected():
+    # A matrix is never stored with ``_is_array``.
+    x = _make_sparse(sparse.csr_matrix)
+    dumped = _rewrite_sparse_npz(
+        dumps(x), lambda arrays: arrays.update(_is_array=np.array(True))
+    )
+    with pytest.raises(
+        ValueError,
+        match="Expected a stored sparse matrix of type csr_matrix, got csr_array",
+    ):
+        loads(dumped)
+
+
+@pytest.mark.parametrize("fmt", SPARSE_FORMATS)
+@pytest.mark.parametrize(
+    "module, kind",
+    [
+        # where scipy 1.10 keeps the sparse arrays
+        ("scipy.sparse._arrays", "array"),
+        # where scipy 1.11 and later keep them
+        ("scipy.sparse._{fmt}", "array"),
+        # where scipy 1.8 and later keep the sparse matrices
+        ("scipy.sparse._{fmt}", "matrix"),
+        # where scipy before 1.8 kept the sparse matrices
+        ("scipy.sparse.{fmt}", "matrix"),
+    ],
+)
+def test_sparse_declared_module_of_any_scipy_version_loads(fmt, module, kind):
+    # The module of a sparse class has moved between scipy versions; all are
+    # accepted.
+    sparse_type = getattr(sparse, f"{fmt}_{kind}")
+    x = _make_sparse(sparse_type)
+    data = _sparse_dump_with_declared_type(
+        module.format(fmt=fmt), sparse_type.__name__, x
+    )
+    assert get_untrusted_types(data=data) == []
+    with suppress_spmatrix_deprecation():
+        y = loads(data)
+        np.testing.assert_array_equal(y.toarray(), x.toarray())
+    assert type(y) is sparse_type
+
+
+@pytest.mark.parametrize(
+    "module, class_name",
+    [
+        # the abstract bases, which genuine files never declare
+        ("scipy.sparse._matrix", "spmatrix"),
+        ("scipy.sparse._base", "sparray"),
+        ("scipy.sparse._compressed", "_cs_matrix"),
+        # other scipy.sparse types load_npz cannot build
+        ("scipy.sparse._lil", "lil_matrix"),
+        ("scipy.sparse.linalg", "LinearOperator"),
+        # a loadable class name under a module it never lived in
+        ("scipy.sparse.nonexistent", "csr_array"),
+        ("builtins", "csr_matrix"),
+    ],
+)
+def test_sparse_matrix_unsupported_declaration_is_rejected(module, class_name):
+    # Only a type ``load_npz`` can build may be declared.
+    data = _sparse_dump_with_declared_type(module, class_name)
+    msg = "Expected a scipy.sparse type that can be loaded from an npz file"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=[f"{module}.{class_name}"])
+
+
+@pytest.mark.parametrize(
+    "module, class_name",
+    [(None, "csr_array"), ("scipy.sparse._csr", 1), (["scipy"], "csr_array")],
+)
+def test_sparse_matrix_non_str_declaration_is_rejected(module, class_name):
+    data = _sparse_dump_with_declared_type(module, class_name)
+    msg = "Expected the type of a sparse matrix to be given as strings"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+
+
+def test_sparse_matrix_non_scipy_declaration_is_rejected():
+    # Refused even when the declared type is trusted.
+    data = _sparse_dump_with_declared_type(
+        "sklearn.linear_model._logistic", "LogisticRegression"
+    )
+    msg = "Expected a scipy.sparse type that can be loaded from an npz file"
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=["sklearn.linear_model._logistic.LogisticRegression"])
+
+
+def test_sparse_matrix_stored_format_must_match_declared():
+    # The file declares a csc_array but the npz holds a csr_array.
+    data = _sparse_dump_with_declared_type("scipy.sparse._csc", "csc_array")
+    msg = "Expected a stored sparse matrix of type csc_array, got csr_"
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=["scipy.sparse._csc.csc_array"])
+
+
+def _rewrite_sparse_schema(data: bytes, **changes) -> bytes:
+    def rewrite(files):
+        schema = json.loads(files["schema.json"])
+        schema.update(changes)
+        files["schema.json"] = json.dumps(schema).encode()
+
+    return _rewrite_zip(data, rewrite)
+
+
+def test_sparse_matrix_non_scipy_storage_type_is_rejected():
+    data = _rewrite_sparse_schema(dumps(sparse.csr_array(np.eye(2))), type="other")
+    with pytest.raises(TypeError, match="Cannot load object of type scipy.sparse"):
+        loads(data)
+
+
+def test_sparse_matrix_non_str_file_name_is_rejected():
+    data = _rewrite_sparse_schema(dumps(sparse.csr_array(np.eye(2))), file=["a.npz"])
+    with pytest.raises(ValueError, match=r"Expected a file name, got \['a.npz'\]"):
+        loads(data)
+
+
+def _sparse_dump_with_npy_version(version, magic=None) -> bytes:
+    """Dump a csr array with every npz member written in npy ``version``, then
+    optionally overwrite the members' magic version bytes."""
+
+    def rewrite_files(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        with np.load(io.BytesIO(files[name]), allow_pickle=False) as loaded:
+            arrays = dict(loaded)
+        buffer = io.BytesIO()
+        with ZipFile(buffer, "w") as npz:
+            for key, value in arrays.items():
+                member = io.BytesIO()
+                np.lib.format.write_array(member, value, version=version)
+                content = member.getvalue()
+                if magic is not None:
+                    content = content[:6] + bytes(magic) + content[8:]
+                npz.writestr(f"{key}.npy", content)
+        files[name] = buffer.getvalue()
+
+    return _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite_files)
+
+
+@pytest.mark.parametrize("version", [(1, 0), (2, 0), (3, 0)])
+def test_sparse_matrix_npy_versions_load(version):
+    y = loads(_sparse_dump_with_npy_version(version))
+    assert type(y) is sparse.csr_array
+    np.testing.assert_array_equal(y.toarray(), np.eye(2))
+
+
+def test_sparse_matrix_unsupported_npy_version_is_rejected():
+    data = _sparse_dump_with_npy_version((1, 0), magic=(4, 0))
+    with pytest.raises(ValueError, match=r"unsupported npy version \(4, 0\)"):
+        loads(data)
+
+
+def test_sparse_matrix_built_type_must_match_declared(monkeypatch):
+    # Safety net: ``_check_npz`` already prevents this for real files.
+    import skops.io._scipy
+
+    monkeypatch.setattr(
+        skops.io._scipy, "load_npz", lambda _: sparse.csc_array(np.eye(2))
+    )
+    msg = r"Expected object of type scipy\.sparse\..*csr_array, got .*csc_array"
+    with pytest.raises(ValueError, match=msg):
+        loads(dumps(sparse.csr_array(np.eye(2))))
+
+
+def _corrupt_indices(arrays):
+    arrays["indices"] = arrays["indices"] + 10_000_000
+
+
+def _corrupt_indptr(arrays):
+    indptr = arrays["indptr"].copy()
+    indptr[1], indptr[2] = indptr[2] + 1, indptr[1]
+    arrays["indptr"] = indptr
+
+
+@pytest.mark.parametrize("corrupt", [_corrupt_indices, _corrupt_indptr])
+@pytest.mark.parametrize(
+    "sparse_type",
+    [t for t in SPARSE_TYPES if t.__name__.split("_")[0] in ("csr", "csc", "bsr")],
+    ids=lambda t: t.__name__,
+)
+def test_sparse_matrix_crafted_index_arrays_are_rejected(sparse_type, corrupt):
+    # Out-of-bounds index arrays are refused on load.
+    x = _make_sparse(sparse_type)
+    if sparse_type.__name__.startswith("bsr"):
+        with suppress_spmatrix_deprecation():
+            x = sparse_type(x.toarray(), blocksize=(2, 2))
+    dumped = _rewrite_sparse_npz(dumps(x), corrupt)
+    assert get_untrusted_types(data=dumped) == []
+    with suppress_spmatrix_deprecation():
+        with pytest.raises(ValueError, match=f"Invalid {sparse_type.__name__} struct"):
+            loads(dumped)
+
+
+@pytest.mark.parametrize(
+    "sparse_type",
+    [t for t in SPARSE_TYPES if t.__name__.startswith("coo")],
+    ids=lambda t: t.__name__,
+)
+@pytest.mark.parametrize("delta", [10_000_000, -10_000_000])
+def test_sparse_coo_crafted_index_arrays_are_rejected(sparse_type, delta):
+    # the coo constructor checks its indices against the shape
+    x = _make_sparse(sparse_type)
+
+    def corrupt(arrays):
+        arrays["row"] = arrays["row"] + delta
+
+    dumped = _rewrite_sparse_npz(dumps(x), corrupt)
+    with suppress_spmatrix_deprecation():
+        with pytest.raises(ValueError, match=f"Invalid {sparse_type.__name__} struct"):
+            loads(dumped)
+
+
+@pytest.mark.parametrize(
+    "sparse_type",
+    [t for t in SPARSE_TYPES if t.__name__.startswith("dia")],
+    ids=lambda t: t.__name__,
+)
+@pytest.mark.parametrize("offset", [4, -4, 2**31 - 1, -(2**31), 2**40])
+def test_sparse_dia_offsets_out_of_range_are_rejected(sparse_type, offset):
+    # A 4x4 matrix only has offsets -3 to 3.
+    x = _make_sparse(sparse_type)
+
+    def corrupt(arrays):
+        offsets = arrays["offsets"].astype(np.int64)
+        offsets[-1] = offset
+        arrays["offsets"] = offsets
+
+    dumped = _rewrite_sparse_npz(dumps(x), corrupt)
+    assert get_untrusted_types(data=dumped) == []
+    with suppress_spmatrix_deprecation():
+        with pytest.raises(ValueError, match=f"Invalid {sparse_type.__name__} struct"):
+            loads(dumped)
+
+
+@pytest.mark.parametrize(
+    "sparse_type",
+    [t for t in SPARSE_TYPES if t.__name__.startswith("dia")],
+    ids=lambda t: t.__name__,
+)
+def test_sparse_dia_shape_overflowing_offsets_dtype_is_rejected(sparse_type):
+    # with int32 offsets, n_rows + n_cols overflows the offsets' dtype
+    x = _make_sparse(sparse_type)
+
+    def corrupt(arrays):
+        arrays["shape"] = np.array([2**31 - 1, 4])
+
+    dumped = _rewrite_sparse_npz(dumps(x), corrupt)
+    with suppress_spmatrix_deprecation():
+        with pytest.raises(ValueError, match=f"Invalid {sparse_type.__name__} struct"):
+            loads(dumped)
+
+
+def _npy_with_declared_shape(shape) -> bytes:
+    """An npy member whose header declares ``shape`` but holds a single float."""
+    buffer = io.BytesIO()
+    header = {"descr": "<f8", "fortran_order": False, "shape": shape}
+    np.lib.format.write_array_header_1_0(buffer, header)
+    buffer.write(np.zeros(1).tobytes())
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("member", ["format.npy", "data.npy"])
+def test_sparse_npz_member_declaring_more_than_it_holds_is_rejected(member):
+    # numpy allocates what an npy header declares before reading the data
+    def rewrite(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        buffer = io.BytesIO()
+        with ZipFile(io.BytesIO(files[name])) as src, ZipFile(buffer, "w") as out:
+            for item in src.namelist():
+                content = src.read(item)
+                if item == member:
+                    content = _npy_with_declared_shape((2**40,))
+                out.writestr(item, content)
+        files[name] = buffer.getvalue()
+
+    dumped = _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite)
+    with pytest.raises(ValueError, match=f"{member} declares 8796093022208 bytes"):
+        loads(dumped)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"PK\x03\x04garbage", _npy_with_declared_shape((1,))],
+    ids=["empty", "bad-zip", "bare-npy"],
+)
+def test_sparse_malformed_npz_is_rejected(content):
+    def rewrite(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        files[name] = content
+
+    dumped = _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite)
+    with pytest.raises(ValueError, match="corrupted or a malicious file"):
+        loads(dumped)
+
+
+# NumPy adds the sizes of these fields up in a C int: 4 GiB, which is 0
+FOUR_GIB = ",".join(["(1073741824,)u1"] * 4)
+
+
+def _npy_without_items(descr, shape) -> bytes:
+    """An npy member of the given dtype and shape, which holds no items."""
+    buffer = io.BytesIO()
+    header = {"descr": descr, "fortran_order": False, "shape": shape}
+    np.lib.format.write_array_header_1_0(buffer, header)
+    return buffer.getvalue()
+
+
+def _npy_3_0(header: bytes) -> bytes:
+    """An npy member of version 3.0 with the given header, which holds no items."""
+    return b"\x93NUMPY\x03\x00" + len(header).to_bytes(4, "little") + header
+
+
+def _npy_with_utf_8_names(base, field, offset, shape) -> bytes:
+    """An npy member of version 3.0 with two fields, which holds no items.
+
+    A 3.0 header is in UTF-8. Read as Latin-1, the names of the two fields are
+    the same one, and only the last field, a ``<u8`` at offset 0, is left.
+    """
+    header = (
+        "{'descr': (%r, {'\\xc3\\xa9': (%r, %d), 'é': ('<u8', 0)}),"
+        " 'fortran_order': False, 'shape': %r}" % (base, field, offset, shape)
+    )
+    return _npy_3_0(header.encode())
+
+
+def _traced_peak(func) -> int:
+    """Return the peak of the memory allocated while calling ``func``, in bytes."""
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        func()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    return peak - before
+
+
+# a 3.0 header with a field name which is Latin-1, and not UTF-8
+NOT_UTF_8 = b"{'descr': [('\xff', '<f8')], 'fortran_order': False, 'shape': ()}"
+DTYPE_MSG = "the dtype of data.npy do not fit in the size of its items"
+
+
+@pytest.mark.parametrize(
+    "data_npy, msg",
+    [
+        (_npy_without_items(FOUR_GIB, (2,)), DTYPE_MSG),
+        (_npy_without_items("(1073741824,)u1,(1073741824,)u1", (2,)), DTYPE_MSG),
+        (_npy_without_items(FOUR_GIB + ",u8", (0,)), DTYPE_MSG),
+        (_npy_without_items([("a", FOUR_GIB, (3,))], (2,)), DTYPE_MSG),
+        (_npy_with_utf_8_names("|V8", FOUR_GIB, 0, (0,)), DTYPE_MSG),
+        (
+            _npy_with_utf_8_names("V", "<u8", 2**30, (2,)),
+            "data.npy declares 2147483664 bytes",
+        ),
+        (_npy_3_0(NOT_UTF_8), "Cannot read the header of a NumPy array"),
+    ],
+    ids=[
+        "size-0",
+        "negative-size",
+        "size-8",
+        "sub-array",
+        "utf-8-names",
+        "utf-8-size",
+        "no-utf-8",
+    ],
+)
+def test_sparse_npz_member_with_crafted_header_is_rejected(data_npy, msg):
+    # NumPy does not check that the fields of the first five dtypes fit in an
+    # item, and an array of them reads outside its buffer. The two with items
+    # of 8 bytes have none: NumPy 1.25 crashes when it copies them. The last
+    # two headers are of version 3.0, which is read as NumPy reads it: the
+    # dtype of one is of 8 bytes in Latin-1 and of 1 GiB in UTF-8, and the
+    # other is not UTF-8.
+    def rewrite(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        files[name] = _rewrite_zip(
+            files[name], lambda members: members.update({"data.npy": data_npy})
+        )
+
+    dumped = _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite)
+    assert get_untrusted_types(data=dumped) == []
+
+    def load():
+        with pytest.raises(ValueError, match=msg):
+            loads(dumped)
+
+    load()  # imports and caches
+    assert _traced_peak(load) < 1_000_000
+
+
+@pytest.mark.parametrize(
+    "npy_file",
+    [b"\x93NUMPY\x04\x00", _npy_3_0(b"{'descr': '<f8'}".ljust(10_001))],
+    ids=["version", "long"],
+)
+def test_read_npy_dtype_refuses_a_header_numpy_does_not_read(npy_file):
+    # The sparse node has NumPy read a header first, for its shape, so these
+    # two do not get to the function through it.
+    with pytest.raises(ValueError, match="Cannot read the header of a NumPy array"):
+        _read_npy_dtype(io.BytesIO(npy_file))
+
+
+def test_sparse_npy_file_before_the_npz_is_rejected():
+    # ``zipfile`` finds the npz after an npy file, which ``np.load`` would read
+    # as an array instead, without any of the checks on the members of the npz
+    def rewrite(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        files[name] = _npy_without_items(FOUR_GIB, (2,)) + files[name]
+
+    dumped = _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite)
+
+    def load():
+        with pytest.raises(ValueError, match="not an npz file"):
+            loads(dumped)
+
+    load()  # imports and caches
+    assert _traced_peak(load) < 1_000_000
+
+
+def test_sparse_bsr_zero_block_is_rejected():
+    x = sparse.bsr_array(np.arange(16.0).reshape(4, 4), blocksize=(2, 2))
+
+    def corrupt(arrays):
+        arrays["data"] = np.ones((arrays["data"].shape[0], 0, 2))
+
+    dumped = _rewrite_sparse_npz(dumps(x), corrupt)
+    with pytest.raises(ValueError, match="Invalid bsr_array structure"):
+        loads(dumped)
+
+
+def test_sparse_matrix_subclass_dump_raises():
+    # named like a scipy matrix, so scipy 2.0's deprecation filter matches it
+    class my_csr_matrix(sparse.csr_matrix):
+        pass
+
+    with suppress_spmatrix_deprecation():
+        x = my_csr_matrix(np.eye(2))
+    msg = "my_csr_matrix are not supported"
+    with pytest.raises(UnsupportedTypeException, match=msg):
+        dumps(x)
+
+    class MyCSRArray(sparse.csr_array):
+        pass
+
+    with pytest.raises(UnsupportedTypeException, match="MyCSRArray are not support"):
+        dumps(MyCSRArray(np.eye(2)))
+
+
+def test_sparse_dia_offsets_out_of_range_dump_raises():
+    # the loader refuses these
+    x = sparse.dia_array((np.ones((1, 4)), [4]), shape=(4, 4))
+    with pytest.raises(UnsupportedTypeException, match="diagonals outside"):
+        dumps(x)
+    x = sparse.dia_array((np.ones((1, 4)), [0]), shape=(2**31 - 1, 4))
+    assert x.offsets.dtype == np.int32
+    with pytest.raises(UnsupportedTypeException, match="diagonals outside"):
+        dumps(x)
+
+
+def test_sparse_matrix_unsupported_format_dump_raises():
+    # ``save_npz`` cannot write e.g. the lil format; skops says so up front
+    with suppress_spmatrix_deprecation():
+        x = sparse.lil_matrix(np.eye(2))
+    with pytest.raises(UnsupportedTypeException, match="lil_matrix are not supported"):
+        dumps(x)
+
+
+@pytest.mark.parametrize("sparse_type", SPARSE_TYPES, ids=lambda t: t.__name__)
+def test_sparse_type_untrusted_for_object_node(sparse_type):
+    # Sparse types must stay untrusted for other loaders.
+    type_name = get_type_name(sparse_type)
+
+    def rewrite(files):
+        schema = json.loads(files["schema.json"])
+        assert schema["__loader__"] == "ObjectNode"
+        schema["__module__"], schema["__class__"] = type_name.rsplit(".", 1)
+        files["schema.json"] = json.dumps(schema).encode()
+
+    data = _rewrite_zip(dumps(StandardScaler()), rewrite)
+    assert type_name in get_untrusted_types(data=data)
+    with pytest.raises(UntrustedTypesFoundException, match=sparse_type.__name__):
+        loads(data)
 
 
 def test_trusted_bool_raises(tmp_path):
