@@ -5,6 +5,7 @@ import json
 import operator
 import struct
 import sys
+import tracemalloc
 import warnings
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, time, timedelta, timezone
@@ -67,6 +68,7 @@ import skops
 from skops.io import dump, dumps, get_untrusted_types, load, loads, visualize
 from skops.io._audit import NODE_TYPE_MAPPING, Node, get_tree
 from skops.io._general import dict_get_state, list_get_state, set_get_state
+from skops.io._numpy import _read_npy_dtype
 from skops.io._protocol import PROTOCOL
 from skops.io._sklearn import UNSUPPORTED_TYPES, loss_get_state
 from skops.io._trusted_types import (
@@ -1938,6 +1940,134 @@ def test_sparse_malformed_npz_is_rejected(content):
     dumped = _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite)
     with pytest.raises(ValueError, match="corrupted or a malicious file"):
         loads(dumped)
+
+
+# NumPy adds the sizes of these fields up in a C int: 4 GiB, which is 0
+FOUR_GIB = ",".join(["(1073741824,)u1"] * 4)
+
+
+def _npy_without_items(descr, shape) -> bytes:
+    """An npy member of the given dtype and shape, which holds no items."""
+    buffer = io.BytesIO()
+    header = {"descr": descr, "fortran_order": False, "shape": shape}
+    np.lib.format.write_array_header_1_0(buffer, header)
+    return buffer.getvalue()
+
+
+def _npy_3_0(header: bytes) -> bytes:
+    """An npy member of version 3.0 with the given header, which holds no items."""
+    return b"\x93NUMPY\x03\x00" + len(header).to_bytes(4, "little") + header
+
+
+def _npy_with_utf_8_names(base, field, offset, shape) -> bytes:
+    """An npy member of version 3.0 with two fields, which holds no items.
+
+    A 3.0 header is in UTF-8. Read as Latin-1, the names of the two fields are
+    the same one, and only the last field, a ``<u8`` at offset 0, is left.
+    """
+    header = (
+        "{'descr': (%r, {'\\xc3\\xa9': (%r, %d), 'é': ('<u8', 0)}),"
+        " 'fortran_order': False, 'shape': %r}" % (base, field, offset, shape)
+    )
+    return _npy_3_0(header.encode())
+
+
+def _traced_peak(func) -> int:
+    """Return the peak of the memory allocated while calling ``func``, in bytes."""
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        func()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    return peak - before
+
+
+# a 3.0 header with a field name which is Latin-1, and not UTF-8
+NOT_UTF_8 = b"{'descr': [('\xff', '<f8')], 'fortran_order': False, 'shape': ()}"
+DTYPE_MSG = "the dtype of data.npy do not fit in the size of its items"
+
+
+@pytest.mark.parametrize(
+    "data_npy, msg",
+    [
+        (_npy_without_items(FOUR_GIB, (2,)), DTYPE_MSG),
+        (_npy_without_items("(1073741824,)u1,(1073741824,)u1", (2,)), DTYPE_MSG),
+        (_npy_without_items(FOUR_GIB + ",u8", (0,)), DTYPE_MSG),
+        (_npy_without_items([("a", FOUR_GIB, (3,))], (2,)), DTYPE_MSG),
+        (_npy_with_utf_8_names("|V8", FOUR_GIB, 0, (0,)), DTYPE_MSG),
+        (
+            _npy_with_utf_8_names("V", "<u8", 2**30, (2,)),
+            "data.npy declares 2147483664 bytes",
+        ),
+        (_npy_3_0(NOT_UTF_8), "Cannot read the header of a NumPy array"),
+    ],
+    ids=[
+        "size-0",
+        "negative-size",
+        "size-8",
+        "sub-array",
+        "utf-8-names",
+        "utf-8-size",
+        "no-utf-8",
+    ],
+)
+def test_sparse_npz_member_with_crafted_header_is_rejected(data_npy, msg):
+    # NumPy does not check that the fields of the first five dtypes fit in an
+    # item, and an array of them reads outside its buffer. The two with items
+    # of 8 bytes have none: NumPy 1.25 crashes when it copies them. The last
+    # two headers are of version 3.0, which is read as NumPy reads it: the
+    # dtype of one is of 8 bytes in Latin-1 and of 1 GiB in UTF-8, and the
+    # other is not UTF-8.
+    def rewrite(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        files[name] = _rewrite_zip(
+            files[name], lambda members: members.update({"data.npy": data_npy})
+        )
+
+    dumped = _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite)
+    assert get_untrusted_types(data=dumped) == []
+
+    def load():
+        with pytest.raises(ValueError, match=msg):
+            loads(dumped)
+
+    load()  # imports and caches
+    assert _traced_peak(load) < 1_000_000
+
+
+@pytest.mark.parametrize(
+    "npy_file",
+    [b"\x93NUMPY\x04\x00", _npy_3_0(b"{'descr': '<f8'}".ljust(10_001))],
+    ids=["version", "long"],
+)
+def test_read_npy_dtype_refuses_a_header_numpy_does_not_read(npy_file):
+    # The sparse node has NumPy read a header first, for its shape, so these
+    # two do not get to the function through it.
+    with pytest.raises(ValueError, match="Cannot read the header of a NumPy array"):
+        _read_npy_dtype(io.BytesIO(npy_file))
+
+
+def test_sparse_npy_file_before_the_npz_is_rejected():
+    # ``zipfile`` finds the npz after an npy file, which ``np.load`` would read
+    # as an array instead, without any of the checks on the members of the npz
+    def rewrite(files):
+        (name,) = [name for name in files if name.endswith(".npz")]
+        files[name] = _npy_without_items(FOUR_GIB, (2,)) + files[name]
+
+    dumped = _rewrite_zip(dumps(sparse.csr_array(np.eye(2))), rewrite)
+
+    def load():
+        with pytest.raises(ValueError, match="not an npz file"):
+            loads(dumped)
+
+    load()  # imports and caches
+    assert _traced_peak(load) < 1_000_000
 
 
 def test_sparse_bsr_zero_block_is_rejected():

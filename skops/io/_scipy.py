@@ -13,6 +13,7 @@ from skops.utils._fixes import get_scipy_ufunc_wrapper_type, get_sparray_type
 
 from ._audit import Node
 from ._general import function_get_state
+from ._numpy import _dtype_fits, _read_npy_dtype
 from ._protocol import PROTOCOL
 from ._utils import LoadContext, SaveContext, TrustedTypes, get_module
 from .exceptions import UnsupportedTypeException
@@ -160,25 +161,39 @@ class SparseMatrixNode(Node):
     def _check_npz(self, class_name: str) -> None:
         """Check the stored npz against the declared type, before building it.
 
-        Each member must hold as much data as its header declares. scipy 1.10
-        writes no ``_is_array`` entry, so a declared array may lack it, while a
-        declared matrix never has it.
+        Each member must have a dtype whose fields fit in its items, and hold
+        as much data as its header declares. scipy 1.10 writes no ``_is_array``
+        entry, so a declared array may lack it, while a declared matrix never
+        has it.
         """
         fmt, kind = class_name.split("_")
         try:
+            # ``np.load`` goes by the first bytes of a file: an npy file with a
+            # zip file after it is read as an array.
+            if self.content.getvalue()[:4] != b"PK\x03\x04":
+                raise ValueError("not an npz file")
             with zipfile.ZipFile(self.content) as npz:
                 for info in npz.infolist():
                     with npz.open(info) as member:
                         version = np.lib.format.read_magic(member)
                         if version == (1, 0):
                             header = np.lib.format.read_array_header_1_0(member)
-                        # 3.0 only differs from 2.0 in allowing UTF-8 field names
+                        # A 3.0 header is a 2.0 one in UTF-8, read here as
+                        # Latin-1: only its shape is used.
                         elif version in ((2, 0), (3, 0)):
                             header = np.lib.format.read_array_header_2_0(member)
                         else:
                             raise ValueError(f"unsupported npy version {version}")
-                    shape, _, dtype = header
-                    nbytes = math.prod(shape) * dtype.itemsize
+                        # the dtype is read again, as NumPy reads it
+                        header_size = member.tell()
+                        member.seek(0)
+                        dtype = _read_npy_dtype(io.BytesIO(member.read(header_size)))
+                    if not _dtype_fits(dtype):
+                        raise ValueError(
+                            f"the fields of the dtype of {info.filename} do not fit "
+                            "in the size of its items"
+                        )
+                    nbytes = math.prod(header[0]) * dtype.itemsize
                     if nbytes > info.file_size:
                         raise ValueError(
                             f"{info.filename} declares {nbytes} bytes but holds "

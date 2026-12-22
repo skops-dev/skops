@@ -18,7 +18,10 @@ v0.17
   arrays; those saved by skops 0.14 or earlier with scipy 1.11 or later still
   need to be trusted explicitly. Subclasses of the scipy sparse classes, ``lil`` and ``dok`` matrices,
   and ``dia`` matrices with diagonals outside their shape can no longer be
-  saved and raise ``UnsupportedTypeException``. :pr:`572` by `Adrin Jalali`_.
+  saved and raise ``UnsupportedTypeException``. A sparse matrix is also
+  refused if the dtype of one of its arrays has fields which do not fit in the
+  size of an item, which NumPy does not check for every dtype a file can
+  state. :pr:`572` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
