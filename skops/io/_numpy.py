@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import io
 import json
+import math
 from typing import Any
 
 import numpy as np
@@ -100,6 +102,55 @@ def _get_object_array_cells(
     return cells
 
 
+def _read_npy_dtype(buffer: io.BytesIO) -> np.dtype:
+    """Return the dtype in the header of an npy file, read as NumPy reads it.
+
+    NumPy has no public function for the header of version 3.0, which is the
+    one of version 2.0 in UTF-8. The function for 2.0 reads Latin-1, in which
+    two field names of a 3.0 header can be the same one, and then returns
+    another dtype than the one the array is read with.
+    """
+    version = np.lib.format.read_magic(buffer)
+    if version == (1, 0):
+        return np.lib.format.read_array_header_1_0(buffer)[2]
+    if version == (2, 0):
+        return np.lib.format.read_array_header_2_0(buffer)[2]
+    try:
+        if version != (3, 0):
+            raise ValueError(f"version {version} is not supported")
+        header = buffer.read(int.from_bytes(buffer.read(4), "little")).decode("utf8")
+        # NumPy refuses a longer header as well
+        if len(header) > 10_000:
+            raise ValueError(f"the header has {len(header)} characters")
+        return np.lib.format.descr_to_dtype(ast.literal_eval(header)["descr"])
+    except (LookupError, SyntaxError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Cannot read the header of a NumPy array: {exc}. This is probably due"
+            " to a corrupted or a malicious file."
+        ) from exc
+
+
+def _dtype_fits(dtype: np.dtype) -> bool:
+    """Return whether the parts of a dtype lie within the size of its items.
+
+    NumPy keeps the size of an item and the offsets of its fields in a C int,
+    and does not always check that they fit: four fields of 2**30 bytes each
+    make a dtype of 0 bytes. Through such fields an array is read, and
+    written, outside its buffer. So the sizes are added up here, where they do
+    not overflow: each field has to lie within the item, and so do the items
+    of a sub-array.
+    """
+    if dtype.itemsize < 0:
+        return False
+    if dtype.subdtype is not None:
+        base, shape = dtype.subdtype
+        return math.prod(shape) * base.itemsize <= dtype.itemsize and _dtype_fits(base)
+    return all(
+        0 <= offset <= dtype.itemsize - field.itemsize and _dtype_fits(field)
+        for field, offset, *_ in (dtype.fields or {}).values()
+    )
+
+
 # The classes of the NumPy scalars, e.g. ``np.float64``, as opposed to the
 # classes they derive from, e.g. ``np.floating``, which have no dtype.
 _SCALAR_TYPES = tuple(set(np.sctypeDict.values()))
@@ -141,6 +192,15 @@ class NdArrayNode(Node):
     def _construct(self):
         # Dealing with a regular numpy array, where dtype != object
         if self.type == "numpy":
+            # The dtype comes from the file, so it is checked before NumPy
+            # reads any item with it.
+            if not _dtype_fits(_read_npy_dtype(self.buffer)):
+                raise ValueError(
+                    "A NumPy array is saved with a dtype whose fields do not fit in"
+                    " the size of its items. This is probably due to a corrupted or"
+                    " a malicious file."
+                )
+            self.buffer.seek(0)
             # ``np.load`` would also open a zip file, as an ``NpzFile``
             content = np.lib.format.read_array(self.buffer, allow_pickle=False)
             if f"{self.module_name}.{self.class_name}" != "numpy.ndarray":

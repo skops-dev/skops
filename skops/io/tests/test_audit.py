@@ -767,6 +767,129 @@ def test_numpy_scalar_of_another_writer(class_name, array):
     assert loaded == array[()]
 
 
+def _npy_file(descr, shape: tuple[int, ...], items: bytes = b"") -> bytes:
+    """Return an npy file with the given dtype description, shape and items."""
+    npy_file = io.BytesIO()
+    header = {"descr": descr, "fortran_order": False, "shape": shape}
+    np.lib.format.write_array_header_1_0(npy_file, header)
+    return npy_file.getvalue() + items
+
+
+def _npy_file_3_0(header: bytes) -> bytes:
+    """Return an npy file of version 3.0 with the given header, without items."""
+    return b"\x93NUMPY\x03\x00" + len(header).to_bytes(4, "little") + header
+
+
+# NumPy adds the sizes of these fields up in a C int: 4 GiB, which is 0
+FOUR_GIB = ",".join(["(1073741824,)u1"] * 4)
+# The same sizes, of fields which are padding but for a byte, in a dtype of
+# 1 GiB and a byte: NumPy has two of the fields start before an item.
+FOUR_GIB_OF_PADDING = (
+    "|V1073741825",
+    [(f"f{i}", {"names": ["x"], "formats": ["|u1"], "itemsize": 2**30}) for i in "0123"]
+    + [("g", "|V1073741825")],
+)
+# The header of version 3.0 is in UTF-8. Read as Latin-1, the two names are
+# the same one, and only the last of the two fields is left.
+UTF_8_NAMES = (
+    b"{'descr': ('|V8', {'\\xc3\\xa9': ('%s', 0), '\xc3\xa9': ('<u8', 0)}),"
+    b" 'fortran_order': False, 'shape': (0,)}" % FOUR_GIB.encode()
+)
+
+
+@pytest.mark.parametrize(
+    "npy_file, class_name",
+    [
+        (_npy_file(FOUR_GIB, (2,)), "ndarray"),
+        (_npy_file(FOUR_GIB, ()), "void"),
+        (_npy_file("(1073741824,)u1,(1073741824,)u1", (2,)), "ndarray"),
+        (_npy_file(FOUR_GIB + ",u8", (0,)), "ndarray"),
+        (_npy_file([("a", FOUR_GIB)], (2,)), "ndarray"),
+        (_npy_file([("a", FOUR_GIB, (3,))], (2,)), "ndarray"),
+        (_npy_file(FOUR_GIB_OF_PADDING, (0,)), "ndarray"),
+        (_npy_file_3_0(UTF_8_NAMES), "ndarray"),
+    ],
+    ids=[
+        "size-0",
+        "scalar",
+        "negative-size",
+        "size-8",
+        "nested",
+        "sub-array",
+        "padding",
+        "utf-8-names",
+    ],
+)
+def test_ndarray_dtype_with_fields_outside_its_items_is_refused(npy_file, class_name):
+    # NumPy keeps the size of an item in a C int, and for a dtype given as a
+    # string it does not check that the sizes of the fields fit in one: four
+    # fields of 1 GiB each make a dtype of 0 bytes, and an array of it reads
+    # outside its buffer through each of them. The dtype of an array comes
+    # from the file, so its fields are checked to lie within an item. This is
+    # done before NumPy reads the array: NumPy 1.25 copies the items it reads
+    # field by field.
+    data = _ndarray_file(npy_file, "numpy", class_name)
+    assert len(data) < 2_000
+    assert get_untrusted_types(data=data) == []
+
+    def load():
+        with pytest.raises(ValueError, match="do not fit in the size of its items"):
+            loads(data)
+
+    load()  # imports and caches
+    assert _traced_peak(load) < 1_000_000
+
+
+def test_ndarray_dtype_of_negative_size_is_refused():
+    # NumPy 1.x and 2.1 take a string of 2**31 bytes for a dtype of a negative
+    # size, which has no fields. NumPy 2.3 does not read the header.
+    data = _ndarray_file(_npy_file("<U536870912", (0,)), "numpy", "ndarray")
+    with pytest.raises(ValueError, match="do not fit in the size|not a valid dtype"):
+        loads(data)
+
+
+@pytest.mark.parametrize(
+    "npy_file",
+    [
+        _npy_file_3_0(b"{'descr': "),
+        _npy_file_3_0(b"{'shape': ()}"),
+        _npy_file_3_0(b"['<i8']"),
+        _npy_file_3_0(b"{'descr': '<i8'}\xff"),
+        _npy_file_3_0(b"{'descr': '<i8'}".ljust(10_001)),
+        _npy_file_3_0(b"{'descr': '<i8'}").replace(b"\x03\x00", b"\x04\x00", 1),
+    ],
+    ids=["syntax", "no-descr", "no-dict", "no-utf-8", "long", "version"],
+)
+def test_ndarray_with_unreadable_header_is_refused(npy_file):
+    # NumPy has no public function for the header of version 3.0, so skops
+    # reads it to check the dtype, and refuses a header it cannot read.
+    data = _ndarray_file(npy_file, "numpy", "ndarray")
+    with pytest.raises(ValueError, match="Cannot read the header of a NumPy array"):
+        loads(data)
+
+
+@pytest.mark.parametrize("version", [(1, 0), (2, 0), (3, 0)])
+def test_ndarray_of_each_npy_version(version):
+    # ``dumps`` only writes version 2.0 for a header NumPy finds too long to
+    # load, and 3.0 for field names which Latin-1 does not have
+    array = np.array([(1, 2.5), (3, 4.5)], dtype=[("a", "<i4"), ("b", "<f8")])
+    npy_file = io.BytesIO()
+    np.lib.format.write_array(npy_file, array, version=version)
+    loaded = loads(_ndarray_file(npy_file.getvalue(), "numpy", "ndarray"))
+    assert loaded.dtype == array.dtype
+    assert loaded.tolist() == array.tolist()
+
+
+def test_ndarray_with_overlapping_fields_is_loaded():
+    # ``np.save`` refuses a dtype whose fields overlap, so ``dumps`` does not
+    # write this file. The fields lie within an item, which is what is checked.
+    descr = ("<i4", {"names": ["a", "b"], "formats": ["<i4", "<i2"], "offsets": [0, 0]})
+    items = np.array([1, 2], dtype="<i4").tobytes()
+    loaded = loads(_ndarray_file(_npy_file(descr, (2,), items), "numpy", "ndarray"))
+    assert loaded["a"].tolist() == [1, 2]
+    assert loaded["b"].tolist() == [1, 2]
+
+
 def test_object_array_rows_sharing_a_list_are_rejected():
     # ``get_tree`` hands back the node it already built for an ``__id__``, so a
     # file can make every row of an object array the very same list, and by

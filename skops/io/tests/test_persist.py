@@ -936,6 +936,61 @@ def test_numpy_scalar(obj):
     assert loaded == obj
 
 
+@pytest.mark.filterwarnings("ignore:Stored array in format 3.0:UserWarning")
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        [("a", "<i4"), ("b", "<u8")],
+        np.dtype([("a", "i1"), ("b", "<i8"), ("c", "i1")], align=True),
+        {
+            "names": ["a", "b"],
+            "formats": ["<i4", "<u8"],
+            "offsets": [4, 16],
+            "itemsize": 32,
+        },
+        [(("title of a", "a"), "<i4"), ("b", "<u8")],
+        [("point", [("x", "<i4"), ("y", "<i4")]), ("id", "<i8")],
+        [("matrix", "<i4", (2, 3)), ("vector", ">i2", (4,))],
+        [("points", np.dtype([("x", "i1"), ("y", "<i8")], align=True), (3,))],
+        [("a", "S0"), ("b", "<i4")],
+        [("a", "S0"), ("b", "<U0")],
+        [("a", "<i4", (0,)), ("b", "u1")],
+        [("é", "<i4"), ("b", "<u8")],
+        [("α", "<i4"), ("名前", "<u8")],
+    ],
+    ids=[
+        "packed",
+        "aligned",
+        "padded",
+        "titles",
+        "nested",
+        "sub-arrays",
+        "sub-array-of-aligned",
+        "field-without-size",
+        "no-size",
+        "empty-sub-array",
+        "latin-1-names",
+        "other-names",
+    ],
+)
+def test_numpy_structured_array(dtype):
+    # The fields of the dtype in the file are checked to lie within an item
+    # before the array is read. They do in each of these, with padding between
+    # them or after them, and when they take no space at all.
+    dtype = np.dtype(dtype)
+    obj = np.ndarray(3, dtype=dtype, buffer=bytes(range(3 * dtype.itemsize)))
+    loaded = loads(dumps(obj))
+    assert loaded.dtype == obj.dtype
+    assert loaded.dtype.fields == obj.dtype.fields
+    np.testing.assert_array_equal(loaded, obj)
+
+    # a dtype is saved as an empty array of it
+    dumped = dumps(dtype)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert loaded == dtype
+    assert loaded.fields == dtype.fields
+
+
 class EstimatorWith2dObjectArray(BaseEstimator):
     def fit(self, X, y=None, **fit_params):
         self.obj_array_ = np.array([[1, "2"], [3.0, None]])
