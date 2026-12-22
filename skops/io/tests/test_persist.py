@@ -7,7 +7,7 @@ import re
 import struct
 import sys
 import warnings
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from datetime import datetime, time, timedelta, timezone
 from functools import partial, wraps
 from pathlib import Path
@@ -1677,6 +1677,37 @@ def test_timezone_aware(obj):
     # timezones only the offset, so also check that the timezone and its name
     # were restored.
     assert repr(loaded_obj) == repr(obj)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        1 + 2j,
+        complex(-0.0, float("inf")),
+        deque(),
+        deque([1, "a", None]),
+        deque([1, 2], maxlen=3),
+        deque([deque([1j]), {"a": 1}]),
+    ],
+    ids=repr,
+)
+def test_complex_and_deque(obj):
+    # Only the type of these objects was saved, so they were loaded as ``0j``
+    # and as an empty deque without a maxlen.
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    # repr also covers the sign of zero and maxlen, which == ignores
+    assert repr(loaded_obj) == repr(obj)
+
+
+class DequeSubclass(deque):
+    pass
+
+
+def test_deque_subclass_unsupported():
+    with pytest.raises(UnsupportedTypeException, match="subclass of collections.deque"):
+        dumps(DequeSubclass([1, 2]))
 
 
 def test_zoneinfo_from_file_unsupported():

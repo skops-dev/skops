@@ -23,6 +23,11 @@ v0.17
   ``UntrustedTypesFoundException`` explains the risk, and files from a trusted
   source still load with, for example, ``trusted=["sklearn.svm._classes.SVC"]``.
   :pr:`567` by `Adrin Jalali`_.
+- Fix ``complex`` numbers being loaded as ``0j`` and ``collections.deque``
+  objects being loaded empty and without their ``maxlen``: only their type was
+  saved. Files saved by earlier versions do not hold the value and need to be
+  saved again. Saving an instance of a subclass of ``deque`` now raises an
+  ``UnsupportedTypeException`` instead of losing its items.
 - Fix loading empty NumPy object arrays: the recorded shape is preserved even
   when a zero-length axis hides later dimensions from the nested list.
 - Fix loading multi-dimensional NumPy object arrays whose cells are sequences
