@@ -1001,6 +1001,20 @@ class TestAddPlot:
         plot_content = model_card.select("fig1").format()
         assert plot_content == "![the figure](fig1.png)"
 
+    @pytest.mark.parametrize(
+        "alt_text, expected",
+        [(None, ["First", "Second"]), ("the figure", ["the figure", "the figure"])],
+    )
+    def test_add_plots_alt_text(self, model_card, alt_text, expected):
+        model_card.add_plot(alt_text=alt_text, First="a.png", Second="b.png")
+        assert model_card.select("First").format() == f"![{expected[0]}](a.png)"
+        assert model_card.select("Second").format() == f"![{expected[1]}](b.png)"
+
+    def test_add_table_nested_title(self, model_card):
+        model_card.add_table(**{"Parent/Child": {"a": [1]}})
+        assert model_card.select("Parent/Child").title == "Child"
+        assert "\n## Child\n" in model_card.render()
+
 
 @pytest.mark.xfail(reason="dynamic adjustment when model changes not implemented yet")
 class TestModelDynamicUpdate:
