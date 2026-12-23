@@ -28,6 +28,7 @@ v0.17
   saved. Files saved by earlier versions do not hold the value and need to be
   saved again. Saving an instance of a subclass of ``complex`` or ``deque`` now
   raises an ``UnsupportedTypeException`` instead of losing its value.
+  :pr:`600` by :user:`Capacitator <Capacitator>`.
 - Fix loading empty NumPy object arrays: the recorded shape is preserved even
   when a zero-length axis hides later dimensions from the nested list.
 - Fix loading multi-dimensional NumPy object arrays whose cells are sequences
