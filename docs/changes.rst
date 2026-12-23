@@ -56,6 +56,10 @@ v0.17
   a file that keeps only one of them. Files saved by earlier versions from a
   dict holding a ``property`` value, or with such colliding keys, are now
   refused when they are loaded. :pr:`547` and :pr:`570` by `Adrin Jalali`_.
+- Fix :meth:`skops.card.Card.add_fairlearn_metric_frame` writing tables
+  without row labels, and failing for a ``MetricFrame`` of a single callable
+  metric. The table now has a first column with the labels.
+  :pr:`593`.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to
   detect a plain constructor call, but Cython extension types with a
