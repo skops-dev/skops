@@ -65,6 +65,10 @@ v0.17
   ``Series`` or ``DataFrame`` using one, could not be saved. Such objects are
   now saved through ``__getstate__``/``__dict__`` again, as before v0.12.0.
   :pr:`550` by `Adrin Jalali`_.
+- Fix :meth:`skops.card.Card.add_plot` using the title of the first plot as
+  alt text of all plots of one call, and
+  :meth:`skops.card.Card.add_table` keeping the parent section in the heading
+  of a nested table. :pr:`594`.
 - Objects which contain a reference to themselves can now be saved and
   loaded, and subclasses of the built-in containers are persisted the way
   pickle does it. :pr:`549` and :pr:`554` by `Adrin Jalali`_.
