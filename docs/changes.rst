@@ -35,6 +35,10 @@ v0.17
   its items as in v0.16. :pr:`566` by `Adrin Jalali`_.
 - Fix ``skops update`` failing when a relative output path contains a
   directory, including updates with ``--inplace``.
+- Fix :func:`skops.card.parse_modelcard` raising a ``ValueError`` on inline
+  images such as badges, on images without alt text, and on ``span``
+  elements, which the model diagram of recent scikit-learn versions contains.
+  :pr:`598`.
 - Loading a skops file now checks that each part of the file holds the kind of
   content its loader expects, for instance that the keyword arguments of a
   ``functools.partial`` are stored as a dict. A file that does not is refused

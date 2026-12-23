@@ -6,8 +6,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from sklearn.linear_model import LinearRegression
 
-from skops.card import parse_modelcard
+from skops.card import Card, parse_modelcard
 from skops.card._parser import PandocParser, check_pandoc_installed
 
 try:
@@ -84,6 +85,68 @@ def test_example_model_cards(tmp_path, file_name):
     parsed_card.save(file1)
 
     assert_readme_files_almost_equal(file0, file1, diff)
+
+
+@pytest.mark.parametrize(
+    "headings, toc",
+    [
+        (["# Input/Output"], ["- Input/Output"]),
+        (["# A", "## B/C", "## D"], ["- A", "  - B/C", "  - D"]),
+        (
+            ["# [repo](https://github.com/o/r)"],
+            ["- [repo](https://github.com/o/r)"],
+        ),
+        (["## A", "## B", "### C"], ["- A", "- B", "  - C"]),
+        (["# A", "### B", "### C", "## D"], ["- A", "  - B", "  - C", "  - D"]),
+        (["# A", "## B", "# C"], ["- A", "  - B", "- C"]),
+    ],
+    ids=["slash", "nested-slash", "link", "offset", "skipped", "regular"],
+)
+def test_section_tree(tmp_path, headings, toc):
+    path = tmp_path / "README.md"
+    path.write_text("\n\n".join(headings), encoding="utf-8")
+    assert parse_modelcard(path).get_toc() == "\n".join(toc)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "![build](b.svg) ![cov](c.svg)",
+        "[![build](b.svg)](https://example.com)",
+        "Logo ![l](l.png) here",
+        "## ![l](img/l.png) Title",
+        '## <span class="a">T</span>',
+        "![](a.png)",
+        'Logo ![l](l.png "title") here',
+        'Some <span class="a">text</span> here',
+        '<span title="say &quot;hi&quot;">text</span>',
+    ],
+    ids=[
+        "badges",
+        "linked",
+        "inline",
+        "image-heading",
+        "span-heading",
+        "no-alt",
+        "title",
+        "span",
+        "quoted-attribute",
+    ],
+)
+def test_round_trip_images_and_spans(tmp_path, text):
+    path = tmp_path / "README.md"
+    path.write_text(f"# Section\n\n{text}\n", encoding="utf-8")
+    rendered = parse_modelcard(path).render()
+    # titles of images are dropped, as those of links
+    expected = text.replace(' "title"', "")
+    assert expected in rendered
+
+
+def test_parse_default_card(tmp_path):
+    # the model diagram of scikit-learn contains spans
+    card = Card(LinearRegression().fit([[0], [1]], [0, 1]))
+    card.save(tmp_path / "README.md")
+    assert parse_modelcard(tmp_path / "README.md").get_toc() == card.get_toc()
 
 
 def test_unknown_pandoc_item_raises():
