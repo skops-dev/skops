@@ -56,6 +56,7 @@ class Markdown:
             "Code": self._code,
             "Table": self._table,
             "Div": self._parse_div,
+            "Span": self._parse_span,
             "Link": self._link,
             "BulletList": self._bullet_list,
             "OrderedList": self._ordered_list,
@@ -146,16 +147,8 @@ class Markdown:
         return section_name
 
     def _image(self, value) -> str:
-        (ident, _, keyvals), caption, (dest, typef) = value
+        (ident, _, keyvals), caption, (dest, _) = value
         # it seems like ident and keyvals are not relevant for markdown
-
-        if not caption:  # pragma: no cover
-            # not sure if this can be reached, just to be safe
-            raise ValueError("Figure missing a caption")
-
-        if not typef.startswith("fig:"):  # pragma: no cover
-            # not sure if this can be reached, just to be safe
-            raise ValueError(f"Cannot deal with figure of type '{typef}'")
 
         caption = "".join(self.__call__(i) for i in caption)
         content = f"![{caption}]({dest})"
@@ -171,7 +164,6 @@ class Markdown:
             raise ValueError(f"Cannot deal with figure of type '{body_type}'")
 
         plain_fig = body["c"][0]["c"]
-        plain_fig[2][1] = "fig:"
         return self._image(plain_fig)
 
     @staticmethod
@@ -270,12 +262,10 @@ class Markdown:
         res = TableSection(title="", content="", table=table).format()
         return res
 
-    def _parse_div(self, item) -> str:
-        # note that in markdown, we basically just use the raw html
-        (ident, classes, kvs), contents = item
-
-        # build div tag
-        tags = ["<div"]
+    @staticmethod
+    def _start_tag(name: str, attr) -> str:
+        ident, classes, kvs = attr
+        tags = [f"<{name}"]
         if ident:
             tags.append(f' id="{ident}"')
         if classes:
@@ -287,17 +277,27 @@ class Markdown:
                 if not v:  # e.g. just ['hidden', '']
                     kvparts.append(k)
                 else:
+                    v = v.replace('"', "&quot;")
                     kvparts.append(f'{k}="{v}"')
             tags.append(f" {' '.join(kvparts)}")
         tags.append(">")
+        return "".join(tags)
 
-        start = "".join(tags)
+    def _parse_div(self, item) -> str:
+        # note that in markdown, we basically just use the raw html
+        attr, contents = item
+        start = self._start_tag("div", attr)
         middle = []
         for content in contents:
             with self._indented(spaces=2):
                 middle.append(self.__call__(content))
         end = "</div>"
         return "".join([start] + middle + [end])
+
+    def _parse_span(self, item) -> str:
+        # like ``_parse_div``, use the raw html
+        attr, contents = item
+        return f"{self._start_tag('span', attr)}{self._make_content(contents)}</span>"
 
     def _link(self, item) -> str:
         _, txt, (src, _) = item
