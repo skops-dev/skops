@@ -35,6 +35,9 @@ v0.17
   its items as in v0.16. :pr:`566` by `Adrin Jalali`_.
 - Fix ``skops update`` failing when a relative output path contains a
   directory, including updates with ``--inplace``.
+- Fix :func:`skops.io.visualize` failing with a ``TypeError`` on slices, such
+  as those a fitted :class:`sklearn.compose.ColumnTransformer` stores in
+  ``output_indices_``.
 - Loading a skops file now checks that each part of the file holds the kind of
   content its loader expects, for instance that the keyword arguments of a
   ``functools.partial`` are stored as a dict. A file that does not is refused

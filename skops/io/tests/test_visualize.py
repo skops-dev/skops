@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import sklearn
+from sklearn.compose import ColumnTransformer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.preprocessing import (
@@ -338,6 +339,36 @@ class TestVisualizeTree:
         assert expected_tree_block in stdout
         assert "    │   └── constructor: sklearn.tree._tree.Tree [UNSAFE]" in stdout
         assert '_sklearn_version: json-type("{}")'.format(sklearn.__version__) in stdout
+
+    def test_slice(self, capsys):
+        sio.visualize(sio.dumps([slice(0, 2), slice("a", "c"), slice(None)]))
+
+        expected = [
+            "root: builtins.list",
+            "├── content: builtins.slice",
+            "├── content: builtins.slice",
+            "└── content: builtins.slice",
+        ]
+        stdout, _ = capsys.readouterr()
+        assert stdout.strip() == "\n".join(expected)
+
+    def test_fitted_column_transformer(self, capsys):
+        # fitting a ColumnTransformer sets ``output_indices_``, a dict of slices
+        model = ColumnTransformer(
+            [("std", StandardScaler(), [0]), ("minmax", MinMaxScaler(), [1])]
+        ).fit([[0, 1], [2, 3], [4, 5]])
+        sio.visualize(sio.dumps(model))
+
+        expected_output_indices = "\n".join(
+            [
+                "    ├── output_indices_: builtins.dict",
+                "    │   ├── std: builtins.slice",
+                "    │   ├── minmax: builtins.slice",
+                "    │   └── remainder: builtins.slice",
+            ]
+        )
+        stdout, _ = capsys.readouterr()
+        assert expected_output_indices in stdout
 
 
 def test_visualize_circular_reference(capsys):
