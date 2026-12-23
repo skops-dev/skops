@@ -615,7 +615,8 @@ class SliceNode(Node):
         self.start = state["content"]["start"]
         self.stop = state["content"]["stop"]
         self.step = state["content"]["step"]
-        self.children = {"start": self.start, "stop": self.stop, "step": self.step}
+        # start, stop and step are plain values, not nodes
+        self.children = {}
 
     def _construct(self):
         return slice(self.start, self.stop, self.step)
