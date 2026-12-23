@@ -33,6 +33,10 @@ v0.17
   shape of its saved items. A file where the two disagree is refused with a
   ``ValueError`` when it is loaded, instead of being loaded with the shape of
   its items as in v0.16. :pr:`566` by `Adrin Jalali`_.
+- Saving a ``complex`` or a non-empty or bounded ``collections.deque`` now
+  raises an ``UnsupportedTypeException``. Such objects used to load as ``0j``
+  and as an empty, unbounded ``deque``.
+  :pr:`592`.
 - Fix ``skops update`` failing when a relative output path contains a
   directory, including updates with ``--inplace``.
 - Loading a skops file now checks that each part of the file holds the kind of
