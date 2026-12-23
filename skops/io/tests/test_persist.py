@@ -7,7 +7,7 @@ import re
 import struct
 import sys
 import warnings
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from datetime import datetime, time, timedelta, timezone
 from functools import partial, wraps
 from pathlib import Path
@@ -1765,6 +1765,43 @@ def test_reduce_raises_falls_back_to_dict():
     loaded_obj = loads(dumped, trusted=[RaisingReduce])
     assert type(loaded_obj) is RaisingReduce
     assert loaded_obj.x == 3
+
+
+# These classes are here as opposed to inside the tests because they need to be
+# importable.
+class DequeWithAttribute(deque):
+    pass
+
+
+class NoAttributes:
+    pass
+
+
+class SlottedAttribute:
+    __slots__ = ["x"]
+
+    def __init__(self):
+        self.x = 1
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [1 + 2j, deque([1, 2], maxlen=3), deque(maxlen=3), DequeWithAttribute([1])],
+    ids=["complex", "deque", "empty-deque-maxlen", "deque-subclass"],
+)
+def test_data_only_in_reduce_unsupported(obj):
+    if isinstance(obj, DequeWithAttribute):
+        setattr(obj, "name", "a")
+    with pytest.raises(UnsupportedTypeException, match=type(obj).__name__):
+        dumps(obj)
+
+
+@pytest.mark.parametrize("obj", [object(), deque(), NoAttributes(), SlottedAttribute()])
+def test_objects_without_reduce_data_persisted(obj):
+    dumped = dumps(obj)
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded) is type(obj)
+    assert getattr(loaded, "x", None) == getattr(obj, "x", None)
 
 
 def test_loss_get_state_unsupported_reduce():
