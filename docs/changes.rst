@@ -23,6 +23,10 @@ v0.17
   ``UntrustedTypesFoundException`` explains the risk, and files from a trusted
   source still load with, for example, ``trusted=["sklearn.svm._classes.SVC"]``.
   :pr:`567` by `Adrin Jalali`_.
+- Fix :func:`skops.card.parse_modelcard` splitting headings that contain
+  ``/``, such as linked headings, into several sections, and nesting sections
+  wrongly when the heading levels start above 1 or skip a level.
+  :pr:`597`.
 - Fix loading empty NumPy object arrays: the recorded shape is preserved even
   when a zero-length axis hides later dimensions from the nested list.
 - Fix loading multi-dimensional NumPy object arrays whose cells are sequences
