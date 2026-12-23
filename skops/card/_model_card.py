@@ -1114,13 +1114,19 @@ class Card:
             "ratio": metric_frame.ratio(),
         }
 
+        pd = import_or_raise("pandas", "Pandas is used to create the table.")
+        # a single callable metric gives scalars, which need an index
+        index = None
+        if pd.api.types.is_scalar(frame_dict["difference"]):
+            index = [metric_frame.by_group.name]
+        table = pd.DataFrame(frame_dict, index=index)
         if transpose is True:
-            pd = import_or_raise("pandas", "Pandas is used to pivot the table.")
-
-            frame_dict = pd.DataFrame(frame_dict).T
+            table = table.T
+        # tables are rendered without their index, so add it as a column
+        table.insert(0, "", table.index)
 
         return self.add_table(
-            folded=True, description=description, **{table_name: frame_dict}
+            folded=True, description=description, **{table_name: table}
         )
 
     def _add_metrics(

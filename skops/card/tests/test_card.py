@@ -1583,12 +1583,12 @@ class TestAddFairlearnMetricFrame:
                 "<details>\n"
                 "<summary> Click to expand </summary>\n"
                 "\n"
-                "| selection_rate |\n"
-                "| :------------: |\n"
-                "|      0.4       |\n"
-                "|      0.8       |\n"
-                "|      0.4       |\n"
-                "|      0.5       |\n"
+                "|            | selection_rate |\n"
+                "| :--------: | :------------: |\n"
+                "| difference |      0.4       |\n"
+                "| group_max  |      0.8       |\n"
+                "| group_min  |      0.4       |\n"
+                "|   ratio    |      0.5       |\n"
                 "\n"
                 "</details>"
             )
@@ -1597,9 +1597,9 @@ class TestAddFairlearnMetricFrame:
                 "<details>\n"
                 "<summary> Click to expand </summary>\n"
                 "\n"
-                "| difference | group_max | group_min | ratio |\n"
-                "| :--------: | :-------: | :-------: | :---: |\n"
-                "|    0.4     |    0.8    |    0.4    |  0.5  |\n"
+                "|                | difference | group_max | group_min | ratio |\n"
+                "| :------------: | :--------: | :-------: | :-------: | :---: |\n"
+                "| selection_rate |    0.4     |    0.8    |    0.4    |  0.5  |\n"
                 "\n"
                 "</details>"
             )
@@ -1618,17 +1618,48 @@ class TestAddFairlearnMetricFrame:
             "An awesome table\n\n"
             "<details>\n"
             "<summary> Click to expand </summary>\n\n"
-            "| selection_rate |\n"
-            "| :------------: |\n"
-            "|      0.4       |\n"
-            "|      0.8       |\n"
-            "|      0.4       |\n"
-            "|      0.5       |\n"
+            "|            | selection_rate |\n"
+            "| :--------: | :------------: |\n"
+            "| difference |      0.4       |\n"
+            "| group_max  |      0.8       |\n"
+            "| group_min  |      0.4       |\n"
+            "|   ratio    |      0.5       |\n"
             "\n"
             "</details>"
         )
 
         assert expected_table == actual_table
+
+    @pytest.mark.parametrize("transpose", [True, False])
+    @pytest.mark.parametrize(
+        "names, single_callable",
+        [(["selection_rate", "count"], False), (["selection_rate"], True)],
+        ids=["two-metrics", "single-callable"],
+    )
+    def test_metric_table_labels(self, card: Card, transpose, names, single_callable):
+        metrics = import_or_raise(
+            "fairlearn.metrics", "model card fairlearn metricframe"
+        )
+        funcs = {name: getattr(metrics, name) for name in names}
+        metric_frame = metrics.MetricFrame(
+            y_true=[1, 0, 1, 0],
+            y_pred=[1, 0, 1, 1],
+            sensitive_features=["a", "a", "b", "b"],
+            metrics=metrics.selection_rate if single_callable else funcs,
+        )
+
+        card.add_fairlearn_metric_frame(metric_frame, transpose=transpose)
+
+        lines = card.select("Fairlearn MetricFrame Table").format().splitlines()
+        rows = [
+            [cell.strip() for cell in line.split("|")[1:-1]]
+            for line in lines
+            if line.startswith("|")
+        ]
+        header, column = rows[0], [row[0] for row in rows[2:]]
+        statistics = ["difference", "group_max", "group_min", "ratio"]
+        assert header == ["", *(names if transpose else statistics)]
+        assert column == (statistics if transpose else names)
 
 
 class TestCardTableOfContents:
