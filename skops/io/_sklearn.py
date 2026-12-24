@@ -5,7 +5,7 @@ from typing import Any
 from sklearn.tree._tree import Tree
 
 from ._audit import Node, get_tree
-from ._general import DictNode, TupleNode, TypeNode, unsupported_get_state
+from ._general import TypeNode, unsupported_get_state
 from ._protocol import PROTOCOL
 from ._utils import (
     LoadContext,
@@ -171,10 +171,10 @@ class ReduceNode(Node):
             state["content"],
             load_context,
             trusted=trusted,
-            allowed_types=(DictNode, TupleNode),
+            allowed_types=(dict, tuple),
         )
         self.args = get_tree(
-            reduce["args"], load_context, trusted=trusted, allowed_types=(TupleNode,)
+            reduce["args"], load_context, trusted=trusted, allowed_types=(tuple,)
         )
         self.constructor = TypeNode(
             {"__class__": ctor_class, "__module__": ctor_module},
@@ -339,13 +339,13 @@ class _DictWithDeprecatedKeysNode(Node):  # pragma: no cover
             state["content"]["main"],
             load_context,
             trusted=trusted,
-            allowed_types=(DictNode,),
+            allowed_types=(dict,),
         )
         self.deprecated_key_to_new_key = get_tree(
             state["content"]["_deprecated_key_to_new_key"],
             load_context,
             trusted=trusted,
-            allowed_types=(DictNode,),
+            allowed_types=(dict,),
         )
         self.children = {
             "main": self.main,

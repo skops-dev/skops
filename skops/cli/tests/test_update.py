@@ -187,14 +187,23 @@ class TestUpdate:
                 "args": {
                     "__class__": "tuple",
                     "__module__": "builtins",
-                    "__loader__": "TupleNode",
-                    "content": [
+                    "__loader__": "ObjectNode",
+                    "call": "type",
+                    "args": [
                         {
-                            "__class__": "str",
+                            "__class__": "list",
                             "__module__": "builtins",
-                            "__loader__": "JsonNode",
-                            "content": '"echo pwned"',
-                            "is_json": True,
+                            "__loader__": "ObjectNode",
+                            "call": "new",
+                            "listitems": [
+                                {
+                                    "__class__": "str",
+                                    "__module__": "builtins",
+                                    "__loader__": "JsonNode",
+                                    "content": '"echo pwned"',
+                                    "is_json": True,
+                                }
+                            ],
                         }
                     ],
                 }
@@ -202,14 +211,9 @@ class TestUpdate:
             "content": {
                 "__class__": "dict",
                 "__module__": "builtins",
-                "__loader__": "DictNode",
-                "content": {},
-                "key_types": {
-                    "__class__": "list",
-                    "__module__": "builtins",
-                    "__loader__": "ListNode",
-                    "content": [],
-                },
+                "__loader__": "ObjectNode",
+                "call": "new",
+                "dictitems": [],
             },
             "protocol": _protocol.PROTOCOL,
             "_skops_version": "0.14.0",

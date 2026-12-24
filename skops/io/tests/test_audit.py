@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import io
 import json
-import operator
 import re
 import tracemalloc
-from collections import defaultdict
+from collections import OrderedDict
 from contextlib import suppress
-from datetime import timezone
-from functools import partial
 from zipfile import ZipFile
 
 import numpy as np
@@ -27,20 +24,14 @@ from skops.io._audit import (
     temp_setattr,
 )
 from skops.io._general import (
-    DictNode,
     JsonNode,
-    ListNode,
     MethodNode,
     ObjectNode,
-    OperatorFuncNode,
-    TupleNode,
-    dict_get_state,
     method_get_state,
-    operator_func_get_state,
+    object_get_state,
 )
-from skops.io._protocol import PROTOCOL
 from skops.io._utils import LoadContext, get_state, gettype
-from skops.io.tests._utils import make_load_context, make_save_context
+from skops.io.tests._utils import dumps_v2, make_load_context, make_save_context
 
 
 class CustomType:
@@ -66,10 +57,10 @@ def test_check_type(module_name, type_name, trusted, expected):
 
 def test_audit_tree_untrusted():
     var = {"a": CustomType(1), 2: CustomType(2)}
-    state = dict_get_state(var, make_save_context())
+    state = object_get_state(var, make_save_context())
     load_context = make_load_context()
 
-    node = DictNode(state, load_context, trusted=None)
+    node = ObjectNode(state, load_context, trusted=None)
     with pytest.raises(
         TypeError,
         match=re.escape(
@@ -79,26 +70,26 @@ def test_audit_tree_untrusted():
         audit_tree(node, None)
 
     # there shouldn't be an error with trusted=everything
-    node = DictNode(state, make_load_context(), trusted=["test_audit.CustomType"])
+    node = ObjectNode(state, make_load_context(), trusted=["test_audit.CustomType"])
     audit_tree(node, None)
 
     untrusted_list = get_untrusted_types(data=dumps(var))
     assert untrusted_list == ["test_audit.CustomType"]
 
     # passing the type would fix it.
-    node = DictNode(state, make_load_context(), trusted=untrusted_list)
+    node = ObjectNode(state, make_load_context(), trusted=untrusted_list)
     audit_tree(node, None)
 
     # the type itself can be passed instead of its name
-    node = DictNode(state, make_load_context(), trusted=[CustomType])
+    node = ObjectNode(state, make_load_context(), trusted=[CustomType])
     audit_tree(node, [CustomType])
 
 
 def test_audit_tree_defaults():
     # test that the default types are trusted
     var = {"a": 1, 2: "b"}
-    state = dict_get_state(var, make_save_context())
-    node = DictNode(state, make_load_context(), trusted=None)
+    state = object_get_state(var, make_save_context())
+    node = ObjectNode(state, make_load_context(), trusted=None)
     audit_tree(node, None)
 
 
@@ -220,14 +211,22 @@ def test_method_node_invalid_state():
         MethodNode(state, load_context, trusted=None)
 
 
-def test_operator_func_node_invalid_state():
-    var = operator.methodcaller("fit")
-    state = operator_func_get_state(var, make_save_context())
-    state["__module__"] = "foo"
-    load_context = make_load_context()
-
-    with pytest.raises(ValueError, match="Expected module 'operator'"):
-        OperatorFuncNode(state, load_context, trusted=None)
+@pytest.mark.parametrize(
+    "key, value, msg",
+    [
+        ("call", "eval", "Expected 'type' or 'new' as the call of an object"),
+        ("args", {}, "Expected a list as the arguments of an object"),
+        ("kwargs", [], "Expected a dict as the keyword arguments of an object"),
+        ("listitems", {}, "Expected a list as the list items of an object"),
+        ("dictitems", [[]], "Expected a list of \\[key, value\\] pairs"),
+        ("dictitems", {}, "Expected a list of \\[key, value\\] pairs"),
+    ],
+)
+def test_object_node_invalid_state(key, value, msg):
+    state = object_get_state({"a": [1]}, make_save_context())
+    state[key] = value
+    with pytest.raises(ValueError, match=msg):
+        ObjectNode(state, make_load_context(), trusted=None)
 
 
 def test_cached_node_unknown_id_raises():
@@ -250,9 +249,9 @@ def _tamper_bit_generator_name(data: bytes, new_name: str) -> bytes:
     """Rewrite the bit generator class name inside a dumped Generator file."""
     src = ZipFile(io.BytesIO(data))
     schema = json.loads(src.read("schema.json"))
-    schema["content"]["bit_generator"]["content"]["bit_generator"]["content"] = (
-        json.dumps(new_name)
-    )
+    for key, value in schema["content"]["bit_generator"]["dictitems"]:
+        if json.loads(key["content"]) == "bit_generator":
+            value["content"] = json.dumps(new_name)
     buffer = io.BytesIO()
     with ZipFile(buffer, "w") as out:
         for name in src.namelist():
@@ -298,14 +297,15 @@ def test_random_generator_missing_name_is_rejected():
     from skops.io import loads
 
     data = dumps(np.random.default_rng(42))
-    # drop the bit generator name from the serialized state, together with
-    # its key type so that the dict is otherwise consistent
+    # drop the bit generator name from the serialized state
     src = ZipFile(io.BytesIO(data))
     schema = json.loads(src.read("schema.json"))
     bit_generator_state = schema["content"]["bit_generator"]
-    index = list(bit_generator_state["content"]).index("bit_generator")
-    del bit_generator_state["content"]["bit_generator"]
-    del bit_generator_state["key_types"]["content"][index]
+    bit_generator_state["dictitems"] = [
+        [key, value]
+        for key, value in bit_generator_state["dictitems"]
+        if json.loads(key["content"]) != "bit_generator"
+    ]
     buffer = io.BytesIO()
     with ZipFile(buffer, "w") as out:
         for name in src.namelist():
@@ -319,6 +319,35 @@ def test_random_generator_missing_name_is_rejected():
         get_untrusted_types(data=broken)
     with pytest.raises(ValueError, match="Could not find the bit generator name"):
         loads(broken)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"call": "type"}, {"args": []}, {"state": None}],
+    ids=["call", "args", "state"],
+)
+def test_random_generator_name_not_read_from_other_dict_forms(change):
+    # The name is only read from a dict created empty and given its items, as
+    # skops writes it. Anything else is refused as if the name were missing.
+    data = dumps(np.random.default_rng(42))
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    bit_generator_state = schema["content"]["bit_generator"]
+    if "args" in change:
+        change = {"args": [bit_generator_state["dictitems"][0][1]]}
+    if "state" in change:
+        change = {"state": bit_generator_state["dictitems"][0][1]}
+    bit_generator_state.update(change)
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            else:
+                out.writestr(name, src.read(name))
+
+    with pytest.raises(ValueError, match="Could not find the bit generator name"):
+        get_untrusted_types(data=buffer.getvalue())
 
 
 def test_random_generator_construct_rejects_non_bit_generator():
@@ -367,12 +396,12 @@ def test_circular_reference_resolves_to_same_node():
     obj: list[object] = [1]
     obj.append(obj)
     state = get_state(obj, make_save_context())
-    assert state["content"][1]["__loader__"] == "CachedNode"
-    assert state["content"][1]["__id__"] == state["__id__"]
+    assert state["listitems"][1]["__loader__"] == "CachedNode"
+    assert state["listitems"][1]["__id__"] == state["__id__"]
 
     node = get_tree(state, make_load_context(), trusted=None)
-    assert isinstance(node, ListNode)
-    assert node.content[1] is node
+    assert isinstance(node, ObjectNode)
+    assert node.listitems[1] is node
     assert node.get_unsafe_set() == set()
     loaded = node.construct()
     assert loaded[1] is loaded
@@ -384,8 +413,8 @@ def test_get_tree_rejects_id_shared_by_different_types():
     # already seen __id__ is refused, instead of loading the first node in its
     # place.
     state = get_state({"a": [1], "b": (2,)}, make_save_context())
-    content = state["content"]
-    content["b"]["__id__"] = content["a"]["__id__"]
+    (_, a_state), (_, b_state) = state["dictitems"]
+    b_state["__id__"] = a_state["__id__"]
 
     msg = re.escape(
         "is used for an object of type builtins.list and for an object of type"
@@ -402,15 +431,13 @@ def test_construct_refuses_unresolvable_circular_reference():
     # recursing until the interpreter gives up. dumps never produces such a
     # file, so this only happens for a corrupted or malicious one.
     state = get_state((1, 2), make_save_context())
-    state["content"] = [
-        state["content"][0],
-        {
-            "__class__": "tuple",
-            "__module__": "builtins",
-            "__loader__": "CachedNode",
-            "__id__": state["__id__"],
-        },
-    ]
+    # the tuple is created from a list which holds the tuple itself
+    state["args"][0]["listitems"][1] = {
+        "__class__": "tuple",
+        "__module__": "builtins",
+        "__loader__": "CachedNode",
+        "__id__": state["__id__"],
+    }
     node = get_tree(state, make_load_context(), trusted=None)
     # the audit terminates, and a tuple of ints is trusted
     assert node.get_unsafe_set() == set()
@@ -440,6 +467,22 @@ def _replace_child(data: bytes, keys: list[str | int], new_state: dict | list) -
 SLICE_STATE = {
     "__class__": "slice",
     "__module__": "builtins",
+    "__loader__": "ObjectNode",
+    "call": "type",
+    "args": [
+        {
+            "__class__": "str",
+            "__module__": "builtins",
+            "__loader__": "JsonNode",
+            "content": "null",
+            "is_json": True,
+        }
+    ],
+}
+# The same in files up to protocol 2.
+SLICE_STATE_V2 = {
+    "__class__": "slice",
+    "__module__": "builtins",
     "__loader__": "SliceNode",
     "content": {"start": None, "stop": None, "step": None},
 }
@@ -451,73 +494,63 @@ def test_get_tree_allowed_types():
     load_context = make_load_context()
     state = get_state((1, 2), make_save_context())
 
-    node = get_tree(state, load_context, trusted=None, allowed_types=(TupleNode,))
-    assert isinstance(node, TupleNode)
+    node = get_tree(state, load_context, trusted=None, allowed_types=(tuple,))
+    assert isinstance(node, ObjectNode)
     assert (
-        get_tree(state, load_context, trusted=None, allowed_types=(DictNode, TupleNode))
-        is node
+        get_tree(state, load_context, trusted=None, allowed_types=(dict, tuple)) is node
     )
 
-    msg = "Expected a node of type DictNode or ListNode, got TupleNode"
+    msg = "Expected a node of type dict or list, got ObjectNode of type builtins.tuple"
     with pytest.raises(ValueError, match=msg):
-        get_tree(
-            state,
-            make_load_context(),
-            trusted=None,
-            allowed_types=(DictNode, ListNode),
-        )
+        get_tree(state, make_load_context(), trusted=None, allowed_types=(dict, list))
     # The node is in the memo of ``load_context`` by now and is handed back
     # from there; the check applies to that node too.
     with pytest.raises(ValueError, match=msg):
-        get_tree(state, load_context, trusted=None, allowed_types=(DictNode, ListNode))
+        get_tree(state, load_context, trusted=None, allowed_types=(dict, list))
+
+
+def test_get_tree_allowed_types_requires_exact_type():
+    # A built-in type in ``allowed_types`` accepts that type only, not a
+    # subclass, which runs code of its own when it is filled.
+    state = get_state(OrderedDict(a=1), make_save_context())
+    msg = "Expected a node of type dict, got ObjectNode of type collections.OrderedDict"
+    with pytest.raises(ValueError, match=msg):
+        get_tree(state, make_load_context(), trusted=None, allowed_types=(dict,))
 
 
 def test_get_tree_rejects_unexpected_node_before_building_it():
     # The loader named in the file is checked before its node is built, so a
     # rejected subtree is not read at all: the unknown loader inside this list
-    # would raise a TypeError if the ListNode were built.
+    # would raise a TypeError if the node of the list were built.
     state = {
         "__class__": "list",
         "__module__": "builtins",
-        "__loader__": "ListNode",
-        "content": [
+        "__loader__": "ObjectNode",
+        "call": "new",
+        "listitems": [
             {"__class__": "list", "__module__": "builtins", "__loader__": "NoSuchNode"}
         ],
     }
     with pytest.raises(TypeError, match="Can't find loader NoSuchNode"):
         get_tree(state, make_load_context(), trusted=None)
 
-    msg = "Expected a node of type DictNode, got ListNode"
+    msg = "Expected a node of type dict, got ObjectNode of type builtins.list"
     with pytest.raises(ValueError, match=msg):
-        get_tree(state, make_load_context(), trusted=None, allowed_types=(DictNode,))
+        get_tree(state, make_load_context(), trusted=None, allowed_types=(dict,))
 
 
 @pytest.mark.parametrize(
     "obj, keys, expected",
     [
-        ({"a": 1}, ["key_types"], "ListNode"),
-        (defaultdict(list), ["content", "main"], "DictNode"),
-        (partial(np.add, 1), ["content", "args"], "TupleNode"),
-        (partial(np.add, 1), ["content", "kwds"], "DictNode"),
-        (partial(np.add, 1), ["content", "namespace"], "DictNode or JsonNode"),
-        (operator.itemgetter(1), ["attrs"], "TupleNode"),
-        (timezone.utc, ["content"], "TupleNode"),
-        (np.array([1, "a"], dtype=object), ["shape"], "TupleNode"),
+        (np.array([1, "a"], dtype=object), ["shape"], "tuple"),
         (np.ma.MaskedArray([1, 2]), ["content", "mask"], "NdArrayNode"),
-        (np.random.RandomState(0), ["content"], "DictNode"),
-        (np.random.default_rng(0), ["content", "seed_seq"], "DictNode"),
+        (np.random.RandomState(0), ["content"], "dict"),
+        (np.random.default_rng(0), ["content", "seed_seq"], "dict"),
         (np.dtype("float64"), ["content"], "NdArrayNode"),
-        (_TREE, ["content"], "DictNode or TupleNode"),
-        (_TREE, ["__reduce__", "args"], "TupleNode"),
+        (_TREE, ["content"], "dict or tuple"),
+        (_TREE, ["__reduce__", "args"], "tuple"),
     ],
     ids=[
-        "dict.key_types",
-        "defaultdict.main",
-        "partial.args",
-        "partial.kwds",
-        "partial.namespace",
-        "itemgetter.attrs",
-        "timezone.content",
         "ndarray.shape",
         "maskedarray.mask",
         "randomstate.content",
@@ -535,7 +568,7 @@ def test_child_of_unexpected_node_type_is_rejected(obj, keys, expected):
     # told that the file is corrupted instead of getting an unrelated error
     # from construct, or no error at all.
     data = _replace_child(dumps(obj), keys, SLICE_STATE)
-    msg = f"Expected a node of type {expected}, got SliceNode"
+    msg = f"Expected a node of type {expected}, got ObjectNode of type builtins.slice"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
     with pytest.raises(ValueError, match=msg):
@@ -547,16 +580,19 @@ def test_child_aliased_to_earlier_node_is_rejected():
     # has seen before, whatever else the state says, so a file can point a
     # child at any earlier node of the tree. The type is checked on the node
     # that is handed back, which catches this too.
-    data = dumps([LogisticRegression(), {"a": 1}])
+    data = dumps([LogisticRegression(), np.random.RandomState(0)])
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    estimator_state = schema["listitems"][0]
+    # The alias declares the estimator's own type, so it passes the check that
+    # an __id__ is reused only for the same type.
     alias = {
-        "__class__": "list",
-        "__module__": "builtins",
-        "__loader__": "ListNode",
-        "__id__": schema["content"][0]["__id__"],
+        "__class__": estimator_state["__class__"],
+        "__module__": estimator_state["__module__"],
+        "__loader__": "ObjectNode",
+        "__id__": estimator_state["__id__"],
     }
-    data = _replace_child(data, ["content", 1, "key_types"], alias)
-    msg = "Expected a node of type ListNode, got ObjectNode"
+    data = _replace_child(data, ["listitems", 1, "content"], alias)
+    msg = "Expected a node of type dict, got ObjectNode of type sklearn"
     with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
     with pytest.raises(ValueError, match=msg):
@@ -574,7 +610,10 @@ def _object_array_with_shape(saved_shape: tuple, shape: tuple) -> bytes:
     # These ids are not the ones of objects of the dump above, so they are
     # removed, for them not to be mistaken for the id of one of its nodes.
     del state["__id__"]
-    for dim_state in state["content"]:
+    # a tuple is saved as a call of ``tuple`` with a list
+    dims = state["args"][0]
+    del dims["__id__"]
+    for dim_state in dims["listitems"]:
         del dim_state["__id__"]
     return _replace_child(data, ["shape"], state)
 
@@ -672,7 +711,7 @@ def test_object_array_rows_sharing_a_list_are_rejected():
     alias = {
         "__class__": "list",
         "__module__": "builtins",
-        "__loader__": "ListNode",
+        "__loader__": "ObjectNode",
         "__id__": schema["content"][0]["__id__"],
     }
     data = _replace_child(data, ["content", 1], alias)
@@ -695,9 +734,10 @@ def _with_protocol(data: bytes, protocol: int) -> bytes:
     return buffer.getvalue()
 
 
-# Files up to protocol 2 are read by the DictNode in skops.io.old, which has its
-# own copy of the key-type checks, so each check is tested in both readers.
-DICT_PROTOCOLS = pytest.mark.parametrize("protocol", [0, 1, 2, PROTOCOL])
+# Up to protocol 2 the keys of a dict were saved as JSON strings, with their
+# types in a list of their own, see ``DictNode`` in skops.io.old. Since protocol
+# 3 keys are saved like any other object and there is nothing to check.
+DICT_PROTOCOLS = pytest.mark.parametrize("protocol", [0, 1, 2])
 
 
 @DICT_PROTOCOLS
@@ -706,7 +746,9 @@ def test_dict_key_type_of_unexpected_node_type_is_rejected(protocol):
     # so the list has to hold nothing but types. The check above only makes
     # sure that the list itself is a ListNode, which accepts any node as an
     # entry.
-    data = _replace_child(dumps({"a": 1}), ["key_types", "content", 0], SLICE_STATE)
+    data = _replace_child(
+        dumps_v2({"a": 1}), ["key_types", "content", 0], SLICE_STATE_V2
+    )
     data = _with_protocol(data, protocol)
     msg = "Expected a list of TypeNode as the key types of a dict, got SliceNode"
     with pytest.raises(ValueError, match=msg):
@@ -723,7 +765,7 @@ def test_dict_key_type_aliased_to_earlier_node_is_rejected(protocol):
     # declares the estimator's own type, so it passes the check that an __id__
     # is reused only for the same type, and the key-type check is what catches
     # it.
-    data = dumps([LogisticRegression(), {"a": 1}])
+    data = dumps_v2([LogisticRegression(), {"a": 1}])
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     estimator_state = schema["content"][0]
     alias = {
@@ -746,7 +788,7 @@ def test_dict_key_type_aliased_to_earlier_node_is_rejected(protocol):
 def test_dict_key_type_count_mismatch_is_rejected(n_key_types, protocol):
     # ``DictNode._construct`` pairs key types with entries through ``zip``,
     # which silently truncates, so there has to be one key type per entry.
-    data = dumps({"a": 1})
+    data = dumps_v2({"a": 1})
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     key_type_state = schema["key_types"]["content"][0]
     data = _replace_child(
@@ -788,7 +830,7 @@ def test_dict_key_type_that_is_not_a_key_type_is_rejected(module, name, key, pro
     # on a string the file chose, e.g. ``eval("1+1")`` giving the key 2. Types
     # trusted by default such as ``tuple`` are no key type ``dumps`` writes
     # either, and would split a long key into one string per character.
-    data = dumps({key: 1})
+    data = dumps_v2({key: 1})
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     key_type_state = schema["key_types"]["content"][0]
     key_type_state.update({"__module__": module, "__class__": name})
@@ -808,7 +850,7 @@ def test_dict_key_type_that_is_not_a_key_type_is_rejected(module, name, key, pro
 def test_dict_key_types_aliased_to_enclosing_list_is_rejected(protocol):
     # The key types refer through ``__id__`` to the list which holds the dict.
     # That list is still being loaded, so it has no content yet.
-    data = dumps([{"a": 1}])
+    data = dumps_v2([{"a": 1}])
     schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
     alias = {
         "__class__": "list",

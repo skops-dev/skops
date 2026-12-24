@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import io
 import json
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
 from ._audit import Node, get_tree
-from ._general import DictNode, TupleNode, function_get_state
+from ._general import JsonNode, ObjectNode, function_get_state
 from ._protocol import PROTOCOL
 from ._trusted_types import (
     NUMPY_DTYPE_TYPE_NAMES,
@@ -36,8 +36,15 @@ def ndarray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         # allow_pickle=False, therefore we convert them to a list and
         # recursively call get_state on it.
         if obj.dtype == object:
-            obj_serialized = get_state(obj.tolist(), save_context)
-            res["content"] = obj_serialized["content"]
+            if obj.ndim == 0:
+                # ``tolist`` returns the item itself for a 0-d array, which may
+                # even be a list, so it cannot be saved as the items of one.
+                raise UnsupportedTypeException(
+                    "0-dimensional numpy arrays of dtype object are not supported."
+                )
+            items = obj.tolist()
+            obj_serialized = get_state(items, save_context)
+            res["content"] = obj_serialized["listitems"]
             res["type"] = "json"
             res["shape"] = get_state(obj.shape, save_context)
         else:
@@ -127,7 +134,7 @@ class NdArrayNode(Node):
                 state["shape"],
                 load_context,
                 trusted=trusted,
-                allowed_types=(TupleNode,),
+                allowed_types=(tuple,),
             )
             self.children = {"content": self.items, "shape": self.shape}
         else:
@@ -236,7 +243,7 @@ class RandomStateNode(Node):
         super().__init__(state, load_context, trusted)
         # TODO
         self.content = get_tree(
-            state["content"], load_context, trusted=trusted, allowed_types=(DictNode,)
+            state["content"], load_context, trusted=trusted, allowed_types=(dict,)
         )
         self.children = {"content": self.content}
         self.trusted = self._get_trusted(trusted, [np.random.RandomState])
@@ -245,6 +252,32 @@ class RandomStateNode(Node):
         random_state = gettype(self.module_name, self.class_name)()
         random_state.set_state(self.content.construct())
         return random_state
+
+
+def _get_bit_generator_name_from_node(node: ObjectNode) -> str | None:
+    """The bit generator name in the protocol 3 state of a ``Generator``.
+
+    The node is read rather than the raw state, since an ``__id__`` can alias
+    the state to another dict. A genuine dict is created empty and given its
+    items, all with str keys; anything else, e.g. constructor arguments, could
+    put a key in the dict which is not read here, so ``None`` is returned.
+    """
+    if (
+        node.call != "new"
+        or node.args
+        or node.kwargs
+        or node.listitems
+        or node.state is not None
+        or not all(isinstance(key, JsonNode) for key, _ in node.dictitems)
+    ):
+        return None
+    name = None
+    # As in the constructed dict, the last value of a key wins.
+    for key, value in node.dictitems:
+        # every key is a JsonNode, checked above
+        if json.loads(cast(JsonNode, key).content) == "bit_generator":
+            name = json.loads(value.content) if isinstance(value, JsonNode) else None
+    return name if isinstance(name, str) else None
 
 
 def random_generator_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -271,13 +304,13 @@ class RandomGeneratorNode(Node):
             state["content"]["bit_generator"],
             load_context,
             trusted=trusted,
-            allowed_types=(DictNode,),
+            allowed_types=(dict,),
         )
         self.seed_seq_state = get_tree(
             state["content"]["seed_seq"],
             load_context,
             trusted=trusted,
-            allowed_types=(DictNode,),
+            allowed_types=(dict,),
         )
         self.children = {
             "bit_generator_state": self.bit_generator_state,
@@ -312,21 +345,26 @@ class RandomGeneratorNode(Node):
             # We can't build the object and there is no meaningful type to put
             # in front of the user, so we refuse the file outright rather than
             # reporting a fake untrusted type. This mirrors how ``MethodNode``
-            # and ``OperatorFuncNode`` reject a malformed state.
+            # and ``ObjectNode`` reject a malformed state.
             raise ValueError(
                 "Could not find the bit generator name in the "
                 "numpy.random.Generator state. This is probably due to a "
                 "corrupted or a malicious file."
             )
 
-    @staticmethod
-    def _get_bit_generator_name(bit_generator_state: dict[str, Any]) -> str | None:
-        # Read the class name out of the raw (not-yet-constructed) state. numpy
-        # stores it under the ``bit_generator`` key of the state dict, which we
-        # serialise as a ``DictNode`` whose values are ``JsonNode``s -- hence
-        # the ``["content"]["bit_generator"]["content"]`` path and ``json.loads``
-        # of the stored literal. Return ``None`` if the file doesn't have that
-        # exact shape; the caller turns that into an error.
+    def _get_bit_generator_name(
+        self, bit_generator_state: dict[str, Any]
+    ) -> str | None:
+        # Read the class name out of the not-yet-constructed state. numpy
+        # stores it under the ``bit_generator`` key of the state dict. Return
+        # ``None`` if the file doesn't have the exact shape a genuine file has;
+        # the caller turns that into an error.
+        node = self.bit_generator_state
+        if isinstance(node, ObjectNode):
+            return _get_bit_generator_name_from_node(node)
+        # Up to protocol 2 the dict is a ``DictNode`` whose values are
+        # ``JsonNode``s -- hence the ``["content"]["bit_generator"]["content"]``
+        # path and ``json.loads`` of the stored literal.
         try:
             name_state = bit_generator_state["content"]["bit_generator"]
             name = json.loads(name_state["content"])
