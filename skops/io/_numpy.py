@@ -36,12 +36,13 @@ def ndarray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         # allow_pickle=False, therefore we convert them to a list and
         # recursively call get_state on it.
         if obj.dtype == object:
-            items = obj.tolist()
-            if not isinstance(items, list):
-                # ``tolist`` returns the item itself for a 0-d array
+            if obj.ndim == 0:
+                # ``tolist`` returns the item itself for a 0-d array, which may
+                # even be a list, so it cannot be saved as the items of one.
                 raise UnsupportedTypeException(
                     "0-dimensional numpy arrays of dtype object are not supported."
                 )
+            items = obj.tolist()
             obj_serialized = get_state(items, save_context)
             res["content"] = obj_serialized["listitems"]
             res["type"] = "json"

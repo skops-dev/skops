@@ -228,7 +228,7 @@ def _reduce_override(obj: Any) -> _Reduced | None:
             args = constructor.args + args
             kwargs = dict(constructor.keywords)
         return _Reduced(call="type", args=args, kwargs=kwargs)
-    if cls is zoneinfo.ZoneInfo:
+    if isinstance(obj, zoneinfo.ZoneInfo):
         # ``ZoneInfo`` reduces to ``ZoneInfo._unpickle(key, from_cache)``;
         # calling the class with the key is what ``_unpickle`` does. The
         # ``from_cache`` flag only controls whether the object is the
@@ -280,33 +280,50 @@ def _reduce(obj: Any) -> _Reduced | None:
         # a string means the object is saved by reference to a global name
         return None
     func, args, state, listitems, dictitems, setter = rv + (None,) * (6 - len(rv))
-    if setter is not None or not isinstance(args, tuple):
-        return None
     if listitems is not None:
         listitems = list(listitems)
     if dictitems is not None:
         dictitems = list(dictitems)
 
-    if func is cls:
-        return _Reduced("type", args, {}, state, listitems, dictitems)
-    if func is _NEWOBJ and args[:1] == (cls,):
-        return _Reduced("new", args[1:], {}, state, listitems, dictitems)
-    if (
-        func is _NEWOBJ_EX
-        and len(args) == 3
-        and args[0] is cls
-        and isinstance(args[1], tuple)
-        and isinstance(args[2], dict)
-    ):
-        return _Reduced("new", args[1], args[2], state, listitems, dictitems)
-    if listitems is not None or dictitems is not None:
+    if setter is None and isinstance(args, tuple):
+        if func is cls:
+            return _Reduced("type", args, {}, state, listitems, dictitems)
+        if func is _NEWOBJ and args[:1] == (cls,):
+            return _Reduced("new", args[1:], {}, state, listitems, dictitems)
+        if (
+            func is _NEWOBJ_EX
+            and len(args) == 3
+            and args[0] is cls
+            and isinstance(args[1], tuple)
+            and isinstance(args[2], dict)
+        ):
+            return _Reduced("new", args[1], args[2], state, listitems, dictitems)
+    if listitems or dictitems:
         # ``object_get_state`` would save the ``__getstate__`` of the object
         # instead, which does not hold its items, and they would be lost.
         raise UnsupportedTypeException(
             f"Objects of type {cls.__name__} are not supported, since they reduce"
-            f" to a call of {func!r} with items."
+            f" to a call of {func!r}{' and a state setter' if setter else ''} with"
+            " items."
         )
     return None
+
+
+def _fallback_reduce(obj: Any) -> _Reduced:
+    """How an object is saved when ``_reduce`` cannot use its reduce value.
+
+    It is created with ``__new__`` and given its ``__getstate__`` or
+    ``__dict__``, and a list or dict (subclass) also keeps its items, which
+    ``_reduce`` could not read when the reduce of the object raises.
+    """
+    listitems = list(obj) if isinstance(obj, list) else None
+    dictitems = list(obj.items()) if isinstance(obj, dict) else None
+    return _Reduced(
+        call="new",
+        state=_default_state(obj),
+        listitems=listitems,
+        dictitems=dictitems,
+    )
 
 
 def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -335,7 +352,7 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         # e.g. scikit-learn's Cython types to a module level helper, and some
         # cannot be reduced at all. They are created with ``__new__`` and given
         # their ``__getstate__`` or ``__dict__``, as before protocol 3.
-        reduced = _Reduced(call="new", state=_default_state(obj))
+        reduced = _fallback_reduce(obj)
 
     res["call"] = reduced.call
     # Constructor arguments are needed before the object exists, so they
@@ -364,17 +381,22 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     return res
 
 
-# The types ``ObjectNode`` trusts by default. Trusting a type lets a file call
-# it, or its ``__new__``, with arguments from the file, and add items to it.
-OBJECT_TRUSTED_TYPES: list[str | type] = [
-    dict,
-    list,
-    set,
-    tuple,
-    slice,
-    "collections.OrderedDict",
-    "collections.defaultdict",
-]
+# The types ``ObjectNode`` trusts by default, each only in the forms
+# ``object_get_state`` writes it: the items of a container are nodes of their
+# own, and its constructor gets no argument it would iterate. Otherwise e.g.
+# ``tuple`` called with a large NumPy array of a zero-sized dtype, which takes
+# no space in the file, would create one Python object per cell. Any other form
+# requires the type to be trusted explicitly. Each value is the largest number
+# of arguments allowed, besides the list a tuple is created from.
+OBJECT_TRUSTED_FORMS: dict[str, int] = {
+    "builtins.dict": 0,
+    "builtins.list": 0,
+    "builtins.set": 0,
+    "builtins.tuple": 0,
+    "builtins.slice": 3,
+    "collections.OrderedDict": 0,
+    "collections.defaultdict": 1,
+}
 # The types ``ObjectNode`` trusts by default only when the file creates them
 # with ``__new__`` and no arguments, and then gives them their state; this is
 # how scikit-learn estimators are saved, and all a file could ever do with them
@@ -421,7 +443,9 @@ class ObjectNode(Node):
         trusted: TrustedTypes | None = None,
     ) -> None:
         super().__init__(state, load_context, trusted)
-        self.trusted = self._get_trusted(trusted, OBJECT_TRUSTED_TYPES)
+        # The types trusted by default are checked with their form, see
+        # ``is_self_safe``.
+        self.trusted = self._get_trusted(trusted, [])
         self.call = state["call"]
         if self.call not in ("type", "new"):
             raise ValueError(
@@ -494,12 +518,29 @@ class ObjectNode(Node):
             and not self.dictitems
         )
 
+    def _is_trusted_form(self, name: str) -> bool:
+        if name not in OBJECT_TRUSTED_FORMS or self.kwargs:
+            return False
+        args = self.args
+        if name == "builtins.tuple" and len(args) == 1:
+            # the tuple of the items of a list, which are nodes of their own
+            arg = args[0]
+            return isinstance(arg, ObjectNode) and (
+                arg.module_name,
+                arg.class_name,
+            ) == (
+                "builtins",
+                "list",
+            )
+        return len(args) <= OBJECT_TRUSTED_FORMS[name]
+
     def is_self_safe(self) -> bool:
         if super().is_self_safe():
             return True
-        return self._is_new_with_state_only() and (
-            f"{self.module_name}.{self.class_name}" in OBJECT_TRUSTED_NEW_TYPES
-        )
+        name = f"{self.module_name}.{self.class_name}"
+        if self._is_trusted_form(name):
+            return True
+        return self._is_new_with_state_only() and name in OBJECT_TRUSTED_NEW_TYPES
 
     def _construct(self):
         cls = gettype(self.module_name, self.class_name)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 import operator
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from datetime import timedelta, timezone
 from functools import partial
 from zipfile import ZipFile
@@ -27,6 +27,7 @@ from skops.io.tests._utils import (
     downgrade_state,
     dumps_v2,
     get_state_v2,
+    make_save_context,
 )
 
 
@@ -331,14 +332,25 @@ def test_random_generator_v1_wrong_child_type_is_rejected(save_context):
 # Protocol 3 saves the built-in containers and other objects without a node of
 # their own through ``ObjectNode``. Files up to protocol 2 hold the nodes below,
 # which are read by the readers in ``skops.io.old._general_v2``.
+PointV2 = namedtuple("PointV2", ["x", "y"])
+
+
+def _partial_with_namespace():
+    obj = partial(int, base=2)
+    obj.__dict__["name"] = "binary"
+    return obj
+
+
 V2_OBJECTS = [
     pytest.param({"a": 1, 2: [3.5, None]}, "DictNode", id="dict"),
     pytest.param([1, "a", (2, 3)], "ListNode", id="list"),
     pytest.param({1, 2, 3}, "SetNode", id="set"),
     pytest.param((1, [2, 3]), "TupleNode", id="tuple"),
+    pytest.param(PointV2(1, [2]), "TupleNode", id="namedtuple"),
     pytest.param(defaultdict(list, {"a": [1]}), "DefaultDictNode", id="defaultdict"),
     pytest.param(slice(1, None, 2), "SliceNode", id="slice"),
     pytest.param(partial(int, base=2), "PartialNode", id="partial"),
+    pytest.param(_partial_with_namespace(), "PartialNode", id="partial-namespace"),
     pytest.param(operator.itemgetter(1), "OperatorFuncNode", id="itemgetter"),
     pytest.param(timezone(timedelta(hours=2)), "ConstructorFromReduceNode", id="tz"),
     pytest.param(StandardScaler(with_mean=False), "ObjectNode", id="estimator"),
@@ -358,6 +370,7 @@ def test_general_nodes_v2(obj, loader, protocol):
     loaded = loads(data, trusted=get_untrusted_types(data=data))
     assert type(loaded) is type(obj)
     assert repr(loaded) == repr(obj)
+    assert getattr(loaded, "__dict__", None) == getattr(obj, "__dict__", None)
 
 
 @pytest.mark.parametrize("obj, loader", V2_OBJECTS)
@@ -515,3 +528,19 @@ def test_container_subclass_v2(container_type, items, protocol):
     assert type(loaded) is container_type
     assert loaded == obj
     assert loaded.tagged is True
+
+
+@pytest.mark.parametrize("protocol", [0, 1, 2])
+def test_operator_func_v2_wrong_module_is_rejected(protocol):
+    # The class named by an OperatorFuncNode is looked up in ``operator`` only.
+    state = get_state_v2(operator.methodcaller("fit"), make_save_context())
+    state.update(__module__="foo", protocol=protocol)
+    with pytest.raises(ValueError, match="Expected module 'operator'"):
+        loads(_file_of_v2(state))
+
+
+def _file_of_v2(schema: dict) -> bytes:
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+    return buffer.getvalue()

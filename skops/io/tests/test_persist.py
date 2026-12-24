@@ -1686,7 +1686,19 @@ def test_timezone_aware(obj):
     assert repr(loaded_obj) == repr(obj)
 
 
-def test_zoneinfo_from_file_unsupported():
+class ZoneInfoSubclass(ZoneInfo):
+    pass
+
+
+def test_zoneinfo_subclass():
+    obj = ZoneInfoSubclass("Europe/Paris")
+    loaded_obj = loads(dumps(obj), trusted=[ZoneInfoSubclass])
+    assert type(loaded_obj) is ZoneInfoSubclass
+    assert loaded_obj.key == "Europe/Paris"
+
+
+@pytest.mark.parametrize("cls", [ZoneInfo, ZoneInfoSubclass])
+def test_zoneinfo_from_file_unsupported(cls):
     # ZoneInfo objects created from a file object are not backed by a key that
     # could be loaded again, so dumping them is refused, as pickling is. Such
     # an object is otherwise indistinguishable from ZoneInfo(key). The file is
@@ -1700,8 +1712,8 @@ def test_zoneinfo_from_file_unsupported():
         + struct.pack(">lbb", 0, 0, 0)
         + b"UTC\x00"
     )
-    obj = ZoneInfo.from_file(io.BytesIO(tzif), key="UTC")
-    assert repr(obj) == repr(ZoneInfo("UTC"))
+    obj = cls.from_file(io.BytesIO(tzif), key="UTC")
+    assert repr(obj) == repr(cls("UTC"))
     with pytest.raises(UnsupportedTypeException, match="ZoneInfo.from_file"):
         dumps(obj)
 
@@ -2437,3 +2449,150 @@ def test_object_node_refuses_numpy_classes(name, tmp_path):
     with pytest.raises(ValueError, match=f"NumPy array or scalar type, got {name}"):
         loads(data, trusted=get_untrusted_types(data=data))
     assert not path.exists()
+
+
+def _set_state(obj, state):
+    obj.__dict__.update(state)
+
+
+class ListWithStateSetter(list):
+    def __reduce_ex__(self, protocol):
+        return type(self), (), {"a": 1}, iter(self), None, _set_state
+
+
+def test_items_with_a_state_setter_are_refused():
+    # A state setter is a callable which is not used, so the object would be
+    # created without it, and its items lost.
+    with pytest.raises(UnsupportedTypeException, match="a state setter with items"):
+        dumps(ListWithStateSetter([1, 2]))
+
+
+class ListReduceRaises(list):
+    def __reduce_ex__(self, protocol):
+        raise TypeError("not reducible")
+
+
+class DictReduceRaises(dict):
+    def __reduce_ex__(self, protocol):
+        raise TypeError("not reducible")
+
+
+@pytest.mark.parametrize(
+    "obj", [ListReduceRaises([1, 2]), DictReduceRaises({"a": 1, 2: "b"})]
+)
+def test_container_whose_reduce_raises_keeps_its_items(obj):
+    obj.x = 3
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"x": 3}
+
+
+@pytest.mark.parametrize("item", [1, [1, 2]])
+def test_zero_dimensional_object_array_is_refused(item):
+    # A 0-d array has no items to save, even when its single cell is a list.
+    obj = np.empty((), dtype=object)
+    obj[()] = item
+    with pytest.raises(UnsupportedTypeException, match="0-dimensional"):
+        dumps(obj)
+
+
+def test_containers_trusted_by_default_in_the_forms_they_are_saved():
+    obj = [
+        [1],
+        {"a": 1},
+        {1},
+        (1, 2),
+        slice(1, None, 2),
+        OrderedDict(a=1),
+        defaultdict(list, a=[1]),
+    ]
+    assert get_untrusted_types(data=dumps(obj)) == []
+
+
+@pytest.mark.parametrize(
+    "obj, change, name",
+    [
+        ((1,), {"args": [JSON_ONE]}, "builtins.tuple"),
+        ((1,), {"kwargs": {"x": JSON_ONE}}, "builtins.tuple"),
+        ([1], {"args": [JSON_ONE]}, "builtins.list"),
+        ({"a": 1}, {"call": "type", "args": [JSON_ONE]}, "builtins.dict"),
+        ({1}, {"args": [JSON_ONE]}, "builtins.set"),
+        (slice(1, 2), {"args": [JSON_ONE] * 4}, "builtins.slice"),
+        (OrderedDict(a=1), {"args": [JSON_ONE]}, "collections.OrderedDict"),
+        (defaultdict(list), {"args": [JSON_ONE] * 2}, "collections.defaultdict"),
+    ],
+)
+def test_containers_trusted_by_default_only_in_the_forms_they_are_saved(
+    obj, change, name
+):
+    schema = _schema_of(dumps(obj))
+    schema.update(change)
+    assert get_untrusted_types(data=_file_of(schema)) == [name]
+
+
+def test_tuple_of_an_array_is_not_trusted_by_default():
+    # An array of a zero-sized dtype takes no space in the file, whatever its
+    # shape, and a tuple created from it would hold one object per cell.
+    schema = _schema_of(dumps((1,)))
+    schema["args"] = [
+        {
+            "__class__": "ndarray",
+            "__module__": "numpy",
+            "__loader__": "NdArrayNode",
+            "__id__": 1,
+            "type": "numpy",
+            "file": "array.npy",
+        }
+    ]
+    array = io.BytesIO()
+    np.save(array, np.empty(10**9, dtype="V0"))
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+        zip_file.writestr("array.npy", array.getvalue())
+    data = buffer.getvalue()
+
+    assert get_untrusted_types(data=data) == ["builtins.tuple"]
+    with pytest.raises(UntrustedTypesFoundException, match="builtins.tuple"):
+        loads(data)
+
+
+class ReducesToGlobalName:
+    x: int
+
+    def __reduce__(self):
+        return "REDUCED_TO_GLOBAL_NAME"
+
+
+REDUCED_TO_GLOBAL_NAME = ReducesToGlobalName()
+
+
+def test_object_reducing_to_a_global_name_is_saved_with_its_state():
+    # Pickle saves such an object by reference, which skops does not do; it is
+    # created with ``__new__`` and given its attributes instead.
+    obj = ReducesToGlobalName()
+    obj.x = 1
+    loaded_obj = loads(dumps(obj), trusted=[ReducesToGlobalName])
+    assert type(loaded_obj) is ReducesToGlobalName
+    assert loaded_obj.__dict__ == {"x": 1}
+
+
+class AppendOnly:
+    # list items are added with ``append`` when there is no ``extend``
+    def __init__(self):
+        self.items = []
+
+    def append(self, item):
+        self.items.append(item)
+
+    def __reduce__(self):
+        return type(self), (), None, iter(self.items)
+
+
+def test_list_items_added_with_append():
+    obj = AppendOnly()
+    obj.append(1)
+    obj.append("a")
+    loaded_obj = loads(dumps(obj), trusted=[AppendOnly])
+    assert loaded_obj.items == [1, "a"]

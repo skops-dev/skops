@@ -215,7 +215,21 @@ def _shown_children(node: Node) -> dict[str, Any]:
     still shown.
     """
     if not isinstance(node, ObjectNode):
-        return node.children
+        if "key_types" not in node.children:
+            return node.children
+        # The key types of a dict, in files up to protocol 2, are artificially
+        # added by skops to circumvent the fact that json only allows keys to
+        # be strings. They are not useful to the user and add a lot of noise,
+        # thus skip them. A dict entry named ``key_types`` is not a child of
+        # the node itself and is shown.
+        children = dict(node.children)
+        key_types = children.pop("key_types")
+        if not (isinstance(key_types, _ListNodeV2) and key_types.is_safe()):
+            raise ValueError(
+                "An invalid 'key_types' node was encountered, please report the "
+                "issue here: https://github.com/skops-dev/skops/issues"
+            )
+        return children
     if (
         (node.module_name, node.class_name) == ("builtins", "tuple")
         and set(node.children) == {"args"}
@@ -280,8 +294,7 @@ def walk_tree(
         The current node to visit. Children are visited recursively.
 
     node_name: str (default="root")
-        The key to the current node. If "key_types" is encountered, it is
-        skipped.
+        The key to the current node.
 
     level: int (default=0)
         The current level of nesting.
@@ -300,18 +313,6 @@ def walk_tree(
         A dataclass containing the aforementioned information.
 
     """
-    # key_types is not helpful, as it is artificially added by skops to
-    # circumvent the fact that json only allows keys to be strings, in files up
-    # to protocol 2. It is not useful to the user and adds a lot of noise, thus
-    # skip key_types.
-    if node_name == "key_types":
-        if isinstance(node, _ListNodeV2) and node.is_safe():
-            return
-        raise ValueError(
-            "An invalid 'key_types' node was encountered, please report the issue "
-            "here: https://github.com/skops-dev/skops/issues"
-        )
-
     if isinstance(node, dict):
         num_nodes = len(node)
         for i, (key, val) in enumerate(node.items(), start=1):

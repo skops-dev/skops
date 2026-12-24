@@ -321,6 +321,35 @@ def test_random_generator_missing_name_is_rejected():
         loads(broken)
 
 
+@pytest.mark.parametrize(
+    "change",
+    [{"call": "type"}, {"args": []}, {"state": None}],
+    ids=["call", "args", "state"],
+)
+def test_random_generator_name_not_read_from_other_dict_forms(change):
+    # The name is only read from a dict created empty and given its items, as
+    # skops writes it. Anything else is refused as if the name were missing.
+    data = dumps(np.random.default_rng(42))
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    bit_generator_state = schema["content"]["bit_generator"]
+    if "args" in change:
+        change = {"args": [bit_generator_state["dictitems"][0][1]]}
+    if "state" in change:
+        change = {"state": bit_generator_state["dictitems"][0][1]}
+    bit_generator_state.update(change)
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            else:
+                out.writestr(name, src.read(name))
+
+    with pytest.raises(ValueError, match="Could not find the bit generator name"):
+        get_untrusted_types(data=buffer.getvalue())
+
+
 def test_random_generator_construct_rejects_non_bit_generator():
     # Defense in depth: even if the smuggled name is explicitly trusted, the
     # node must refuse to instantiate anything that is not a real bit generator

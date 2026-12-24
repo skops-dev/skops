@@ -16,6 +16,7 @@ from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 import skops.io as sio
 from skops.io import get_untrusted_types
+from skops.io.tests._utils import dumps_v2
 
 
 def get_Tree_str(tree):
@@ -351,6 +352,35 @@ def test_visualize_circular_reference(capsys):
         "root: builtins.list",
         "├── content: json-type(1)",
         "└── content: builtins.list (circular reference)",
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected)
+
+
+def test_visualize_dict_entry_named_key_types(capsys):
+    # Only the key types skops adds to a dict in files up to protocol 2 are
+    # hidden, not an entry of the dict which is named the same.
+    sio.visualize(sio.dumps({"key_types": [1]}))
+
+    expected = [
+        "root: builtins.dict",
+        "└── key_types: builtins.list",
+        "    └── content: json-type(1)",
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected)
+
+
+def test_visualize_key_types_of_old_dict_are_hidden(capsys):
+    # Files up to protocol 2 hold the types of the keys of a dict next to its
+    # entries; they are not shown, but an entry named the same is.
+    sio.visualize(dumps_v2({1: "a", "key_types": [2]}))
+
+    expected = [
+        "root: builtins.dict",
+        '├── 1: json-type("a")',
+        "└── key_types: builtins.list",
+        "    └── content: json-type(2)",
     ]
     stdout, _ = capsys.readouterr()
     assert stdout.strip() == "\n".join(expected)
