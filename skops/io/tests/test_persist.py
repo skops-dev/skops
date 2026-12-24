@@ -2596,3 +2596,83 @@ def test_list_items_added_with_append():
     obj.append("a")
     loaded_obj = loads(dumps(obj), trusted=[AppendOnly])
     assert loaded_obj.items == [1, "a"]
+
+
+class CounterSubclass(Counter):
+    pass
+
+
+@pytest.mark.parametrize("cls", [Counter, CounterSubclass])
+def test_counter_keeps_its_attributes(cls):
+    # ``Counter`` reduces without its attributes, which pickle then loses; they
+    # are saved as for any other dict subclass.
+    obj = cls({"a": 2})
+    obj.label = "metadata"
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is cls
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"label": "metadata"}
+
+
+def _raise_type_error(self, protocol):
+    raise TypeError("not reducible")
+
+
+class TupleReduceRaises(tuple):
+    __reduce_ex__ = _raise_type_error
+
+
+class FrozensetReduceRaises(frozenset):
+    __reduce_ex__ = _raise_type_error
+
+
+class StrReduceRaises(str):
+    __reduce_ex__ = _raise_type_error
+
+
+class IntReduceRaises(int):
+    __reduce_ex__ = _raise_type_error
+
+
+class FloatReduceRaises(float):
+    __reduce_ex__ = _raise_type_error
+
+
+class ComplexReduceRaises(complex):
+    __reduce_ex__ = _raise_type_error
+
+
+class StrReducingToStr(str):
+    def __reduce__(self):
+        return str, (str(self),)
+
+    def __str__(self):
+        # not the value, which is read with ``str.__str__``
+        return "overridden"
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        TupleReduceRaises((1, [2])),
+        FrozensetReduceRaises({1, 2}),
+        StrReduceRaises("abc"),
+        IntReduceRaises(5),
+        FloatReduceRaises(1.5),
+        ComplexReduceRaises(1 + 2j),
+        StrReducingToStr("abc"),
+    ],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_immutable_subclass_without_usable_reduce_keeps_its_value(obj):
+    # When its reduce value cannot be used, the object is created with
+    # ``__new__``, which needs the value of the immutable built-in it derives
+    # from, and given its attributes. The value of a ``complex`` is not
+    # trusted by default.
+    obj.x = 1
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"x": 1}

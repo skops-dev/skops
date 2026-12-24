@@ -309,17 +309,44 @@ def _reduce(obj: Any) -> _Reduced | None:
     return None
 
 
+def _immutable_value(obj: Any) -> tuple[Any, ...]:
+    """The arguments of ``__new__`` which give an immutable built-in its value.
+
+    The value of e.g. a ``str`` subclass is fixed when it is created, so it has
+    to be passed to ``cls.__new__``. It is read with the methods of the
+    built-in type, which an override of e.g. ``__str__`` does not change.
+    Returns ``()`` for any other object.
+    """
+    if isinstance(obj, tuple):
+        return (list(tuple.__iter__(obj)),)
+    if isinstance(obj, frozenset):
+        return (list(frozenset.__iter__(obj)),)
+    if isinstance(obj, str):
+        return (str.__str__(obj),)
+    if isinstance(obj, bytes):
+        return (bytes(memoryview(obj)),)
+    if isinstance(obj, int):
+        return (int.__int__(obj),)
+    if isinstance(obj, float):
+        return (float.__float__(obj),)
+    if isinstance(obj, complex):
+        return (complex(complex.real.__get__(obj), complex.imag.__get__(obj)),)
+    return ()
+
+
 def _fallback_reduce(obj: Any) -> _Reduced:
     """How an object is saved when ``_reduce`` cannot use its reduce value.
 
-    It is created with ``__new__`` and given its ``__getstate__`` or
-    ``__dict__``, and a list or dict (subclass) also keeps its items, which
-    ``_reduce`` could not read when the reduce of the object raises.
+    It is created with ``__new__``, with the value of an immutable built-in
+    type it derives from, and given its ``__getstate__`` or ``__dict__``. A
+    list or dict (subclass) also keeps its items, which ``_reduce`` could not
+    read when the reduce of the object raises.
     """
     listitems = list(obj) if isinstance(obj, list) else None
     dictitems = list(obj.items()) if isinstance(obj, dict) else None
     return _Reduced(
         call="new",
+        args=_immutable_value(obj),
         state=_default_state(obj),
         listitems=listitems,
         dictitems=dictitems,
@@ -353,6 +380,11 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         # cannot be reduced at all. They are created with ``__new__`` and given
         # their ``__getstate__`` or ``__dict__``, as before protocol 3.
         reduced = _fallback_reduce(obj)
+    elif reduced.state is None and isinstance(obj, (dict, list)):
+        # Some containers, e.g. ``collections.Counter``, reduce without their
+        # attributes, which pickle then loses. Save them as their state, as
+        # for any other dict or list subclass.
+        reduced.state = _default_state(obj)
 
     res["call"] = reduced.call
     # Constructor arguments are needed before the object exists, so they
