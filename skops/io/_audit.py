@@ -133,6 +133,20 @@ class Node:
         multiple times.
     """
 
+    # The built-in types an instance of this node always constructs, whatever
+    # its ``__class__``. ``get_tree`` accepts such a node where one of these
+    # types is required, see ``accepts_type``.
+    builtin_types: tuple[type, ...] = ()
+
+    @classmethod
+    def accepts_type(cls, required: type, module_name: str, class_name: str) -> bool:
+        """Whether a node of this class with the given type gives a ``required``.
+
+        ``get_tree`` calls this when a node requires a child of a built-in type,
+        e.g. a dict of keyword arguments, see its ``allowed_types``.
+        """
+        return required in cls.builtin_types
+
     def __init__(
         self,
         state: dict[str, Any],
@@ -173,11 +187,11 @@ class Node:
 
         A node is reached again while its own ``_construct`` runs when the saved
         object contained a reference to itself, directly or through its
-        children. ``ObjectNode``, ``DictNode``, ``DefaultDictNode``, ``ListNode``
-        and ``SetNode`` support this by storing the instance in ``_constructed`` before
-        constructing the children, so the second call returns the partially
-        constructed instance, like pickle does. Any other node raises instead
-        of recursing until the interpreter gives up.
+        children. ``ObjectNode`` supports this by storing the instance in
+        ``_constructed`` once it is created and before its items and state are
+        constructed, so the second call returns the partially constructed
+        instance, like pickle does. Any other node raises instead of recursing
+        until the interpreter gives up.
         """
         if self._constructed is not UNINITIALIZED:
             return self._constructed
@@ -267,7 +281,7 @@ class Node:
                     continue
 
                 # Get the safety set based on the type of the child. In most cases
-                # other than ListNode and DictNode, children are all of type Node.
+                # other than ObjectNode, children are all of type Node.
                 if isinstance(child, list):
                     # iterate through the list
                     for value in child:
@@ -338,15 +352,30 @@ NODE_TYPE_MAPPING[("CachedNode", PROTOCOL)] = CachedNode
 
 
 def _check_node_type(
-    node_cls: type[Node], allowed_types: tuple[type[Node], ...] | None
+    node_cls: type[Node],
+    allowed_types: tuple[type, ...] | None,
+    module_name: str,
+    class_name: str,
 ) -> None:
-    """Raise ``ValueError`` if ``node_cls`` is not one of ``allowed_types``."""
-    if allowed_types is None or issubclass(node_cls, allowed_types):
+    """Raise ``ValueError`` if the node is not one of ``allowed_types``.
+
+    An entry of ``allowed_types`` is either a ``Node`` subclass, which the
+    node's class has to derive from, or a built-in type such as ``dict``, which
+    the node has to construct, see ``Node.accepts_type``.
+    """
+    if allowed_types is None:
         return
+    for allowed in allowed_types:
+        if issubclass(allowed, Node):
+            if issubclass(node_cls, allowed):
+                return
+        elif node_cls.accepts_type(allowed, module_name, class_name):
+            return
     expected = " or ".join(cls.__name__ for cls in allowed_types)
     raise ValueError(
-        f"Expected a node of type {expected}, got {node_cls.__name__}. This is "
-        "probably due to a corrupted or a malicious file."
+        f"Expected a node of type {expected}, got {node_cls.__name__} of type "
+        f"{module_name}.{class_name}. This is probably due to a corrupted or a "
+        "malicious file."
     )
 
 
@@ -355,7 +384,7 @@ def get_tree(
     load_context: LoadContext,
     trusted: TrustedTypes | None,
     *,
-    allowed_types: tuple[type[Node], ...] | None = None,
+    allowed_types: tuple[type, ...] | None = None,
 ) -> Node:
     """Get the tree of nodes.
 
@@ -380,12 +409,13 @@ def get_tree(
         objects of types listed in ``trusted`` in the dumped file. Types can be
         given by their fully qualified name or as the type itself.
 
-    allowed_types : tuple of Node subclasses, default=None
-        If given, the returned node has to be an instance of one of these
-        classes, and a ``ValueError`` is raised otherwise. A node passes this
+    allowed_types : tuple of Node subclasses or built-in types, default=None
+        If given, the returned node has to be an instance of one of the
+        ``Node`` subclasses, or construct one of the built-in types, e.g. a
+        ``dict``, and a ``ValueError`` is raised otherwise. A node passes this
         for the children whose kind its ``_construct`` relies on, e.g. a
-        ``PartialNode`` requires its keyword arguments to be a ``DictNode``,
-        so that a crafted file cannot put an arbitrary node in that place.
+        ``RandomStateNode`` requires its state to be a dict, so that a crafted
+        file cannot put an arbitrary node in that place.
         The loader named in ``state`` is checked before its node is built, so
         nothing in a rejected subtree is read, and a node handed back from the
         memo through its ``__id__`` is checked as well.
@@ -403,7 +433,12 @@ def get_tree(
         # it'll be called more than once. But that's not an issue since the
         # node's ``construct`` method caches the instance.
         loaded_tree = load_context.get_object(saved_id)
-        _check_node_type(type(loaded_tree), allowed_types)
+        _check_node_type(
+            type(loaded_tree),
+            allowed_types,
+            loaded_tree.module_name,
+            loaded_tree.class_name,
+        )
         # Within one dump an __id__ belongs to a single object, so a second
         # state with the same __id__ is either that object saved again or a
         # reference back to it, and both name the same type. Two different
@@ -447,5 +482,5 @@ def get_tree(
 
     # Check the loader before building its node, so that nothing in a rejected
     # subtree is read or parsed.
-    _check_node_type(node_cls, allowed_types)
+    _check_node_type(node_cls, allowed_types, state["__module__"], state["__class__"])
     return node_cls(state, load_context, trusted=trusted)

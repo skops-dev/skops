@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copyreg
 import io
 import json
 import operator
@@ -7,6 +8,7 @@ import pickle
 import uuid
 import zoneinfo
 from collections import defaultdict
+from dataclasses import dataclass, field
 from functools import partial
 from reprlib import Repr
 from types import FunctionType, MethodType
@@ -40,52 +42,12 @@ arepr = Repr()
 arepr.maxstring = 24
 
 
-def _get_attrs_state(obj: Any, save_context: SaveContext) -> dict[str, Any] | None:
-    """Return the state of the instance attributes of a container, if any.
-
-    A plain dict, list or set has no instance attributes. An instance of a
-    subclass has a ``__dict__``, unless the class defines ``__slots__``, and
-    its attributes are read the way ``object_get_state`` reads them: through
-    ``__getstate__`` when the object has one, and from ``__dict__`` otherwise.
-    Every object has a ``__getstate__`` since Python 3.11, and the default one
-    returns ``None`` when there is nothing to save. A class which defines its
-    own decides what is worth saving, an empty dict included, and gets it back
-    through ``__setstate__``, as with pickle. ``None`` is returned when there
-    is nothing to save, so that the state of an object without attributes is
-    the same on every Python version.
-    """
-    if hasattr(obj, "__getstate__"):
-        attrs = obj.__getstate__()
-    else:
-        # Python < 3.11, where only a custom ``__getstate__`` exists: an empty
-        # ``__dict__`` is what the default ``__getstate__`` reports as ``None``.
-        attrs = getattr(obj, "__dict__", None) or None
-    if attrs is None:
-        return None
-    return get_state(attrs, save_context)
-
-
-def _get_attrs_tree(
-    state: dict[str, Any], load_context: LoadContext, trusted: TrustedTypes | None
-) -> Node | None:
-    """Return the node of the ``attrs`` entry of ``state``, if there is one.
-
-    The entry is written by ``_get_attrs_state``, for instances which have
-    attributes.
-    """
-    attrs = state.get("attrs")
-    if attrs is None:
-        return None
-    return get_tree(attrs, load_context, trusted=trusted)
-
-
 def _set_attrs(instance: Any, attrs: Node | None) -> None:
     """Give ``instance`` its attributes back from the node of their state.
 
-    ``ObjectNode``, ``DictNode``, ``ListNode`` and ``SetNode`` create the
-    instance with ``__new__`` and then restore its attributes the way pickle
-    does: through ``__setstate__`` when the instance has one, and otherwise
-    by updating its ``__dict__``. The default ``__getstate__`` of an object
+    ``ObjectNode`` creates the instance and then restores its state the way
+    pickle does: through ``__setstate__`` when the instance has one, and
+    otherwise by updating its ``__dict__``. The default ``__getstate__`` of an object
     whose class defines ``__slots__`` returns a ``(dict_state, slots_state)``
     tuple instead of a dict, and the slot values are set one by one.
     """
@@ -105,358 +67,6 @@ def _set_attrs(instance: Any, attrs: Node | None) -> None:
     if slots_state:
         for name, value in slots_state.items():
             setattr(instance, name, value)
-
-
-def _json_key(key: Any) -> Any:
-    """Return the key under which ``json.dumps`` writes a dict key."""
-    if isinstance(key, str):
-        return key
-    if key is None or isinstance(key, (bool, int, float)):
-        # the same conversion as ``json.dumps``, e.g. True -> "true", 1 -> "1"
-        return json.dumps(key)
-    # ``json.dumps`` refuses any other key when the file is written
-    return key
-
-
-def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    res = {
-        "__class__": obj.__class__.__name__,
-        "__module__": get_module(type(obj)),
-        "__loader__": "DictNode",
-    }
-
-    key_types = []
-    content = {}
-    json_keys: dict[Any, Any] = {}
-    for key, value in obj.items():
-        if isinstance(value, property):
-            continue
-        # one key type per saved entry; ``DictNode`` pairs them up on load
-        key_types.append(type(key))
-        original_key = key
-        if np.isscalar(key) and hasattr(key, "item"):
-            # convert numpy value to python object
-            key = key.item()
-        # Keys are written as JSON strings, so e.g. 1 and "1", True and "true",
-        # or two NaN keys would be written as the same key, and only one of
-        # them read back, which ``DictNode`` refuses as a corrupted file.
-        json_key = _json_key(key)
-        if json_key in json_keys:
-            raise UnsupportedTypeException(
-                f"Cannot save a dict with the keys {json_keys[json_key]!r} and "
-                f"{original_key!r}, since both would be saved as the key "
-                f"{json_key!r}."
-            )
-        json_keys[json_key] = original_key
-        content[key] = get_state(value, save_context)
-    res["content"] = content
-    res["key_types"] = get_state(key_types, save_context)
-    attrs = _get_attrs_state(obj, save_context)
-    if attrs is not None:
-        res["attrs"] = attrs
-    return res
-
-
-def _check_dict_key_types(key_types: Node, n_entries: int) -> None:
-    """Check the key types of a dict while its file is read.
-
-    ``DictNode._construct`` pairs the key types with the entries through
-    ``zip`` and calls each key type on its key, so there has to be one
-    ``TypeNode`` per entry. Used by the ``DictNode`` of every protocol.
-    """
-    # A ``__id__`` can alias the key types to a list which is still being
-    # loaded, e.g. one that encloses the dict, and has no content yet.
-    content = getattr(key_types, "content", None)
-    if not isinstance(content, list):
-        raise ValueError(
-            "Expected a list of TypeNode as the key types of a dict, got a list "
-            "which is still being loaded. This is probably due to a corrupted or a "
-            "malicious file."
-        )
-    # The entries are the nodes ``get_tree`` handed back, so this also covers
-    # an entry aliased to another node through ``__id__``.
-    for key_type in content:
-        if not isinstance(key_type, TypeNode):
-            raise ValueError(
-                "Expected a list of TypeNode as the key types of a dict, got "
-                f"{type(key_type).__name__}. This is probably due to a corrupted "
-                "or a malicious file."
-            )
-    # ``zip`` would silently drop entries or types if their numbers differ.
-    if len(content) != n_entries:
-        raise ValueError(
-            "Expected one key type per entry of the dict, got "
-            f"{len(content)} key types for {n_entries} entries. This is probably "
-            "due to a corrupted or a malicious file."
-        )
-
-
-# The types of the keys ``dict_get_state`` can save: JSON only takes str, int,
-# float, bool and None keys, and numpy scalars are converted to those first.
-# ``np.str_`` and ``np.float64`` derive from ``str`` and ``float``.
-_DICT_KEY_TYPES = (str, int, float, np.bool_, np.number)
-
-
-def _construct_dict_key_types(key_types: Node) -> list[type]:
-    """Construct the key types of a dict and check them before any is called.
-
-    A ``TypeNode`` imports whatever it names, a function as well as a type,
-    since functions such as ``len`` are saved through it too, and several
-    types, such as ``tuple``, are trusted by default. A key type is called on
-    a key taken from the file, so a trusted function named there, e.g.
-    ``builtins.eval``, would be called on a string chosen by the file, and
-    ``tuple`` would turn a long key into a tuple of one string per character.
-    ``dict_get_state`` saves ``type(key)``, so a genuine file only holds the
-    types of keys it can save.
-    """
-    constructed = key_types.construct()
-    for k_type in constructed:
-        if not (isinstance(k_type, type) and issubclass(k_type, _DICT_KEY_TYPES)):
-            name = getattr(k_type, "__name__", type(k_type).__name__)
-            raise ValueError(
-                "Expected the type of a str, int, float or numpy scalar as the "
-                f"key type of a dict entry, got {name}. This is probably due to a "
-                "corrupted or a malicious file."
-            )
-    return constructed
-
-
-class DictNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        self.trusted = self._get_trusted(trusted, [dict, "collections.OrderedDict"])
-        self.key_types = get_tree(
-            state["key_types"], load_context, trusted=trusted, allowed_types=(ListNode,)
-        )
-        _check_dict_key_types(self.key_types, len(state["content"]))
-        self.content = {
-            key: get_tree(value, load_context, trusted=trusted)
-            for key, value in state["content"].items()
-        }
-        self.children = {"key_types": self.key_types, "content": self.content}
-        # the instance attributes of a subclass, see ``_get_attrs_state``
-        self.attrs = _get_attrs_tree(state, load_context, trusted)
-        if self.attrs is not None:
-            self.children["attrs"] = self.attrs
-
-    def _construct(self):
-        cls: type[object] = gettype(self.module_name, self.class_name)
-        # As pickle does, the instance is created with ``__new__`` instead of
-        # through its constructor, filled in place and then given its
-        # attributes back. It is stored before its items are constructed, so
-        # that items which refer back to it get the instance, see
-        # ``Node.construct``.
-        instance: Any = cls.__new__(cls)
-        self._constructed = instance
-        key_types = _construct_dict_key_types(self.key_types)
-        for k_type, (key, val) in zip(key_types, self.content.items()):
-            instance[k_type(key)] = val.construct()
-        _set_attrs(instance, self.attrs)
-        return instance
-
-
-def defaultdict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    res = {
-        "__class__": obj.__class__.__name__,
-        "__module__": get_module(type(obj)),
-        "__loader__": "DefaultDictNode",
-    }
-    content = {}
-    # explicitly pass a dict object instead of _DictWithDeprecatedKeys and
-    # later construct a _DictWithDeprecatedKeys object.
-    content["main"] = get_state(dict(obj), save_context)
-    content["default_factory"] = get_state(obj.default_factory, save_context)
-    res["content"] = content
-    attrs = _get_attrs_state(obj, save_context)
-    if attrs is not None:
-        res["attrs"] = attrs
-    return res
-
-
-class DefaultDictNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        self.trusted = self._get_trusted(trusted, ["collections.defaultdict"])
-        self.main = get_tree(
-            state["content"]["main"],
-            load_context,
-            trusted=trusted,
-            allowed_types=(DictNode,),
-        )
-        self.default_factory = get_tree(
-            state["content"]["default_factory"], load_context, trusted=trusted
-        )
-        self.children = {"main": self.main, "default_factory": self.default_factory}
-        # the instance attributes of a subclass, see ``_get_attrs_state``
-        self.attrs = _get_attrs_tree(state, load_context, trusted)
-        if self.attrs is not None:
-            self.children["attrs"] = self.attrs
-
-    def _construct(self):
-        cls: type[object] = gettype(self.module_name, self.class_name)
-        # Like ``DictNode``: the instance is created with ``__new__``, stored,
-        # given its default factory, filled in place and then given its
-        # attributes back. Pickle builds a defaultdict through its constructor
-        # with the default factory instead, which a subclass whose constructor
-        # takes other arguments does not accept.
-        instance: Any = cls.__new__(cls)
-        self._constructed = instance
-        instance.default_factory = self.default_factory.construct()
-        for key, value in self.main.construct().items():
-            instance[key] = value
-        _set_attrs(instance, self.attrs)
-        return instance
-
-
-def list_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    res = {
-        "__class__": obj.__class__.__name__,
-        "__module__": get_module(type(obj)),
-        "__loader__": "ListNode",
-    }
-    content = [get_state(value, save_context) for value in obj]
-
-    res["content"] = content
-    attrs = _get_attrs_state(obj, save_context)
-    if attrs is not None:
-        res["attrs"] = attrs
-    return res
-
-
-class ListNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        self.trusted = self._get_trusted(trusted, [list])
-        self.content = [
-            get_tree(value, load_context, trusted=trusted) for value in state["content"]
-        ]
-        self.children = {"content": self.content}
-        # the instance attributes of a subclass, see ``_get_attrs_state``
-        self.attrs = _get_attrs_tree(state, load_context, trusted)
-        if self.attrs is not None:
-            self.children["attrs"] = self.attrs
-
-    def _construct(self):
-        cls: type[object] = gettype(self.module_name, self.class_name)
-        # As pickle does, the instance is created with ``__new__`` instead of
-        # through its constructor, filled in place and then given its
-        # attributes back. It is stored before its items are constructed, so
-        # that items which refer back to it get the instance, see
-        # ``Node.construct``.
-        instance: Any = cls.__new__(cls)
-        self._constructed = instance
-        instance.extend([item.construct() for item in self.content])
-        _set_attrs(instance, self.attrs)
-        return instance
-
-
-def set_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    res = {
-        "__class__": obj.__class__.__name__,
-        "__module__": get_module(type(obj)),
-        "__loader__": "SetNode",
-    }
-    content = [get_state(value, save_context) for value in obj]
-    res["content"] = content
-    attrs = _get_attrs_state(obj, save_context)
-    if attrs is not None:
-        res["attrs"] = attrs
-    return res
-
-
-class SetNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        self.trusted = self._get_trusted(trusted, [set])
-        self.content = [
-            get_tree(value, load_context, trusted=trusted) for value in state["content"]
-        ]
-        self.children = {"content": self.content}
-        # the instance attributes of a subclass, see ``_get_attrs_state``
-        self.attrs = _get_attrs_tree(state, load_context, trusted)
-        if self.attrs is not None:
-            self.children["attrs"] = self.attrs
-
-    def _construct(self):
-        cls: type[object] = gettype(self.module_name, self.class_name)
-        # Like ``ListNode``: the instance is created with ``__new__``, stored,
-        # filled in place and then given its attributes back. Pickle builds a
-        # set subclass through its constructor instead, which would leave no
-        # instance to hand out to items which refer back to it. The items are
-        # added with the built-in ``set.update``, as the constructor would, so
-        # that an overridden ``update`` does not run on a bare instance.
-        instance: Any = cls.__new__(cls)
-        self._constructed = instance
-        set.update(instance, [item.construct() for item in self.content])
-        _set_attrs(instance, self.attrs)
-        return instance
-
-
-def tuple_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    res = {
-        "__class__": obj.__class__.__name__,
-        "__module__": get_module(type(obj)),
-        "__loader__": "TupleNode",
-    }
-    content = tuple(get_state(value, save_context) for value in obj)
-    res["content"] = content
-    return res
-
-
-class TupleNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        self.trusted = self._get_trusted(trusted, [tuple])
-        self.content = [
-            get_tree(value, load_context, trusted=trusted) for value in state["content"]
-        ]
-        self.children = {"content": self.content}
-
-    def _construct(self):
-        # Returns a tuple or a namedtuple instance.
-
-        cls = gettype(self.module_name, self.class_name)
-        content = tuple(value.construct() for value in self.content)
-
-        if self.isnamedtuple(cls):
-            return cls(*content)
-        return content
-
-    def isnamedtuple(self, t) -> bool:
-        # This is needed since namedtuples need to have the args when
-        # initialized.
-        b = t.__bases__
-        if len(b) != 1 or b[0] is not tuple:
-            return False
-        f = getattr(t, "_fields", None)
-        if not isinstance(f, tuple):
-            return False
-        return all(isinstance(n, str) for n in f)
 
 
 def function_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -496,67 +106,6 @@ class FunctionNode(Node):
         return {fn_name}
 
 
-def partial_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    _, _, (func, args, kwds, namespace) = obj.__reduce__()
-    res = {
-        "__class__": "partial",  # don't allow any subclass
-        "__module__": get_module(type(obj)),
-        "__loader__": "PartialNode",
-        "content": {
-            "func": get_state(func, save_context),
-            "args": get_state(args, save_context),
-            "kwds": get_state(kwds, save_context),
-            "namespace": get_state(namespace, save_context),
-        },
-    }
-    return res
-
-
-class PartialNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        # TODO: should we trust anything?
-        self.trusted = self._get_trusted(trusted, [])
-        content = state["content"]
-        self.func = get_tree(content["func"], load_context, trusted=trusted)
-        self.args = get_tree(
-            content["args"], load_context, trusted=trusted, allowed_types=(TupleNode,)
-        )
-        self.kwds = get_tree(
-            content["kwds"], load_context, trusted=trusted, allowed_types=(DictNode,)
-        )
-        # the ``__dict__`` of the partial object, or None if it had none
-        self.namespace = get_tree(
-            content["namespace"],
-            load_context,
-            trusted=trusted,
-            allowed_types=(DictNode, JsonNode),
-        )
-        self.children = {
-            "func": self.func,
-            "args": self.args,
-            "kwds": self.kwds,
-            "namespace": self.namespace,
-        }
-
-    def _construct(self):
-        func = self.func.construct()
-        args = self.args.construct()
-        kwds = self.kwds.construct()
-        namespace = self.namespace.construct()
-        instance = partial(func, *args, **kwds)  # always use partial, not a subclass
-        # ``namespace`` is the ``__dict__`` of the original partial object, or
-        # None if it had none; this is what ``partial.__setstate__`` restores.
-        if namespace:
-            instance.__dict__.update(namespace)
-        return instance
-
-
 def type_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     # To serialize a type, we first need to set the metadata to tell that it's
     # a type, then store the type's info itself in the content field.
@@ -589,160 +138,282 @@ class TypeNode(Node):
         return _import_obj(self.module_name, self.class_name)
 
 
-def slice_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    res = {
-        "__class__": obj.__class__.__name__,
-        "__module__": get_module(type(obj)),
-        "__loader__": "SliceNode",
-        "content": {
-            "start": obj.start,
-            "stop": obj.stop,
-            "step": obj.step,
-        },
-    }
-    return res
+def _check_reduce_class(cls: Any, name: str) -> None:
+    """Check what ``ObjectNode`` calls or creates with ``__new__``.
+
+    It does so with arguments from the file, so it has to be what
+    ``object_get_state`` stores: a class, and not a NumPy array or scalar type,
+    which are saved through ``ndarray_get_state``.
+    """
+    # Anything else, e.g. a function, must not be called with arguments from
+    # the file. ``isinstance`` is not used since it takes ``list[int]`` for a
+    # class before Python 3.11.
+    if not issubclass(type(cls), type):
+        raise ValueError(
+            f"Expected a class, got {name}. This is probably due to a corrupted or"
+            " a malicious file."
+        )
+    # A trusted ``numpy.memmap`` would e.g. create or truncate a file named in
+    # the file.
+    if issubclass(cls, (np.ndarray, np.generic)):
+        raise ValueError(
+            f"Expected a class other than a NumPy array or scalar type, got {name}."
+            " This is probably due to a corrupted or a malicious file."
+        )
 
 
-class SliceNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        self.trusted = self._get_trusted(trusted, [slice])
-        self.start = state["content"]["start"]
-        self.stop = state["content"]["stop"]
-        self.step = state["content"]["step"]
-        self.children = {"start": self.start, "stop": self.stop, "step": self.step}
+# The types which ``JsonNode`` saves exactly. Anything else that ``json.dumps``
+# accepts, e.g. a tuple, a dict with int keys or an int subclass, would load as
+# another type or with other keys.
+_JSON_TYPES = (str, int, float, bool, type(None))
 
-    def _construct(self):
-        return slice(self.start, self.stop, self.step)
 
-    def get_unsafe_set(self):
-        return set()
+@dataclass
+class _Reduced:
+    """An object as pickle's reduce protocol describes it, see ``_reduce``.
+
+    The object is ``cls(*args, **kwargs)`` if ``call`` is ``"type"``, and
+    ``cls.__new__(cls, *args, **kwargs)`` if it is ``"new"``, where ``cls`` is
+    the type of the object. ``listitems`` are then added to it, ``dictitems``
+    set on it, and ``state`` given to it, in this order, as pickle does.
+    """
+
+    call: str
+    args: tuple[Any, ...] = ()
+    kwargs: dict[str, Any] = field(default_factory=dict)
+    state: Any = None
+    listitems: list[Any] | None = None
+    dictitems: list[tuple[Any, Any]] | None = None
+
+
+def _default_state(obj: Any) -> Any:
+    """The state pickle saves for ``obj`` by default, or ``None`` if empty."""
+    if hasattr(obj, "__getstate__"):
+        return obj.__getstate__()
+    # Python < 3.11, where only a custom ``__getstate__`` exists
+    return getattr(obj, "__dict__", None) or None
+
+
+def _reduce_override(obj: Any) -> _Reduced | None:
+    """The few types whose own reduce value does not fit ``ObjectNode``.
+
+    Returns ``None`` for every other object.
+    """
+    cls = type(obj)
+    if cls is tuple:
+        # ``tuple.__reduce_ex__`` gives the tuple itself as the argument of
+        # ``tuple.__new__``; pickle has an opcode of its own for tuples.
+        return _Reduced(call="type", args=(list(obj),))
+    if isinstance(obj, set):
+        # A set (subclass) reduces to a call of its class with its items, which
+        # a subclass whose constructor takes other arguments does not accept.
+        # Like a list or a dict, it is created with ``__new__`` and filled in
+        # place instead, which also lets an item refer back to it.
+        return _Reduced(call="new", state=_default_state(obj), listitems=list(obj))
+    if isinstance(obj, defaultdict):
+        # ``defaultdict.__reduce__`` leaves out the attributes of a subclass,
+        # which pickle then loses; save them as its state.
+        return _Reduced(
+            call="type",
+            args=(obj.default_factory,),
+            state=_default_state(obj),
+            dictitems=list(obj.items()),
+        )
+    if cls is operator.methodcaller:
+        # With keyword arguments, ``methodcaller`` reduces to a call of
+        # ``partial(methodcaller, name, **kwargs)``, not of its class.
+        constructor, args = obj.__reduce__()
+        kwargs: dict[str, Any] = {}
+        if isinstance(constructor, partial):
+            args = constructor.args + args
+            kwargs = dict(constructor.keywords)
+        return _Reduced(call="type", args=args, kwargs=kwargs)
+    if cls is zoneinfo.ZoneInfo:
+        # ``ZoneInfo`` reduces to ``ZoneInfo._unpickle(key, from_cache)``;
+        # calling the class with the key is what ``_unpickle`` does. The
+        # ``from_cache`` flag only controls whether the object is the
+        # process-wide cached instance for its key, and a loaded object always
+        # is.
+        try:
+            obj.__reduce__()
+        except pickle.PicklingError as err:
+            # Objects created with ``ZoneInfo.from_file`` hold data that did
+            # not come from a key, so they cannot be loaded from one. Pickle
+            # refuses them for the same reason.
+            raise UnsupportedTypeException(
+                "ZoneInfo objects created with ZoneInfo.from_file are not supported,"
+                " since their time zone data cannot be loaded from a key; create the"
+                " object with ZoneInfo(key) instead."
+            ) from err
+        return _Reduced(call="type", args=(obj.key,))
+    return None
+
+
+# What ``object.__reduce_ex__`` returns as the callable to create an object with
+# ``cls.__new__``; the names are not in the stubs of ``copyreg``.
+_NEWOBJ = copyreg.__newobj__  # pyrefly: ignore[missing-attribute]
+_NEWOBJ_EX = copyreg.__newobj_ex__  # pyrefly: ignore[missing-attribute]
+
+
+def _reduce(obj: Any) -> _Reduced | None:
+    """Return how pickle's reduce protocol rebuilds ``obj``, if it is safe.
+
+    Only the forms which create the object from its own class are accepted:
+    ``(cls, args, ...)``, a call of the class, and ``copyreg.__newobj__`` or
+    ``copyreg.__newobj_ex__`` with the class, i.e. ``cls.__new__(cls, ...)``,
+    each followed by the optional state, list items and dict items. Any other
+    callable, e.g. a function such as ``eval``, could do anything when loaded,
+    and a state setter is such a callable, so ``None`` is returned for those.
+    """
+    override = _reduce_override(obj)
+    if override is not None:
+        return override
+
+    cls = type(obj)
+    try:
+        rv = obj.__reduce_ex__(4)
+    except Exception:
+        # E.g. Cython extension types with a ``__cinit__`` and no reduce, such
+        # as ``pandas._libs.internals.BlockValuesRefs``.
+        return None
+    if not isinstance(rv, tuple) or not 2 <= len(rv) <= 6:
+        # a string means the object is saved by reference to a global name
+        return None
+    func, args, state, listitems, dictitems, setter = rv + (None,) * (6 - len(rv))
+    if setter is not None or not isinstance(args, tuple):
+        return None
+    if listitems is not None:
+        listitems = list(listitems)
+    if dictitems is not None:
+        dictitems = list(dictitems)
+
+    if func is cls:
+        return _Reduced("type", args, {}, state, listitems, dictitems)
+    if func is _NEWOBJ and args[:1] == (cls,):
+        return _Reduced("new", args[1:], {}, state, listitems, dictitems)
+    if (
+        func is _NEWOBJ_EX
+        and len(args) == 3
+        and args[0] is cls
+        and isinstance(args[1], tuple)
+        and isinstance(args[2], dict)
+    ):
+        return _Reduced("new", args[1], args[2], state, listitems, dictitems)
+    if listitems is not None or dictitems is not None:
+        # ``object_get_state`` would save the ``__getstate__`` of the object
+        # instead, which does not hold its items, and they would be lost.
+        raise UnsupportedTypeException(
+            f"Objects of type {cls.__name__} are not supported, since they reduce"
+            f" to a call of {func!r} with items."
+        )
+    return None
 
 
 def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    # This method is for objects which can either be persisted with json, or
-    # the ones for which we can get/set attributes through
-    # __getstate__/__setstate__ or reading/writing to __dict__.
-
-    # We first check if the object can be serialized using json.
-    try:
-        # if we can simply use json, then we're done.
-        obj_str = json.dumps(obj)
+    # This is the state of every object which has no ``get_state`` function of
+    # its own: the built-in containers, the objects of the standard library,
+    # scikit-learn estimators, and objects of other libraries. JSON values are
+    # saved as such, and everything else the way pickle's reduce protocol
+    # describes it, see ``_reduce`` and ``ObjectNode``.
+    if type(obj) in _JSON_TYPES:
         return {
             "__class__": "str",
             "__module__": "builtins",
             "__loader__": "JsonNode",
-            "content": obj_str,
+            "content": json.dumps(obj),
             "is_json": True,
         }
-    except Exception:
-        pass
 
-    # Then we check if the output of __reduce__ is of the form
-    # (constructor, (constructor_args,)), optionally followed by ``None``
-    # entries for the state, list items, dict items and state setter of the
-    # pickle protocol, i.e. the constructor call alone restores the object.
-    # ``datetime.timezone`` for instance returns ``(timezone, (offset,), None)``.
-    # If the constructor is the same as the object's type, then we consider it
-    # safe to call it with the specified arguments.
-    #
-    # The call is only a probe for that shape. Objects that cannot be pickled
-    # raise from ``__reduce__``, e.g. Cython extension types with a
-    # ``__cinit__`` such as ``pandas._libs.internals.BlockValuesRefs``, and for
-    # those we fall through to the ``__getstate__``/``__dict__`` path below, as
-    # we did before this probe existed.
-    try:
-        reduce_output = obj.__reduce__()
-    except Exception:
-        reduce_output = ()
-    if (
-        len(reduce_output) >= 2
-        and reduce_output[0] is type(obj)
-        and all(item is None for item in reduce_output[2:])
-    ):
-        return {
-            "__class__": type(obj).__name__,
-            "__module__": get_module(type(obj)),
-            "__loader__": "ConstructorFromReduceNode",
-            "content": get_state(reduce_output[1], save_context),
-        }
-
-    # Otherwise we recover the object from the __dict__ or __getstate__
-    res = {
-        "__class__": obj.__class__.__name__,
+    res: dict[str, Any] = {
+        "__class__": type(obj).__name__,
         "__module__": get_module(type(obj)),
         "__loader__": "ObjectNode",
     }
+    reduced = _reduce(obj)
+    if reduced is None:
+        # Some objects reduce to a call of something other than their class,
+        # e.g. scikit-learn's Cython types to a module level helper, and some
+        # cannot be reduced at all. They are created with ``__new__`` and given
+        # their ``__getstate__`` or ``__dict__``, as before protocol 3.
+        reduced = _Reduced(call="new", state=_default_state(obj))
 
-    # __getstate__ takes priority over __dict__, and if non exist, we only save
-    # the type of the object, and loading would mean instantiating the object.
-    if hasattr(obj, "__getstate__"):
-        attrs = obj.__getstate__()
-    elif hasattr(obj, "__dict__"):
-        attrs = obj.__dict__
-    else:
-        return res
-
-    content = get_state(attrs, save_context)
-    # it's sufficient to store the "content" because we know that this dict can
-    # only have str type keys
-    res["content"] = content
+    res["call"] = reduced.call
+    # Constructor arguments are needed before the object exists, so they
+    # cannot refer back to it, see ``Node.construct``.
+    __id__ = id(obj)
+    if reduced.args:
+        res["args"] = [get_state(arg, save_context) for arg in reduced.args]
+    if reduced.kwargs:
+        res["kwargs"] = {
+            key: get_state(value, save_context) for key, value in reduced.kwargs.items()
+        }
+    if save_context.in_progress.get(__id__):
+        raise UnsupportedTypeException(
+            f"Objects of type {type(obj).__name__} which contain a reference to"
+            " themselves in their constructor arguments are not supported yet."
+        )
+    if reduced.listitems is not None:
+        res["listitems"] = [get_state(item, save_context) for item in reduced.listitems]
+    if reduced.dictitems is not None:
+        res["dictitems"] = [
+            [get_state(key, save_context), get_state(value, save_context)]
+            for key, value in reduced.dictitems
+        ]
+    if reduced.state is not None:
+        res["state"] = get_state(reduced.state, save_context)
     return res
 
 
-def zoneinfo_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    # ``ZoneInfo.__reduce__`` returns ``(ZoneInfo._unpickle, (key, from_cache))``,
-    # i.e. a classmethod rather than the type, which ``object_get_state`` does
-    # not accept as a constructor. Calling the type with the key is what
-    # ``_unpickle`` does, so the object can be persisted as a plain constructor
-    # call and loaded with ``ConstructorFromReduceNode``. The ``from_cache``
-    # flag is deliberately not preserved: it only controls whether the object
-    # is the process-wide cached instance for its key, and a loaded object
-    # always is.
-    try:
-        obj.__reduce__()
-    except pickle.PicklingError as err:
-        # Objects created with ``ZoneInfo.from_file`` hold data that did not
-        # come from a key, so they cannot be loaded from one. Pickle refuses
-        # them for the same reason, and so do we, instead of writing a file
-        # that fails to load or loads different time zone data.
-        raise UnsupportedTypeException(
-            "ZoneInfo objects created with ZoneInfo.from_file are not supported,"
-            " since their time zone data cannot be loaded from a key; create the"
-            " object with ZoneInfo(key) instead."
-        ) from err
-    return {
-        "__class__": type(obj).__name__,
-        "__module__": get_module(type(obj)),
-        "__loader__": "ConstructorFromReduceNode",
-        "content": get_state((obj.key,), save_context),
-    }
+# The types ``ObjectNode`` trusts by default. Trusting a type lets a file call
+# it, or its ``__new__``, with arguments from the file, and add items to it.
+OBJECT_TRUSTED_TYPES: list[str | type] = [
+    dict,
+    list,
+    set,
+    tuple,
+    slice,
+    "collections.OrderedDict",
+    "collections.defaultdict",
+]
+# The types ``ObjectNode`` trusts by default only when the file creates them
+# with ``__new__`` and no arguments, and then gives them their state; this is
+# how scikit-learn estimators are saved, and all a file could ever do with them
+# before protocol 3. Creating them any other way needs them to be trusted
+# explicitly.
+OBJECT_TRUSTED_NEW_TYPES: list[str] = (
+    SKLEARN_ESTIMATOR_TYPE_NAMES + SKLEARN_INTERNAL_TYPE_NAMES
+)
 
 
-class ConstructorFromReduceNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        # ``__reduce__`` gives the constructor arguments as a tuple
-        self.content = get_tree(
-            state["content"], load_context, trusted=trusted, allowed_types=(TupleNode,)
+def _get_tree_list(
+    states: Any, load_context: LoadContext, trusted: TrustedTypes | None, name: str
+) -> list[Node]:
+    if not isinstance(states, list):
+        raise ValueError(
+            f"Expected a list as the {name} of an object, got {type(states).__name__}."
+            " This is probably due to a corrupted or a malicious file."
         )
-        self.children = {"content": self.content}
-
-    def _construct(self):
-        return gettype(self.module_name, self.class_name)(*self.content.construct())
+    return [get_tree(state, load_context, trusted=trusted) for state in states]
 
 
 class ObjectNode(Node):
+    """An object rebuilt the way pickle's reduce protocol describes it.
+
+    The state is written by ``object_get_state``, with these entries:
+
+    - ``call``: ``"type"`` to call the class with ``args`` and ``kwargs``, and
+      ``"new"`` to call its ``__new__`` with them instead.
+    - ``args`` and ``kwargs``, optional: the arguments of that call.
+    - ``listitems``, optional: items added to the object with ``extend``, or
+      ``append`` if it has no ``extend``; a set gets them with ``set.update``.
+    - ``dictitems``, optional: ``[key, value]`` pairs set on the object.
+    - ``state``, optional: given to ``__setstate__``, or else to ``__dict__``
+      and the slots of the object, see ``_set_attrs``.
+
+    The object is stored as soon as it is created, so that its items and state
+    can refer back to it.
+    """
+
     def __init__(
         self,
         state: dict[str, Any],
@@ -750,31 +421,113 @@ class ObjectNode(Node):
         trusted: TrustedTypes | None = None,
     ) -> None:
         super().__init__(state, load_context, trusted)
+        self.trusted = self._get_trusted(trusted, OBJECT_TRUSTED_TYPES)
+        self.call = state["call"]
+        if self.call not in ("type", "new"):
+            raise ValueError(
+                f"Expected 'type' or 'new' as the call of an object, got {self.call!r}."
+                " This is probably due to a corrupted or a malicious file."
+            )
+        self.args = _get_tree_list(
+            state.get("args", []), load_context, trusted, "arguments"
+        )
+        kwargs = state.get("kwargs", {})
+        if not isinstance(kwargs, dict):
+            raise ValueError(
+                "Expected a dict as the keyword arguments of an object, got "
+                f"{type(kwargs).__name__}. This is probably due to a corrupted or a "
+                "malicious file."
+            )
+        self.kwargs = {
+            key: get_tree(value, load_context, trusted=trusted)
+            for key, value in kwargs.items()
+        }
+        self.listitems = _get_tree_list(
+            state.get("listitems", []), load_context, trusted, "list items"
+        )
+        dictitems = state.get("dictitems", [])
+        if not isinstance(dictitems, list) or not all(
+            isinstance(pair, list) and len(pair) == 2 for pair in dictitems
+        ):
+            raise ValueError(
+                "Expected a list of [key, value] pairs as the dict items of an "
+                "object. This is probably due to a corrupted or a malicious file."
+            )
+        self.dictitems = [
+            (
+                get_tree(key, load_context, trusted=trusted),
+                get_tree(value, load_context, trusted=trusted),
+            )
+            for key, value in dictitems
+        ]
+        self.state: Node | None = None
+        if "state" in state:
+            self.state = get_tree(state["state"], load_context, trusted=trusted)
 
-        content = state.get("content")
-        self.attrs: Node | None = None
-        if content is not None:
-            self.attrs = get_tree(content, load_context, trusted=trusted)
+        self.children = {}
+        if self.args:
+            self.children["args"] = self.args
+        if self.kwargs:
+            self.children["kwargs"] = self.kwargs
+        if self.listitems:
+            self.children["listitems"] = self.listitems
+        if self.dictitems:
+            # keys and values alternate, so that both are audited and shown
+            self.children["dictitems"] = [
+                node for pair in self.dictitems for node in pair
+            ]
+        if self.state is not None:
+            self.children["state"] = self.state
 
-        self.children = {"attrs": self.attrs}
-        # TODO: what do we trust?
-        self.trusted = self._get_trusted(
-            trusted,
-            default=SKLEARN_ESTIMATOR_TYPE_NAMES + SKLEARN_INTERNAL_TYPE_NAMES,
+    @classmethod
+    def accepts_type(cls, required: type, module_name: str, class_name: str) -> bool:
+        # A node of a built-in type constructs exactly that type, see
+        # ``_construct``.
+        return (module_name, class_name) == (get_module(required), required.__name__)
+
+    def _is_new_with_state_only(self) -> bool:
+        return (
+            self.call == "new"
+            and not self.args
+            and not self.kwargs
+            and not self.listitems
+            and not self.dictitems
+        )
+
+    def is_self_safe(self) -> bool:
+        if super().is_self_safe():
+            return True
+        return self._is_new_with_state_only() and (
+            f"{self.module_name}.{self.class_name}" in OBJECT_TRUSTED_NEW_TYPES
         )
 
     def _construct(self):
-        cls: type[object] = gettype(self.module_name, self.class_name)
-
-        # Instead of simply constructing the instance, we use __new__, which
-        # bypasses the __init__, and then we set the attributes. This solves the
-        # issue of required init arguments. Note that the instance created here
-        # might not be valid until all its attributes have been set below.
-        instance = cls.__new__(cls)
-        # Make the instance available to attributes which refer back to it, see
-        # ``Node.construct``.
+        cls = gettype(self.module_name, self.class_name)
+        _check_reduce_class(cls, self.format())
+        args = [arg.construct() for arg in self.args]
+        kwargs = {key: value.construct() for key, value in self.kwargs.items()}
+        if self.call == "type":
+            instance = cls(*args, **kwargs)
+        else:
+            instance = cls.__new__(cls, *args, **kwargs)
+        # Make the instance available to items and state which refer back to
+        # it, see ``Node.construct``.
         self._constructed = instance
-        _set_attrs(instance, self.attrs)
+
+        if self.listitems:
+            items = [item.construct() for item in self.listitems]
+            if isinstance(instance, set):
+                # The built-in ``set.update``, as the constructor would, so that
+                # an overridden ``update`` does not run on a bare instance.
+                set.update(instance, items)
+            elif hasattr(instance, "extend"):
+                instance.extend(items)
+            else:
+                for item in items:
+                    instance.append(item)
+        for key, value in self.dictitems:
+            instance[key.construct()] = value.construct()
+        _set_attrs(instance, self.state)
         return instance
 
 
@@ -863,7 +616,9 @@ class JsonNode(Node):
         return set()
 
     def _construct(self):
-        return json.loads(self.content)
+        # ``json`` returns one shared object for every NaN; a new float each
+        # time, as for every other number, keeps two NaN dict keys apart.
+        return json.loads(self.content, parse_constant=float)
 
     def format(self) -> str:
         """Representation of the node's content.
@@ -934,103 +689,29 @@ class BytearrayNode(BytesNode):
         return f"bytearray({super().format()})"
 
 
-def operator_func_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    constructor, args = obj.__reduce__()
-    kwargs: dict[str, Any] = {}
-    if isinstance(constructor, partial):
-        # ``methodcaller`` with keyword arguments reduces to
-        # ``(partial(methodcaller, name, **kwargs), args)``, i.e. the method
-        # name and the keyword arguments live in the partial, not in ``args``.
-        args = constructor.args + args
-        kwargs = dict(constructor.keywords)
-        constructor = constructor.func
-    if constructor is not type(obj):  # pragma: no cover
-        raise UnsupportedTypeException(
-            f"Unsupported __reduce__ output for {obj.__class__.__name__}: "
-            f"{obj.__reduce__()!r}"
-        )
-    res = {
-        "__class__": obj.__class__.__name__,
-        "__module__": "operator",
-        "__loader__": "OperatorFuncNode",
-        "attrs": get_state(args, save_context),
-        "kwargs": get_state(kwargs, save_context),
-    }
-    return res
-
-
-class OperatorFuncNode(Node):
-    def __init__(
-        self,
-        state: dict[str, Any],
-        load_context: LoadContext,
-        trusted: TrustedTypes | None = None,
-    ) -> None:
-        super().__init__(state, load_context, trusted)
-        if self.module_name != "operator":
-            raise ValueError(
-                f"Expected module 'operator', got {self.module_name}. This is probably"
-                " due to a corrupted or a malicious file."
-            )
-        self.trusted = self._get_trusted(trusted, [])
-        self.attrs = get_tree(
-            state["attrs"], load_context, trusted=trusted, allowed_types=(TupleNode,)
-        )
-        # ``kwargs`` was added in protocol 3; older files are read by the node
-        # in ``skops/io/old/_general_v2.py``
-        self.kwargs = get_tree(
-            state["kwargs"], load_context, trusted=trusted, allowed_types=(DictNode,)
-        )
-        self.children = {"attrs": self.attrs, "kwargs": self.kwargs}
-
-    def _construct(self):
-        op = getattr(operator, self.class_name)
-        attrs = self.attrs.construct()
-        kwargs = self.kwargs.construct()
-        return op(*attrs, **kwargs)
-
-
 # <class 'builtin_function_or_method'>
 builtin_function_or_method = type(len)
 
 
 # tuples of type and function that gets the state of that type
 GET_STATE_DISPATCH_FUNCTIONS = [
-    (dict, dict_get_state),
-    (defaultdict, defaultdict_get_state),
-    (list, list_get_state),
-    (set, set_get_state),
-    (tuple, tuple_get_state),
     (bytes, bytes_get_state),
     (bytearray, bytearray_get_state),
-    (slice, slice_get_state),
     (FunctionType, function_get_state),
     (MethodType, method_get_state),
-    (partial, partial_get_state),
     (type, type_get_state),
     (builtin_function_or_method, type_get_state),
-    (operator.attrgetter, operator_func_get_state),
-    (operator.itemgetter, operator_func_get_state),
-    (operator.methodcaller, operator_func_get_state),
-    (zoneinfo.ZoneInfo, zoneinfo_get_state),
+    # pickle refuses it as well; its functions are not saved by reference
+    (property, unsupported_get_state),
     (object, object_get_state),
 ]
 
 NODE_TYPE_MAPPING = {
-    ("DictNode", PROTOCOL): DictNode,
-    ("DefaultDictNode", PROTOCOL): DefaultDictNode,
-    ("ListNode", PROTOCOL): ListNode,
-    ("SetNode", PROTOCOL): SetNode,
-    ("TupleNode", PROTOCOL): TupleNode,
     ("BytesNode", PROTOCOL): BytesNode,
     ("BytearrayNode", PROTOCOL): BytearrayNode,
-    ("SliceNode", PROTOCOL): SliceNode,
     ("FunctionNode", PROTOCOL): FunctionNode,
     ("MethodNode", PROTOCOL): MethodNode,
-    ("PartialNode", PROTOCOL): PartialNode,
     ("TypeNode", PROTOCOL): TypeNode,
-    ("ConstructorFromReduceNode", PROTOCOL): ConstructorFromReduceNode,
     ("ObjectNode", PROTOCOL): ObjectNode,
     ("JsonNode", PROTOCOL): JsonNode,
-    ("OperatorFuncNode", PROTOCOL): OperatorFuncNode,
 }

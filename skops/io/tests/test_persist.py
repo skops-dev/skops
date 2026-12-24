@@ -3,12 +3,14 @@ import inspect
 import io
 import json
 import operator
-import re
 import struct
 import sys
 import warnings
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
 from datetime import datetime, time, timedelta, timezone
+from decimal import Decimal
+from enum import IntEnum
+from fractions import Fraction
 from functools import partial, wraps
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -67,7 +69,7 @@ from sklearn.utils.fixes import parse_version, sp_version
 import skops
 from skops.io import dump, dumps, get_untrusted_types, load, loads, visualize
 from skops.io._audit import NODE_TYPE_MAPPING, Node, get_tree
-from skops.io._general import dict_get_state, list_get_state, set_get_state
+from skops.io._general import object_get_state
 from skops.io._protocol import PROTOCOL
 from skops.io._sklearn import UNSUPPORTED_TYPES, loss_get_state
 from skops.io._trusted_types import (
@@ -971,16 +973,20 @@ def test_metainfo():
             "__module__": "sklearn.linear_model",
         },
     }
+
+    def dict_items(state):
+        # the items of a dict with str keys, by key
+        assert state["__loader__"] == "ObjectNode"
+        assert state["__class__"] == "dict"
+        return {json.loads(key["content"]): value for key, value in state["dictitems"]}
+
     # check both the top level state and the nested state
-    states = (
-        schema["content"]["content"],
-        schema["content"]["content"]["nested_"]["content"],
-    )
+    top = dict_items(schema["state"])
+    states = (top, dict_items(top["nested_"]))
     for key, val_expected in expected.items():
         for state in states:
             val_state = state[key]
-            # check presence of "content"/"file" but not exact values
-            assert ("content" in val_state) or ("file" in val_state)
+            assert "__loader__" in val_state
             assert val_state["__class__"] == val_expected["__class__"]
             # We don't want to compare full module structures, because they can
             # change across versions, e.g. 'scipy.sparse.csr' moving to
@@ -1574,13 +1580,11 @@ def test_dictionary(cls):
     assert type(obj) is cls
 
 
-def test_dictionary_with_property_value():
-    # A ``property`` value is not saved, and the type of its key has to be
-    # dropped with it, otherwise the remaining key types are paired with the
-    # wrong keys on load, here giving the str key "1" instead of the int 1.
-    obj = {"skipped": property(), 1: 5}
-    loaded_obj = loads(dumps(obj))
-    assert loaded_obj == {1: 5}
+def test_dictionary_with_property_value_raises():
+    # A ``property`` cannot be saved, as with pickle. Its entry used to be left
+    # out of the dict silently.
+    with pytest.raises(UnsupportedTypeException, match="property"):
+        dumps({"skipped": property(), 1: 5})
 
 
 @pytest.mark.parametrize(
@@ -1593,6 +1597,7 @@ def test_dictionary_with_property_value():
         {np.int64(1): "a", "1": "b"},
         {float("nan"): "a", float("nan"): "b"},
         {float("inf"): "a", "Infinity": "b"},
+        {True: "a", False: "b", None: "c"},
         OrderedDict({1: "a", "1": "b"}),
         defaultdict(str, {1: "a", "1": "b"}),
     ],
@@ -1604,37 +1609,39 @@ def test_dictionary_with_property_value():
         "numpy-int",
         "nan",
         "inf",
+        "bool-none",
         "ordered",
         "default",
     ],
 )
-def test_dictionary_with_keys_colliding_in_json_raises(obj):
-    # The keys of a dict are written as JSON strings, so these would be saved
-    # under the same key and only one entry read back. Loading refuses such a
-    # file, since its key types no longer match its entries, so it is refused
-    # when it is saved. The error names the keys as they are in the dict.
-    first_key = next(iter(obj))
-    msg = re.escape(f"the keys {first_key!r} and")
-    with pytest.raises(UnsupportedTypeException, match=msg):
-        dumps(obj)
+def test_dictionary_with_keys_colliding_in_json(obj):
+    # The keys of a dict used to be written as JSON strings, so these were
+    # saved under the same key and refused. Keys are saved like any other
+    # object since protocol 3, and every key comes back with its type.
+    loaded_obj = loads(dumps(obj))
+    assert type(loaded_obj) is type(obj)
+    assert repr(loaded_obj) == repr(obj)
+    assert [type(key) for key in loaded_obj] == [type(key) for key in obj]
 
 
-@pytest.mark.parametrize("key", [(1, 2), 1j], ids=["tuple", "complex"])
-def test_dictionary_with_key_not_supported_by_json_raises(key):
-    # JSON only has keys of these types, so ``json.dumps`` refuses the rest
-    msg = "keys must be str, int, float, bool or None"
-    with pytest.raises(TypeError, match=msg):
-        dumps({key: 1})
+@pytest.mark.parametrize(
+    "key", [(1, 2), 1j, frozenset({1})], ids=["tuple", "complex", "frozenset"]
+)
+def test_dictionary_with_key_not_supported_by_json(key):
+    # JSON only has keys of a few types, which used to limit the keys of a dict
+    dumped = dumps({key: 1})
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert loaded_obj == {key: 1}
+    assert type(next(iter(loaded_obj))) is type(key)
 
 
 def test_dictionary_with_mixed_key_types():
-    # bool keys are left out: they are rebuilt with ``bool("false")``, which
-    # gives True, a separate issue
     obj = {
         1: "int",
         "x": "str",
         "2": "digit str",
         2.5: "float",
+        False: "bool",
         np.int64(3): "numpy int",
         np.float32(4.5): "numpy float",
     }
@@ -1927,21 +1934,26 @@ def test_container_subclasses_keep_attributes(plain_subclass, with_attrs, items)
 
 def test_container_attrs_saved_only_when_present():
     # A plain dict, list or set has no instance attributes, and neither has an
-    # instance of a subclass without any, so their state has no "attrs" entry
-    # and is the same as before. The entry holds the attributes as a dict.
+    # instance of a subclass without any, so their state has no "state" entry.
+    # The entry holds the attributes as a dict.
     save_context = make_save_context()
-    assert "attrs" not in dict_get_state({"a": 1}, save_context)
-    assert "attrs" not in list_get_state([1], save_context)
-    assert "attrs" not in set_get_state({1}, save_context)
-    assert "attrs" not in dict_get_state(DictSubclass({"a": 1}), save_context)
-    assert "attrs" not in list_get_state(ListSubclass([1]), save_context)
-    assert "attrs" not in set_get_state(SetSubclass([1]), save_context)
-    state = dict_get_state(DictWithAttrs("foo", {"a": 1}), save_context)
-    assert state["attrs"]["__loader__"] == "DictNode"
-    state = list_get_state(ListWithAttrs("foo", [1]), save_context)
-    assert state["attrs"]["__loader__"] == "DictNode"
-    state = set_get_state(SetWithAttrs("foo", [1]), save_context)
-    assert state["attrs"]["__loader__"] == "DictNode"
+    for obj in [
+        {"a": 1},
+        [1],
+        {1},
+        DictSubclass({"a": 1}),
+        ListSubclass([1]),
+        SetSubclass([1]),
+    ]:
+        assert "state" not in object_get_state(obj, save_context)
+    for obj in [
+        DictWithAttrs("foo", {"a": 1}),
+        ListWithAttrs("foo", [1]),
+        SetWithAttrs("foo", [1]),
+    ]:
+        state = object_get_state(obj, save_context)
+        assert state["state"]["__loader__"] == "ObjectNode"
+        assert state["state"]["__class__"] == "dict"
 
 
 class ListWithCustomState(list):
@@ -1959,8 +1971,8 @@ def test_container_empty_custom_state_is_saved():
     # __setstate__ gets it back, as with pickle. Only the default state is
     # skipped when empty, see test_container_attrs_saved_only_when_present.
     obj = ListWithCustomState([1])
-    state = list_get_state(obj, make_save_context())
-    assert state["attrs"]["__loader__"] == "DictNode"
+    state = object_get_state(obj, make_save_context())
+    assert state["state"]["__class__"] == "dict"
     dumped = dumps(obj)
     loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
     assert loaded == obj
@@ -2200,3 +2212,228 @@ def test_method_defined_in_other_module():
     assert f"{__name__}.EstimatorInheritingMethods.get_params" in untrusted_types
     loaded = loads(dumped, trusted=untrusted_types)
     assert loaded() == method()
+
+
+########################################################################
+# Objects saved through pickle's reduce protocol (``ObjectNode``)
+########################################################################
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        1 + 2j,
+        complex(-0.0, float("inf")),
+        deque(),
+        deque([1, "a", None]),
+        deque([1, 2], maxlen=3),
+        deque([deque([1j]), {"a": 1}]),
+    ],
+    ids=repr,
+)
+def test_complex_and_deque(obj):
+    # Only the type of these objects used to be saved, so they were loaded as
+    # ``0j`` and as an empty deque without a maxlen, see gh-589.
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    # repr also covers the sign of zero and maxlen, which == ignores
+    assert repr(loaded_obj) == repr(obj)
+
+
+class DequeSubclass(deque):
+    pass
+
+
+class ComplexSubclass(complex):
+    pass
+
+
+@pytest.mark.parametrize(
+    "obj", [DequeSubclass([1, 2], maxlen=3), ComplexSubclass(1, -2)], ids=repr
+)
+def test_complex_and_deque_subclasses(obj):
+    obj.name = "foo"
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert getattr(loaded_obj, "maxlen", None) == getattr(obj, "maxlen", None)
+    assert loaded_obj.name == "foo"
+
+
+def test_deque_containing_itself():
+    obj: deque = deque([1])
+    obj.append(obj)
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert loaded_obj[0] == 1
+    assert loaded_obj[1] is loaded_obj
+
+
+class Color(IntEnum):
+    RED = 1
+
+
+Point = namedtuple("Point", "x y")
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        OrderedDict(b=1, a=2),
+        Counter("abracadabra"),
+        Point(1, (2, 3)),
+        frozenset({1, 2}),
+        range(1, 10, 3),
+        Fraction(1, 3),
+        Decimal("1.10"),
+        Color.RED,
+        partial(int, base=2),
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+    ],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_standard_library_objects(obj):
+    # Saved through their reduce value, like pickle does
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    assert repr(loaded_obj) == repr(obj)
+
+
+def test_int_subclass_keeps_its_type():
+    # JSON used to be used for anything ``json.dumps`` accepts, which loaded an
+    # IntEnum member as a plain int; only the exact JSON types are now
+    dumped = dumps({"color": Color.RED})
+    assert get_untrusted_types(data=dumped) == [f"{__name__}.Color"]
+    loaded_obj = loads(dumped, trusted=[Color])
+    assert loaded_obj["color"] is Color.RED
+
+
+class NewArgsEx:
+    """Created by ``__new__`` with keyword arguments, see ``__getnewargs_ex__``."""
+
+    created_with: tuple[int, int]
+    other: int
+
+    def __new__(cls, a, *, b):
+        obj = super().__new__(cls)
+        obj.created_with = (a, b)
+        return obj
+
+    def __getnewargs_ex__(self):
+        a, b = self.created_with
+        return (a,), {"b": b}
+
+
+def test_getnewargs_ex():
+    obj = NewArgsEx(1, b=2)
+    obj.other = 3
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=[NewArgsEx])
+    assert type(loaded_obj) is NewArgsEx
+    assert loaded_obj.created_with == (1, 2)
+    assert loaded_obj.other == 3
+
+
+def _make_list_like():
+    return ListLikeReducingToFunction()
+
+
+class ListLikeReducingToFunction(list):
+    def __reduce__(self):
+        return _make_list_like, (), None, iter(self)
+
+
+def test_items_with_another_callable_are_refused():
+    # The items would be lost, since the object is created like an object
+    # without a reduce value of its own when its callable is not its class.
+    with pytest.raises(UnsupportedTypeException, match="reduce to a call of"):
+        dumps(ListLikeReducingToFunction([1, 2]))
+
+
+def _schema_of(data: bytes) -> dict:
+    with ZipFile(io.BytesIO(data)) as zip_file:
+        return json.loads(zip_file.read("schema.json"))
+
+
+def _file_of(schema: dict) -> bytes:
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+    return buffer.getvalue()
+
+
+# ids which no object of a dump has, being addresses of objects
+JSON_ONE = {
+    "__class__": "str",
+    "__module__": "builtins",
+    "__loader__": "JsonNode",
+    "content": "1",
+    "is_json": True,
+    "__id__": 1,
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"call": "type"},
+        {"args": [JSON_ONE]},
+        {"kwargs": {"C": JSON_ONE}},
+        {"listitems": [JSON_ONE]},
+        {"dictitems": [[JSON_ONE, JSON_ONE]]},
+    ],
+    ids=["call", "args", "kwargs", "listitems", "dictitems"],
+)
+def test_default_trusted_estimator_only_created_with_new(change):
+    # scikit-learn estimators are trusted by default to be created with
+    # ``__new__`` and given their state, which is how they are saved, and all
+    # a file could do with them up to protocol 2. A file creating one any
+    # other way has to have the type trusted explicitly.
+    schema = _schema_of(dumps(LogisticRegression()))
+    assert get_untrusted_types(data=_file_of(schema)) == []
+    schema.update(change)
+    name = "sklearn.linear_model._logistic.LogisticRegression"
+    assert get_untrusted_types(data=_file_of(schema)) == [name]
+
+
+@pytest.mark.parametrize("name", ["builtins.eval", "numpy.typing.NDArray"])
+def test_object_node_only_calls_a_class(name, tmp_path):
+    # A file naming something else than a class must not get it called with
+    # the arguments it gives, even once the name is trusted.
+    marker = tmp_path / "marker"
+    module, _, attr = name.rpartition(".")
+    schema = _schema_of(dumps(ZoneInfo("UTC")))
+    schema["args"][0]["content"] = json.dumps(f"open({str(marker)!r}, 'w')")
+    schema.update({"__module__": module, "__class__": attr})
+    data = _file_of(schema)
+
+    assert get_untrusted_types(data=data) == [name]
+    with pytest.raises(ValueError, match=f"Expected a class, got {name}"):
+        loads(data, trusted=[name])
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("name", ["numpy.memmap", "numpy.ndarray", "numpy.float64"])
+def test_object_node_refuses_numpy_classes(name, tmp_path):
+    # NumPy arrays and scalars are saved through ``NdArrayNode``, so a file
+    # naming one of their classes here is crafted. Called with the arguments
+    # below, a trusted ``numpy.memmap`` would create the file.
+    path = tmp_path / "memmap"
+    module, _, attr = name.rpartition(".")
+    args = _schema_of(dumps([str(path), "uint8", "w+", 0, [4]]))["listitems"]
+    schema = {
+        "__class__": attr,
+        "__module__": module,
+        "__loader__": "ObjectNode",
+        "call": "type",
+        "args": args,
+        "protocol": PROTOCOL,
+        "__id__": 1,
+    }
+    data = _file_of(schema)
+    with pytest.raises(ValueError, match=f"NumPy array or scalar type, got {name}"):
+        loads(data, trusted=get_untrusted_types(data=data))
+    assert not path.exists()

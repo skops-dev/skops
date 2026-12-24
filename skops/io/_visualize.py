@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import io
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 from zipfile import ZipFile
 
 from ._audit import VALID_NODE_CHILD_TYPES, Node, get_tree
-from ._general import BytearrayNode, BytesNode, FunctionNode, JsonNode, ListNode
+from ._general import BytearrayNode, BytesNode, FunctionNode, JsonNode, ObjectNode
 from ._numpy import NdArrayNode
 from ._scipy import SparseMatrixNode
 from ._utils import TrustedTypes, read_schema
+from .old._general_v2 import ListNode as _ListNodeV2
 
 # The children of these types are not visualized
 SKIPPED_TYPES = (
@@ -198,6 +200,59 @@ def pretty_print_tree(
             print(f" {node.key}: {label}")
 
 
+# The names under which the children of an ``ObjectNode`` are shown, the same
+# as for the nodes of files up to protocol 2
+_SHOWN_NAMES = {"listitems": "content", "state": "attrs"}
+
+
+def _shown_children(node: Node) -> dict[str, Any]:
+    """The children of ``node`` as they are shown.
+
+    An ``ObjectNode`` keeps the items of a dict as a list of alternating keys
+    and values, and a tuple as a call of ``tuple`` with a list. Show the values
+    of a dict under their keys instead, when all keys are distinct strings, and
+    the items of a tuple directly, as for files up to protocol 2. Every node is
+    still shown.
+    """
+    if not isinstance(node, ObjectNode):
+        return node.children
+    if (
+        (node.module_name, node.class_name) == ("builtins", "tuple")
+        and set(node.children) == {"args"}
+        and len(node.args) == 1
+        and isinstance(node.args[0], ObjectNode)
+        and (node.args[0].module_name, node.args[0].class_name) == ("builtins", "list")
+        and set(node.args[0].children) <= {"listitems"}
+    ):
+        return {"content": node.args[0].listitems}
+
+    children: dict[str, Any] = {
+        _SHOWN_NAMES.get(name, name): child
+        for name, child in node.children.items()
+        if name != "dictitems"
+    }
+    if not node.dictitems:
+        return children
+    loaded_keys = [
+        json.loads(key.content) if isinstance(key, JsonNode) else None
+        for key, _ in node.dictitems
+    ]
+    keys = [key for key in loaded_keys if isinstance(key, str)]
+    if (
+        len(keys) == len(loaded_keys)
+        and len(set(keys)) == len(keys)
+        # a key named like another child, e.g. "attrs", would hide one of them
+        and not set(keys) & set(children)
+    ):
+        items = {key: value for key, (_, value) in zip(keys, node.dictitems)}
+        # the items first, as they come before the state when loading
+        return {**items, **children}
+    children["dictitems"] = [
+        {"key": key, "value": value} for key, value in node.dictitems
+    ]
+    return children
+
+
 def walk_tree(
     node: VALID_NODE_CHILD_TYPES | dict[str, VALID_NODE_CHILD_TYPES],
     node_name: str = "root",
@@ -246,10 +301,11 @@ def walk_tree(
 
     """
     # key_types is not helpful, as it is artificially added by skops to
-    # circumvent the fact that json only allows keys to be strings. It is not
-    # useful to the user and adds a lot of noise, thus skip key_types.
+    # circumvent the fact that json only allows keys to be strings, in files up
+    # to protocol 2. It is not useful to the user and adds a lot of noise, thus
+    # skip key_types.
     if node_name == "key_types":
-        if isinstance(node, ListNode) and node.is_safe():
+        if isinstance(node, _ListNodeV2) and node.is_safe():
             return
         raise ValueError(
             "An invalid 'key_types' node was encountered, please report the issue "
@@ -310,7 +366,7 @@ def walk_tree(
         return
 
     yield from walk_tree(
-        node.children,
+        _shown_children(node),
         node_name=node_name,
         level=level + 1,
         _ancestors=_ancestors | {id(node)},
