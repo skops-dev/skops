@@ -730,7 +730,12 @@ def complex_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     # ``object_get_state`` would only save the type, which loads as ``0j``.
     if type(obj) is not complex:
         # The constructor of a subclass may have another signature, and its
-        # attributes would be lost. NumPy scalars are not dispatched here.
+        # attributes would be lost, unless the subclass has its own
+        # ``__reduce__`` which returns a call of its constructor. NumPy scalars
+        # are not dispatched here.
+        res = object_get_state(obj, save_context)
+        if res["__loader__"] == "ConstructorFromReduceNode":
+            return res
         raise UnsupportedTypeException(
             f"{type(obj).__name__} is a subclass of complex, which is not supported,"
             " since its value or attributes would be lost; use a complex instead."
@@ -748,7 +753,11 @@ def deque_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     # arguments, and ``object_get_state`` does not save them. The constructor
     # takes both the items and ``maxlen``, so one call restores the object.
     if type(obj) is not deque:
-        # The constructor of a subclass may have another signature.
+        # The constructor of a subclass may have another signature, unless the
+        # subclass has its own ``__reduce__`` which returns a call of it.
+        res = object_get_state(obj, save_context)
+        if res["__loader__"] == "ConstructorFromReduceNode":
+            return res
         raise UnsupportedTypeException(
             f"{type(obj).__name__} is a subclass of collections.deque, which is not"
             " supported, since its items would be lost; use a collections.deque or"

@@ -1721,6 +1721,35 @@ def test_complex_and_deque_subclass_unsupported(obj, match):
         dumps(obj)
 
 
+class DequeSubclassWithReduce(deque):
+    def __init__(self, name, items=(), maxlen=None):
+        super().__init__(items, maxlen)
+        self.name = name
+
+    def __reduce__(self):
+        return type(self), (self.name, list(self), self.maxlen)
+
+
+class ComplexSubclassWithReduce(complex):
+    def __reduce__(self):
+        return type(self), (self.real, self.imag)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [DequeSubclassWithReduce("a", [1, 2], 3), ComplexSubclassWithReduce(1, -2)],
+    ids=["deque", "complex"],
+)
+def test_complex_and_deque_subclass_with_reduce(obj):
+    # the subclass itself says which constructor call restores it
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert getattr(loaded_obj, "maxlen", None) == getattr(obj, "maxlen", None)
+    assert loaded_obj.__dict__ == obj.__dict__
+
+
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 def test_numpy_complex_scalar(dtype):
     # np.complex128 is a subclass of complex, but has its own get_state

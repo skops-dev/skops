@@ -27,7 +27,8 @@ v0.17
   objects being loaded empty and without their ``maxlen``: only their type was
   saved. Files saved by earlier versions do not hold the value and need to be
   saved again. Saving an instance of a subclass of ``complex`` or ``deque`` now
-  raises an ``UnsupportedTypeException`` instead of losing its value.
+  raises an ``UnsupportedTypeException`` instead of losing its value, unless its
+  ``__reduce__`` returns a call of its constructor.
   :pr:`600` by :user:`Capacitator <Capacitator>`.
 - Fix loading empty NumPy object arrays: the recorded shape is preserved even
   when a zero-length axis hides later dimensions from the nested list.
