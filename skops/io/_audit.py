@@ -225,6 +225,21 @@ class Node:
         # otherwise, we trust the given list and default trusted types
         return get_type_paths(trusted) + get_type_paths(default)
 
+    def constructs_declared_type(self) -> bool:
+        """Whether the constructed object is an instance of the declared type.
+
+        The audit reports the type a node declares with ``__module__`` and
+        ``__class__``, but some loaders build an object whose type does not
+        follow that declaration, e.g. an object array is always an
+        ``ndarray`` and a ``PartialNode`` always a ``functools.partial``. A
+        node which relies on the type of a child, rather than only on its
+        safety, checks this before anything is constructed, so that the
+        audit can refuse a child whose declaration is not what it builds.
+
+        This is ``False`` unless a loader states otherwise.
+        """
+        return False
+
     def is_self_safe(self) -> bool:
         """True only if the node's type is considered safe.
 
@@ -329,6 +344,9 @@ class CachedNode(Node):
             )
         self.cached = cached
         self.children = {}
+
+    def constructs_declared_type(self) -> bool:
+        return self.cached.constructs_declared_type()
 
     def _construct(self):
         return self.cached.construct()

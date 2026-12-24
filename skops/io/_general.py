@@ -4,6 +4,7 @@ import io
 import json
 import operator
 import pickle
+import sys
 import uuid
 import zoneinfo
 from collections import defaultdict
@@ -244,6 +245,9 @@ class DictNode(Node):
         if self.attrs is not None:
             self.children["attrs"] = self.attrs
 
+    def constructs_declared_type(self) -> bool:
+        return True
+
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
         # As pickle does, the instance is created with ``__new__`` instead of
@@ -302,6 +306,9 @@ class DefaultDictNode(Node):
         if self.attrs is not None:
             self.children["attrs"] = self.attrs
 
+    def constructs_declared_type(self) -> bool:
+        return True
+
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
         # Like ``DictNode``: the instance is created with ``__new__``, stored,
@@ -351,6 +358,9 @@ class ListNode(Node):
         if self.attrs is not None:
             self.children["attrs"] = self.attrs
 
+    def constructs_declared_type(self) -> bool:
+        return True
+
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
         # As pickle does, the instance is created with ``__new__`` instead of
@@ -396,6 +406,9 @@ class SetNode(Node):
         self.attrs = _get_attrs_tree(state, load_context, trusted)
         if self.attrs is not None:
             self.children["attrs"] = self.attrs
+
+    def constructs_declared_type(self) -> bool:
+        return True
 
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
@@ -738,6 +751,9 @@ class ConstructorFromReduceNode(Node):
         )
         self.children = {"content": self.content}
 
+    def constructs_declared_type(self) -> bool:
+        return True
+
     def _construct(self):
         return gettype(self.module_name, self.class_name)(*self.content.construct())
 
@@ -762,6 +778,9 @@ class ObjectNode(Node):
             trusted,
             default=SKLEARN_ESTIMATOR_TYPE_NAMES + SKLEARN_INTERNAL_TYPE_NAMES,
         )
+
+    def constructs_declared_type(self) -> bool:
+        return True
 
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
@@ -816,6 +835,21 @@ class MethodNode(Node):
                 f" {obj.module_name}.{obj.class_name}. This is probably due to a"
                 " corrupted or a malicious file."
             )
+        # The comparison above is between two names from the file, and the
+        # audit reports the method under the owner's declared type. That is only
+        # the type of the owner if its loader builds the type it declares; an
+        # object array, for instance, is an ``ndarray`` whatever it declares,
+        # and ``getattr`` would reach the array's attributes under a trusted
+        # name. The loaders which can hold the owner of a saved bound method
+        # all build their declared type, so any other is refused here, before
+        # anything is constructed.
+        if not obj.constructs_declared_type():
+            raise ValueError(
+                f"The object a method is bound to is declared as"
+                f" {obj.module_name}.{obj.class_name}, but a {type(obj).__name__}"
+                " does not construct the type it declares. This is probably due to"
+                " a corrupted or a malicious file."
+            )
         self.obj = obj
         self.func: str = state["content"]["func"]
         self.children = {"obj": self.obj, "func": self.func}
@@ -829,7 +863,31 @@ class MethodNode(Node):
 
     def _construct(self):
         loaded_obj = self.obj.construct()
+        # ``__init__`` compares declared types only, and a node can build an
+        # object of another type than the one it declares, e.g. an object
+        # ``NdArrayNode`` always builds an ndarray. So the built owner is checked
+        # against the declared class before ``getattr``. The classes are
+        # compared, not their names, since the module of a class can differ
+        # between the versions writing and reading the file. Nothing is imported
+        # here: building a genuine owner has imported its module already.
+        module = sys.modules.get(self.module_name)
+        owner_type = type(loaded_obj)
+        if module is None or owner_type is not getattr(module, self.class_name, None):
+            raise ValueError(
+                f"Expected object of type {self.module_name}.{self.class_name}, got"
+                f" {get_module(owner_type)}.{owner_type.__name__}. This is probably"
+                " due to a corrupted or a malicious file."
+            )
         method = getattr(loaded_obj, self.func)
+        # Any attribute can be named in the file, e.g. the owner's class or one
+        # of its instance attributes, but only a method bound to the owner is
+        # what ``method_get_state`` saves.
+        if not (isinstance(method, MethodType) and method.__self__ is loaded_obj):
+            raise ValueError(
+                f"Expected {self.module_name}.{self.class_name}.{self.func} to be a"
+                " method bound to the loaded object. This is probably due to a"
+                " corrupted or a malicious file."
+            )
         return method
 
 
