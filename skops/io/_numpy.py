@@ -209,6 +209,14 @@ class MaskedArrayNode(Node):
         )
         self.children = {"data": self.data, "mask": self.mask}
 
+    def constructs_declared_type(self) -> bool:
+        # always a ``MaskedArray``, whose module is ``numpy.ma.core`` before
+        # numpy 2 and ``numpy.ma`` since
+        return (self.module_name, self.class_name) in {
+            ("numpy.ma", "MaskedArray"),
+            ("numpy.ma.core", "MaskedArray"),
+        }
+
     def _construct(self):
         data = self.data.construct()
         mask = self.mask.construct()

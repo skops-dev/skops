@@ -245,6 +245,9 @@ class DictNode(Node):
         if self.attrs is not None:
             self.children["attrs"] = self.attrs
 
+    def constructs_declared_type(self) -> bool:
+        return True
+
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
         # As pickle does, the instance is created with ``__new__`` instead of
@@ -303,6 +306,9 @@ class DefaultDictNode(Node):
         if self.attrs is not None:
             self.children["attrs"] = self.attrs
 
+    def constructs_declared_type(self) -> bool:
+        return True
+
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
         # Like ``DictNode``: the instance is created with ``__new__``, stored,
@@ -352,6 +358,9 @@ class ListNode(Node):
         if self.attrs is not None:
             self.children["attrs"] = self.attrs
 
+    def constructs_declared_type(self) -> bool:
+        return True
+
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
         # As pickle does, the instance is created with ``__new__`` instead of
@@ -397,6 +406,9 @@ class SetNode(Node):
         self.attrs = _get_attrs_tree(state, load_context, trusted)
         if self.attrs is not None:
             self.children["attrs"] = self.attrs
+
+    def constructs_declared_type(self) -> bool:
+        return True
 
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
@@ -739,6 +751,9 @@ class ConstructorFromReduceNode(Node):
         )
         self.children = {"content": self.content}
 
+    def constructs_declared_type(self) -> bool:
+        return True
+
     def _construct(self):
         return gettype(self.module_name, self.class_name)(*self.content.construct())
 
@@ -763,6 +778,9 @@ class ObjectNode(Node):
             trusted,
             default=SKLEARN_ESTIMATOR_TYPE_NAMES + SKLEARN_INTERNAL_TYPE_NAMES,
         )
+
+    def constructs_declared_type(self) -> bool:
+        return True
 
     def _construct(self):
         cls: type[object] = gettype(self.module_name, self.class_name)
@@ -816,6 +834,21 @@ class MethodNode(Node):
                 f"Expected object of type {self.module_name}.{self.class_name}, got"
                 f" {obj.module_name}.{obj.class_name}. This is probably due to a"
                 " corrupted or a malicious file."
+            )
+        # The comparison above is between two names from the file, and the
+        # audit reports the method under the owner's declared type. That is only
+        # the type of the owner if its loader builds the type it declares; an
+        # object array, for instance, is an ``ndarray`` whatever it declares,
+        # and ``getattr`` would reach the array's attributes under a trusted
+        # name. The loaders which can hold the owner of a saved bound method
+        # all build their declared type, so any other is refused here, before
+        # anything is constructed.
+        if not obj.constructs_declared_type():
+            raise ValueError(
+                f"The object a method is bound to is declared as"
+                f" {obj.module_name}.{obj.class_name}, but a {type(obj).__name__}"
+                " does not construct the type it declares. This is probably due to"
+                " a corrupted or a malicious file."
             )
         self.obj = obj
         self.func: str = state["content"]["func"]

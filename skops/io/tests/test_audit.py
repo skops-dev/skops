@@ -39,6 +39,7 @@ from skops.io._general import (
     method_get_state,
     operator_func_get_state,
 )
+from skops.io._numpy import NdArrayNode
 from skops.io._protocol import PROTOCOL
 from skops.io._utils import LoadContext, SaveContext, get_state, gettype
 from skops.io.tests._utils import make_load_context, make_save_context
@@ -222,68 +223,74 @@ def test_method_node_invalid_state():
 
 
 @pytest.mark.parametrize(
-    "owner, built",
-    [((), "builtins.tuple"), (partial(len), "functools.partial")],
-    ids=["tuple", "partial"],
+    "owner, func, loader",
+    [
+        ((), "count", "TupleNode"),
+        (partial(len), "__call__", "PartialNode"),
+        # the vector from the advisory: ``tofile`` writes the array to a file
+        (np.array(["payload"], dtype=object), "tofile", "NdArrayNode"),
+        (None, "__eq__", "JsonNode"),
+    ],
+    ids=["tuple", "partial", "object-array", "json"],
 )
-def test_method_node_rejects_obj_constructing_unexpected_type(owner, built):
-    # ``__init__`` only checks that the declared type of the node equals the
-    # declared type of its ``obj``. Here ``obj`` declares the method owner's
-    # type, so that check passes, but its node builds a tuple or a
-    # ``functools.partial``, not a ``FunctionTransformer``. Without the check in
-    # ``_construct`` ``getattr`` would reach an attribute of that object under
-    # a trusted-looking name; the built object is checked against the declared
-    # type, so it is refused instead.
+def test_method_node_rejects_owner_not_constructing_declared_type(owner, func, loader):
+    # ``__init__`` checks that the declared type of the node equals the
+    # declared type of its ``obj``, both taken from the file. Here ``obj``
+    # declares the method owner's type, so that check passes, but its loader
+    # builds a tuple, a ``functools.partial``, an ndarray or a JSON value
+    # whatever it declares, and the audit would report the method under the
+    # trusted-looking name. The tree is refused while it is built, so nothing
+    # is constructed and ``get_untrusted_types`` refuses the file as well.
     state = method_get_state(FunctionTransformer().fit, make_save_context())
     declared = state["content"]["obj"]
     owner_state = get_state(owner, make_save_context())
     owner_state["__class__"] = declared["__class__"]
     owner_state["__module__"] = declared["__module__"]
     state["content"]["obj"] = owner_state
-    # the declared types still match, so the tree builds without error
-    node = get_tree(state, make_load_context(), trusted=None)
-    msg = re.escape(
-        f"Expected object of type {declared['__module__']}.{declared['__class__']},"
-        f" got {built}"
+    state["content"]["func"] = func
+
+    msg = (
+        "declared as sklearn.preprocessing._function_transformer"
+        f".FunctionTransformer, but a {loader} does not construct the type it"
+        " declares"
     )
-    with pytest.raises(ValueError, match=msg):
-        node.construct()
+    with pytest.raises(ValueError, match=re.escape(msg)):
+        get_tree(state, make_load_context(), trusted=None)
 
 
-def test_method_node_rejects_object_array_owner_before_getattr():
-    # The vector from the advisory: ``obj`` is an object-array ``NdArrayNode``
-    # that declares a trusted owner but builds a numpy array, and ``func`` is
-    # ``tofile``, which writes the array to a file when called. The owner is
-    # refused before the attribute is looked up. That nothing is written while
-    # loading such a file is checked end to end in
-    # ``test_method_node_receiver_of_other_type_is_rejected``.
-    state = method_get_state(FunctionTransformer().fit, make_save_context())
-    declared = state["content"]["obj"]
-    array_state = get_state(np.array(["payload"], dtype=object), make_save_context())
-    array_state["__class__"] = declared["__class__"]
-    array_state["__module__"] = declared["__module__"]
-    state["content"]["obj"] = array_state
-    state["content"]["func"] = "tofile"
-
-    node = get_tree(state, make_load_context(), trusted=None)
-    with pytest.raises(ValueError, match=r"got numpy\.ndarray"):
-        node.construct()
-
-
-def test_method_node_rejects_owner_of_module_not_imported():
-    # The declared class is looked up in the modules imported so far, and an
-    # owner whose declared module is not among them is refused. Here the lookup
-    # must not end up as ``getattr(None, "__class__")``, which is the type of
-    # the ``None`` this owner builds.
-    declared = {"__class__": "__class__", "__module__": "a_module_not_imported"}
-    owner_state = {**declared, "__loader__": "JsonNode", "content": "null"}
+@pytest.mark.parametrize(
+    "owner, declared, built",
+    [
+        (
+            np.array(["payload"], dtype=object),
+            ("sklearn.preprocessing", "FunctionTransformer"),
+            "numpy.ndarray",
+        ),
+        # the declared class is looked up among the modules imported so far,
+        # and the lookup must not end up as ``getattr(None, "__class__")``,
+        # which is the type of the ``None`` this owner builds
+        (None, ("a_module_not_imported", "__class__"), "builtins.NoneType"),
+    ],
+    ids=["object-array", "module-not-imported"],
+)
+def test_method_node_construct_checks_owner_type(monkeypatch, owner, declared, built):
+    # A second line of defence, independent of the audit: should a loader claim
+    # to build its declared type and not do so, the built owner is still
+    # compared with the declared class before ``getattr``.
+    for loader in (NdArrayNode, JsonNode):
+        monkeypatch.setattr(loader, "constructs_declared_type", lambda self: True)
+    module, cls = declared
+    owner_state = get_state(owner, make_save_context())
+    owner_state.update({"__module__": module, "__class__": cls})
     state = {
-        **declared,
+        "__module__": module,
+        "__class__": cls,
         "__loader__": "MethodNode",
-        "content": {"obj": owner_state, "func": "__eq__"},
+        "content": {"obj": owner_state, "func": "tofile"},
     }
     node = get_tree(state, make_load_context(), trusted=None)
-    with pytest.raises(ValueError, match=r"got builtins\.NoneType"):
+    msg = re.escape(f"Expected object of type {module}.{cls}, got {built}")
+    with pytest.raises(ValueError, match=msg):
         node.construct()
 
 
@@ -407,8 +414,10 @@ def test_method_node_receiver_of_other_type_is_rejected(tmp_path):
             zip_file.writestr("schema.json", json.dumps(schema))
         return buffer.getvalue()
 
+    msg = "but a NdArrayNode does not construct the type it declares"
     # The dict key type that would call the method is refused while the file
-    # is read, by the key-type check of DictNode.
+    # is read: the method's owner is refused before DictNode gets to check its
+    # key types.
     data = to_file(
         container(
             "DictNode",
@@ -416,17 +425,18 @@ def test_method_node_receiver_of_other_type_is_rejected(tmp_path):
             key_types=container("ListNode", [writer]),
         )
     )
-    with pytest.raises(ValueError, match="key types of a dict"):
+    with pytest.raises(ValueError, match=msg):
         get_untrusted_types(data=data)
     assert not target.exists()
 
-    # The method itself, loaded with exactly what the audit lists, is refused
-    # before ``getattr`` since its receiver is not a Pipeline.
+    # The method itself is refused by the audit, rather than listed as
+    # ``sklearn.pipeline.Pipeline.tofile``, since an NdArrayNode does not build
+    # the type it declares; loading it, whatever is trusted, is refused too.
     data = to_file(writer["content"]["func"])
-    untrusted = get_untrusted_types(data=data)
-    assert f"{module}.{cls}.tofile" in untrusted
-    with pytest.raises(ValueError, match="got numpy.ndarray"):
-        loads(data, trusted=untrusted)
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=[f"{module}.{cls}", f"{module}.{cls}.tofile"])
     assert not target.exists()
 
 
