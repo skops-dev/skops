@@ -458,11 +458,14 @@ def get_tree(
     type_name = f"{state.get('__module__')}.{state.get('__class__')}"
     if not is_allowed_loader(type_name, loader):
         allowed = " or ".join(sorted(RESERVED_TYPE_LOADERS[type_name]))
+        how = f"can only be loaded by {allowed}" if allowed else "cannot be loaded"
         raise ValueError(
-            f"{type_name} can only be loaded by {allowed}, not by {loader}. This"
-            " is probably due to a corrupted or a malicious file, or to a file"
-            " written by skops before 0.17 with pandas 3, which saved pandas"
-            " objects this way: load it with the skops version that wrote it and"
-            " save the objects again with this one."
+            f"{type_name} {how}, not by {loader}. This is probably due to a"
+            " corrupted or a malicious file, or to a file written by skops before"
+            " 0.17 with pandas 3, which saved pandas objects this way and could"
+            " not load most of them back. Save the original objects again with"
+            " this version; pandas classes themselves, e.g. a dtype given to a"
+            " column selector, cannot be saved, use the dtype's name such as"
+            ' "category" instead.'
         )
     return node_cls(state, load_context, trusted=trusted)

@@ -401,32 +401,59 @@ def test_pandas_names_only_on_pandas_loaders(loader):
             get_untrusted_types(data=buffer.getvalue())
 
 
+def _constructor_call_file(module, class_name, *args, protocol=None):
+    # a file calling ``module.class_name(*args)`` through the generic loader,
+    # the way skops saves e.g. a ZoneInfo, with JSON arguments
+    items = [
+        {
+            "__class__": type(arg).__name__,
+            "__module__": "builtins",
+            "__loader__": "JsonNode",
+            "content": json.dumps(arg),
+            "is_json": True,
+            "__id__": 1000 + i,
+        }
+        for i, arg in enumerate(args)
+    ]
+    schema = {
+        "__class__": class_name,
+        "__module__": module,
+        "__loader__": "ConstructorFromReduceNode",
+        "content": {
+            "__class__": "tuple",
+            "__module__": "builtins",
+            "__loader__": "TupleNode",
+            "content": items,
+            "__id__": 999,
+        },
+        "__id__": 998,
+        "protocol": PROTOCOL if protocol is None else protocol,
+    }
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+    return buffer.getvalue()
+
+
 def test_datetime_dtype_through_a_generic_loader_is_refused():
     # the case of the review: pandas.DatetimeTZDtype("ns", "dateutil/<path>")
     # through ConstructorFromReduceNode, whose time zone would be read from a
     # file outside the zoneinfo directories
-    dumped = dumps(pd.Interval(0, 1))
-
-    def edit(schema):
-        schema["__module__"], schema["__class__"] = "pandas", "DatetimeTZDtype"
-        args = schema["content"]["content"]
-        args[0]["content"] = json.dumps("ns")
-        args[1]["content"] = json.dumps("dateutil//etc/localtime")
-        del args[2:]
-
+    crafted = _constructor_call_file(
+        "pandas", "DatetimeTZDtype", "ns", "dateutil//etc/localtime"
+    )
     with pytest.raises(ValueError, match="not by ConstructorFromReduceNode"):
-        loads(_with_edited_schema(dumped, edit), trusted=PANDAS_TYPES)
+        loads(crafted, trusted=PANDAS_TYPES)
 
 
 @pytest.mark.parametrize("cls", [pd.DataFrame, pd.Series, pd.DatetimeTZDtype])
 def test_pandas_class_itself_cannot_be_saved(cls):
     # Only instances: a trusted class object could be called later by another
-    # trusted object, with arguments from the file. On pandas before 3.0 the
-    # class reports its private module, which is not reserved: refused when
-    # loading the private name is then the user's explicit trust.
-    if get_type_name(cls) in PANDAS_TYPES:
-        with pytest.raises(UnsupportedTypeException, match="not the class itself"):
-            dumps({"cls": cls})
+    # trusted object, with arguments from the file. The class is named by its
+    # public name on every pandas version, which only the pandas loaders take.
+    assert get_type_name(cls) in PANDAS_TYPES
+    with pytest.raises(UnsupportedTypeException, match="not the class itself"):
+        dumps({"cls": cls})
 
 
 def test_function_transformer_cannot_call_a_trusted_pandas_class(tmp_path):
@@ -439,9 +466,8 @@ def test_function_transformer_cannot_call_a_trusted_pandas_class(tmp_path):
     zone.write_bytes(b"not a zone")
     dtype = f"datetime64[ns, dateutil/{zone}]"
     transformer = FunctionTransformer(func=pd.Series, kw_args={"dtype": dtype})
-    if get_type_name(pd.Series) in PANDAS_TYPES:
-        with pytest.raises(UnsupportedTypeException, match="not the class itself"):
-            dumps(transformer)
+    with pytest.raises(UnsupportedTypeException, match="not the class itself"):
+        dumps(transformer)
     # a file holding it anyway is refused while it is read
     dumped = dumps(FunctionTransformer(func=np.log1p, kw_args={"dtype": dtype}))
 
@@ -1583,21 +1609,18 @@ def test_pandas_classes_have_one_name():
 
 
 def test_trusted_class_does_not_open_generic_loaders():
-    # A pandas class passed as trusted is matched by its public name, which
-    # only the pandas loaders may declare, so a file cannot reach the
-    # constructor through a generic loader under the private module's name.
-    dumped = dumps(pd.Interval(0, 1))
-
-    def edit(schema):
-        schema["__module__"] = get_type_name(pd.DatetimeTZDtype).rpartition(".")[0]
-        schema["__class__"] = "DatetimeTZDtype"
-        args = schema["content"]["content"]
-        args[0]["content"] = json.dumps("ns")
-        args[1]["content"] = json.dumps("UTC")
-        del args[2:]
-
-    with pytest.raises((ValueError, UntrustedTypesFoundException)):
-        loads(_with_edited_schema(dumped, edit), trusted=[pd.DatetimeTZDtype])
+    # A pandas class passed as trusted stands for its public name, which only
+    # the pandas loaders may declare: a file naming the private module that
+    # defines it, which pandas before 3.0 reports, is not covered by that
+    # trust, so a generic loader cannot call the class with file arguments.
+    module = pd.DatetimeTZDtype.__module__
+    crafted = _constructor_call_file(module, "DatetimeTZDtype", "ns", "UTC")
+    if module != "pandas":
+        with pytest.raises(UntrustedTypesFoundException, match="DatetimeTZDtype"):
+            loads(crafted, trusted=[pd.DatetimeTZDtype])
+    else:
+        with pytest.raises(ValueError, match="can only be loaded"):
+            loads(crafted, trusted=[pd.DatetimeTZDtype])
 
 
 def test_categorical_name_of_the_pandas_namespace_is_reserved():
@@ -1703,3 +1726,151 @@ def test_dtype_without_state_holds_no_entries():
 
     with pytest.raises(ValueError, match="Expected the entries"):
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+def test_protocol_0_function_cannot_name_a_pandas_class(tmp_path):
+    # The function loader of protocol 0 imports a name from its content, not
+    # the one the file declares for it: a pandas class there would be handed
+    # to a trusted FunctionTransformer, which calls it later with file
+    # arguments, as for TypeNode.
+    from sklearn.preprocessing import FunctionTransformer
+
+    dumped = dumps(FunctionTransformer(func=np.log1p))
+
+    def edit(schema):
+        schema["protocol"] = 0
+        func = schema["content"]["content"]["func"]
+        func.clear()
+        func.update(
+            {
+                "__class__": "function",
+                "__module__": "builtins",
+                "__loader__": "FunctionNode",
+                "content": {"module_path": "pandas", "function": "Series"},
+                "__id__": 999,
+            }
+        )
+
+    with pytest.raises(ValueError, match="cannot be loaded as a function"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize("dtype", ["<U0", "|S0", "|V4"])
+def test_values_of_empty_or_void_items_are_refused(dtype):
+    # items of no bytes hold any number of values in a tiny file, while pandas
+    # allocates for every one; pandas never writes these, nor void items
+    dumped = dumps(pd.Index([1.0, 2.0]))
+
+    def edit(schema, files):
+        node = schema["content"]["values"]
+        node["__class__"] = "ndarray"
+        # numpy turns these dtypes into items of one byte when it creates an
+        # array, but reads them from a header as they are
+        header = io.BytesIO()
+        np.lib.format.write_array_header_1_0(
+            header, {"descr": dtype, "fortran_order": False, "shape": (10**6,)}
+        )
+        files[node["file"]] = header.getvalue() + (
+            b"\0" * 4 * 10**6 if "V" in dtype else b""
+        )
+
+    with pytest.raises(ValueError, match="cannot be loaded as pandas values"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: pd.array(["a", "b"], dtype="string"),
+        lambda: pd.array(pd.to_datetime(["2024-01-01"]).tz_localize("UTC")),
+    ],
+    ids=["StringArray", "DatetimeArray-tz"],
+)
+def test_copied_values_are_not_shared(make):
+    # the string arrays and the time zone aware datetime arrays copy their
+    # values, so a file naming one array for many of them would cost a copy
+    # each; pandas never writes that sharing
+    dumped = dumps([make(), make()])
+
+    def edit(schema):
+        first, second = schema["content"]
+        second["content"]["values"] = _reference(first["content"]["values"])
+
+    with pytest.raises(ValueError, match="values of another pandas array"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        pd.Period("2024-01", freq="M"),
+        pd.Interval(0, 1),
+        pd.offsets.Day(2),
+        pd.DateOffset(months=1),
+    ],
+    ids=repr,
+)
+def test_parsed_pandas_scalars_are_unsupported(obj):
+    # rebuilt by calling pandas with arguments from the file, which parses
+    # dates and frequencies: refused when saving, and when a file names them
+    with pytest.raises(UnsupportedTypeException, match="not supported"):
+        dumps(obj)
+
+
+@pytest.mark.parametrize("name", ["Period", "Interval", "DateOffset"])
+def test_parsed_pandas_scalars_are_refused_when_loading(name):
+    crafted = _constructor_call_file("pandas", name, "2020Q1", "Q-NOV")
+    with pytest.raises(ValueError, match="cannot be loaded"):
+        get_untrusted_types(data=crafted)
+
+
+def test_class_without_module_name_can_be_saved():
+    # a class whose __module__ is None saved before the pandas support
+    class NoModule:
+        pass
+
+    NoModule.__module__ = None  # type: ignore[assignment]
+    dumps(NoModule())
+
+
+@pytest.mark.parametrize(
+    "edit_content, match",
+    [
+        ({"categories": ["a", "b"]}, "must be an index"),
+        ({"ordered": "yes"}, "must be an index"),
+    ],
+)
+def test_categorical_dtype_parts_are_validated(edit_content, match):
+    dumped = dumps(pd.CategoricalDtype(["a", "b"]))
+
+    def edit(schema):
+        for key, value in edit_content.items():
+            schema["content"][key] = {
+                "__class__": type(value).__name__,
+                "__module__": "builtins",
+                "__loader__": "JsonNode",
+                "content": json.dumps(value),
+                "is_json": True,
+                "__id__": 777,
+            }
+
+    with pytest.raises(ValueError, match=match):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+def test_values_pandas_refuses_raise_the_corrupted_file_error():
+    # pandas' own errors on values skops never writes, e.g. a float16 index
+    dumped = dumps(pd.Index([1.0, 2.0]))
+
+    def edit(schema, files):
+        node = schema["content"]["values"]
+        files[node["file"]] = _npy(np.array([1.0, 2.0], dtype=np.float16))
+
+    with pytest.raises(ValueError, match="corrupted or a malicious file"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+def test_local_dateutil_zone_is_unsupported():
+    dateutil_tz = pytest.importorskip("dateutil.tz")
+    with pytest.raises(UnsupportedTypeException, match="local zone"):
+        dumps(pd.DatetimeTZDtype("ns", dateutil_tz.tzlocal()))

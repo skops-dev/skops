@@ -109,6 +109,12 @@ def get_module(obj: Any) -> str:
     return _pandas_public_module(obj) or whichmodule(obj, obj.__name__)
 
 
+def _is_pandas_class(cls: Any) -> bool:
+    """Whether ``cls`` is defined in pandas; a class may have no module name."""
+    module = getattr(cls, "__module__", None)
+    return isinstance(module, str) and module.partition(".")[0] == "pandas"
+
+
 def _pandas_public_module(obj: Any) -> str | None:
     # The public module of a pandas class, "pandas.arrays" for the array
     # classes and "pandas" for the others, rather than the private module
@@ -117,11 +123,7 @@ def _pandas_public_module(obj: Any) -> str | None:
     # name in a file and in a trusted list on every pandas version. pandas is
     # necessarily imported when one of its classes is seen.
     pd = sys.modules.get("pandas")
-    if (
-        pd is None
-        or not isinstance(obj, type)
-        or obj.__module__.partition(".")[0] != "pandas"
-    ):
+    if pd is None or not isinstance(obj, type) or not _is_pandas_class(obj):
         return None
     with warnings.catch_warnings():
         # deprecated aliases, e.g. pandas.arrays.PandasArray, warn on access
@@ -308,7 +310,7 @@ def get_state(value, save_context: SaveContext) -> dict[str, Any]:
             "__id__": __id__,
         }
 
-    if type(value).__module__.partition(".")[0] == "pandas":
+    if _is_pandas_class(type(value)):
         # The pandas handlers are registered once pandas is imported, which may
         # happen while an object is being saved, e.g. in its __getstate__.
         from . import _pandas

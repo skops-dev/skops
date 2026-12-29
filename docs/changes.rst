@@ -78,11 +78,14 @@ v0.17
   is not. The pandas classes themselves, rather than their instances, cannot be
   saved. The pyarrow backed arrays and dtypes, those with an ``ArrowDtype``,
   the period, interval and sparse arrays, dtypes and indexes, the plain
-  ``NumpyExtensionArray`` and the time zones of dateutil are not supported
-  yet. Files written by earlier versions
-  of skops with pandas 3 that hold pandas objects saved them through their
-  state, and are refused as possibly malicious: load them with the version
-  that wrote them and save the objects again. :pr:`552` by `Adrin Jalali`_.
+  ``NumpyExtensionArray``, the named and local time zones of dateutil are
+  not supported yet. The ``Period``, ``Interval`` and date offset scalars,
+  which earlier versions saved through their state, are now refused, since
+  pandas would build them by parsing strings from the file. Files written by
+  earlier versions of skops with pandas 3 that hold pandas objects saved them
+  through their state, and are refused as possibly malicious; those versions
+  could not load most of them back either, so save the original objects again.
+  :pr:`552` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to
   detect a plain constructor call, but Cython extension types with a

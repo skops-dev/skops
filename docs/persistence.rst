@@ -275,7 +275,12 @@ load the pandas objects of a file, along with the other types you trust:
 
 A loader only accepts the classes it builds, so a file cannot name another
 pandas class, or a module of pandas such as its test suite, under a trusted
-name. These names are only accepted on skops' pandas loaders, so trusting them
+name. Passing the pandas classes themselves as ``trusted`` works too and stands
+for these public names; files written by skops before 0.17 with pandas before
+3.0 name some classes by their private module instead, e.g.
+``pandas._libs.tslibs.period.Period``, which you then trust by that name, as
+:func:`skops.io.get_untrusted_types` lists it. The public names are only
+accepted on skops' pandas loaders, so trusting them
 does not let the generic loaders, which call a class with arguments from the
 file, build pandas objects either. For the same reason the pandas classes
 themselves, rather than their instances, cannot be saved: a trusted class
@@ -287,7 +292,10 @@ pandas names. A named zone, such as ``Europe/Berlin``, is saved as a
 ``zoneinfo.ZoneInfo``, which :func:`skops.io.get_untrusted_types` lists and
 which you trust explicitly, since loading it reads the zone's data from the
 time zone database. pytz zones, which pandas before 3.0 makes from names, load
-as the zoneinfo zone of the same name, and zones of dateutil cannot be saved.
+as the zoneinfo zone of the same name, and named zones of dateutil, as well as
+the local zone of the machine, cannot be saved. Other fixed offsets are saved
+by their offset alone, so a ``datetime.timezone`` given a name loads without
+it.
 
 The dtypes are kept, including the missing value of a string dtype,
 ``pandas.NA`` or ``NaN``, where the loading pandas version has them: strings
@@ -299,11 +307,15 @@ with ``NaN`` as missing value only with pyarrow storage. The ``attrs`` and
 an index is not, since restoring it would call pandas' offset constructors with
 arguments from the file. The pyarrow backed
 arrays and dtypes, those with an ``ArrowDtype``, are not supported yet, and
-neither are the period, interval and sparse arrays, dtypes and indexes, and the
-plain ``NumpyExtensionArray``. Files written by skops before 0.17 with pandas
-3, which saved pandas objects through their state, are refused as possibly
-malicious: load them with the skops version that wrote them and save the
-objects again. The extension arrays and dtypes of other libraries
+neither are the period, interval and sparse arrays, dtypes and indexes, the
+plain ``NumpyExtensionArray``, and the ``Period``, ``Interval`` and date offset
+scalars, which pandas would build by parsing strings from the file. Files
+written by skops before 0.17 with pandas 3, which saved pandas objects through
+their state, are refused as possibly malicious; skops 0.16 could not load most
+of them back either, so save the original objects again with this version. A
+pandas class used as a parameter, e.g. ``make_column_selector(
+dtype_include=pd.CategoricalDtype)``, is one of these: give the dtype by name,
+such as ``"category"``, instead. The extension arrays and dtypes of other libraries
 are saved through their state under their own class, as any other object.
 
 Apart from this core, we plan to support machine learning libraries commonly
