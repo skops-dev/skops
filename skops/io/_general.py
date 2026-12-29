@@ -142,7 +142,7 @@ def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
             # its own error now, before the key's type is saved, which may
             # itself be refused, e.g. a pandas Timestamp, whose class cannot be
             # saved
-            json.dumps({key: None})
+            json.dumps({key: None}, indent=2)
         # Keys are written as JSON strings, so e.g. 1 and "1", True and "true",
         # or two NaN keys would be written as the same key, and only one of
         # them read back, which ``DictNode`` refuses as a corrupted file.

@@ -71,8 +71,9 @@ v0.17
   class skops builds, along with the other types you trust. The dtypes are
   kept, including the missing value
   and, with pyarrow installed, the storage of a string dtype, and so are the
-  ``attrs``, without a Series or DataFrame in them, and ``flags`` of a Series
-  or DataFrame; the ``freq`` of an index
+  ``attrs``, without a Series or DataFrame in them nor an object holding one,
+  and ``flags`` of a Series or DataFrame; names cannot hold an Index, Series or
+  DataFrame; the ``freq`` of an index
   is not. Arrays shared between pandas objects are saved for each of them. The
   pandas classes themselves, rather than their instances, cannot be
   saved. The ``MultiIndex``, time zone aware datetimes and their dtype, the

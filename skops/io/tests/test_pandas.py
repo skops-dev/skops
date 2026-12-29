@@ -2055,12 +2055,26 @@ def test_attrs_cannot_hold_series_or_frames(inner):
         dumps(outer)
 
 
+@pytest.mark.parametrize(
+    "inner, outer",
+    [
+        (pd.Series([1.0]), pd.Series([2.0])),
+        (pd.DataFrame({"a": [1.0]}), pd.Series([2.0])),
+        (pd.Series([1.0]), pd.DataFrame({"a": [2.0]})),
+        (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"a": [2.0]})),
+    ],
+    ids=[
+        "Series-Series",
+        "DataFrame-Series",
+        "Series-DataFrame",
+        "DataFrame-DataFrame",
+    ],
+)
 @pytest.mark.parametrize("in_list", [False, True], ids=["dict", "list"])
-def test_attrs_referring_to_series_are_refused(in_list):
-    # a Series saved first, then named in the attrs of another by its id,
-    # directly or inside a list
-    inner = pd.Series([1.0])
-    dumped = dumps([inner, pd.Series([2.0])])
+def test_attrs_referring_to_series_are_refused(in_list, inner, outer):
+    # a Series or DataFrame saved first, then named in the attrs of another by
+    # its id, directly or inside a list
+    dumped = dumps([inner, outer])
 
     def edit(schema):
         first, second = schema["content"]
@@ -2182,14 +2196,15 @@ def test_attrs_nodes_are_visited_once_per_load(monkeypatch):
     from skops.io import _pandas
 
     added = []
-    check = _pandas._check_attrs
+    check = _pandas._check_holds_none
 
-    def spy(attrs, seen):
+    def spy(entry, key, seen):
         before = len(seen)
-        check(attrs, seen)
-        added.append(len(seen) - before)
+        check(entry, key, seen)
+        if key == "attrs":
+            added.append(len(seen) - before)
 
-    monkeypatch.setattr(_pandas, "_check_attrs", spy)
+    monkeypatch.setattr(_pandas, "_check_holds_none", spy)
     shared = [float(i) for i in range(50)]
     objects = []
     for i in range(5):
@@ -2212,7 +2227,7 @@ def test_attrs_referring_to_themselves_round_trip():
     assert loaded.attrs["cyclic"][1] is loaded.attrs["cyclic"]
 
 
-@pytest.mark.parametrize("holder", ["dict", "list", "attrs"])
+@pytest.mark.parametrize("holder", ["dict", "list", "tuple", "attrs"])
 def test_attrs_referring_to_an_object_holding_them_cannot_be_saved(holder):
     # the attrs would hold the Series, which the loaders refuse
     series = pd.Series([1.0])
@@ -2224,6 +2239,10 @@ def test_attrs_referring_to_an_object_holding_them_cannot_be_saved(holder):
         outer = []
         series.attrs = {"parent": outer}
         outer.append(series)
+    elif holder == "tuple":
+        outer = {}
+        series.attrs = {"parent": (outer,)}
+        outer["s"] = series
     else:
         outer = series
         series.attrs = {"self": [series]}
@@ -2267,7 +2286,7 @@ def test_frame_data_naming_a_list_being_read_is_refused():
 
 def test_attrs_referring_to_an_enclosing_object_are_refused():
     # the attrs of a Series naming the dict that holds the Series, which is
-    # still being read when the Series is: checked once the tree is read
+    # still being read when the Series is: checked when the Series is built
     dumped = dumps({"s": pd.Series([1.0])})
 
     def edit(schema):
@@ -2284,3 +2303,65 @@ def test_attrs_referring_to_an_enclosing_object_are_refused():
 
     with pytest.raises(ValueError, match="cannot hold a Series"):
         _loads(_with_edited_schema(dumped, edit))
+
+
+class _CountsDeepCopies:
+    copies = 0
+
+    def __deepcopy__(self, memo):
+        type(self).copies += 1
+        return self
+
+
+def test_frame_attrs_are_not_copied_per_column():
+    # pandas copies the attrs into each column taken from a frame, which would
+    # make saving cost columns times the attrs
+    frame = pd.DataFrame({f"c{i}": [1.0] for i in range(20)})
+    frame.attrs = {"meta": _CountsDeepCopies()}
+    _CountsDeepCopies.copies = 0
+    dumps(frame)
+    assert _CountsDeepCopies.copies < 5
+
+
+@pytest.mark.parametrize("kind", ["Index", "Series"])
+def test_names_holding_pandas_objects_cannot_be_saved(kind):
+    # pandas deep copies the names of an Index afresh when copying it: an
+    # Index in the names, a few bytes each in a file, would be copied once per
+    # path to it
+    from sklearn.preprocessing import OrdinalEncoder
+
+    estimator = OrdinalEncoder()
+    estimator.categories_ = [pd.Index(["a"])]
+    obj = (
+        pd.Index([1], name=estimator)
+        if kind == "Index"
+        else pd.Series([1], name=estimator)
+    )
+    with pytest.raises(UnsupportedTypeException, match="name of a pandas"):
+        dumps(obj)
+
+
+@pytest.mark.parametrize("kind", ["Index", "Series", "DataFrame"])
+def test_names_referring_to_pandas_objects_are_refused(kind):
+    inner = {
+        "Index": pd.Index([1]),
+        "Series": pd.Series([1.0]),
+        "DataFrame": pd.DataFrame({"a": [1.0]}),
+    }[kind]
+    dumped = dumps([inner, pd.Index([2], name="x")])
+
+    def edit(schema):
+        first, second = schema["content"]
+        second["content"]["name"] = _reference(first)
+
+    with pytest.raises(ValueError, match="name of a pandas"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "name", ["x", 1, 1.5, None, ("a", 1), pd.Timestamp("2024-01-01"), np.int64(3)]
+)
+def test_plain_names_round_trip(name):
+    for obj in [pd.Index([1], name=name), pd.Series([1.0], name=name)]:
+        loaded = _loads(dumps(obj))
+        assert loaded.name == name

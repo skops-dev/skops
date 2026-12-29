@@ -21,11 +21,12 @@ Values with a numpy dtype are stored as numpy arrays, everything else as lists
 of scalars, and strings with their missing values as a single JSON list, see
 :class:`_Strings`.
 
-The data of a pandas object, its values, codes, mask or columns, is its own:
-the writer saves arrays pandas shares between objects once for each, see
-:func:`_own_arrays`, and the loader refuses a file naming one for two objects,
-see ``_OWNED_ENTRIES``. Indexes and dtypes, which pandas does not change, may
-be shared.
+The data of a pandas object, its values, codes, mask, columns or attrs, is
+its own: the writer saves arrays pandas shares between objects once for each,
+see :func:`_own_arrays`, and the loader refuses a file naming one for two
+objects, see ``_OWNED_ENTRIES``. Indexes and dtypes, which pandas does not
+change, may be shared. The attrs and names, which pandas deep copies, cannot
+hold the pandas objects whose copies start afresh, see ``_MAY_NOT_HOLD``.
 
 pandas is optional and slow to import, so ``skops.io`` does not import it. The
 ``get_state`` handlers are registered when the first pandas object is
@@ -212,8 +213,6 @@ def _pandas_state(
     # prepared the first time, which are then saved as references, rather
     # than copies of its own arrays.
     memo = cast(Any, save_context.memo)
-    if loader in _WITH_ATTRS and memo.get(_IN_ATTRS):
-        raise UnsupportedTypeException(_ATTRS_MESSAGE)
     prepared = memo.setdefault(_PREPARED_DATA, {})
     owned = prepared.setdefault(id(obj), {})
     state_content = {}
@@ -222,13 +221,11 @@ def _pandas_state(
             if key not in owned:
                 owned[key] = _own_arrays(value, save_context)
             value = owned[key]
-        memo[_IN_ATTRS] = memo.get(_IN_ATTRS, 0) + (key == "attrs")
-        try:
-            state_content[key] = get_state(value, save_context)
-        finally:
-            memo[_IN_ATTRS] -= key == "attrs"
-        if key == "attrs" and _refers_to_saving(state_content[key], save_context):
-            raise UnsupportedTypeException(_ATTRS_MESSAGE)
+        state_content[key] = get_state(value, save_context)
+        if key in _MAY_NOT_HOLD and _state_holds(
+            state_content[key], _MAY_NOT_HOLD[key][0], save_context
+        ):
+            raise UnsupportedTypeException(_MAY_NOT_HOLD[key][1])
     return {
         "__class__": class_name,
         "__module__": module,
@@ -237,22 +234,25 @@ def _pandas_state(
     }
 
 
-def _refers_to_saving(state: Any, save_context: SaveContext) -> bool:
-    """Whether ``state`` refers to an object still being saved.
+def _state_holds(
+    state: Any, loaders: tuple[str, ...], save_context: SaveContext
+) -> bool:
+    """Whether ``state``, as written, holds an object of one of ``loaders``.
 
-    For the state of the ``attrs`` of an object, once saved: the objects still
-    being saved are that object and those holding it, see ``get_state``, so
-    such attrs hold the object, which the loaders refuse, see _check_attrs.
-    Objects of the attrs referring to themselves are saved by then. The state
-    is a tree, written once per occurrence, so this costs what is written.
+    For the entries of _MAY_NOT_HOLD of an object, once saved. A reference to
+    an object still being saved counts too: those are the object and the
+    objects holding it, see ``get_state``, so the entry holds the object
+    itself, which the loaders refuse, see _check_holds_none. Objects of the
+    entry referring to themselves are saved by then. The state is a tree,
+    written once per occurrence, so this costs what is written.
     """
     stack = [state]
     while stack:
         node = stack.pop()
-        if isinstance(node, list):
+        if isinstance(node, (list, tuple)):
             stack.extend(node)
         elif isinstance(node, dict):
-            if (
+            if node.get("__loader__") in loaders or (
                 node.get("__loader__") == "CachedNode"
                 and node.get("__id__") in save_context.in_progress
             ):
@@ -454,8 +454,15 @@ def series_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 
 
 def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    import pandas as pd
+
     # Columns sharing one array are each written on their own, see _own_arrays.
-    data = [_values(obj.iloc[:, i]) for i in range(obj.shape[1])]
+    # They are taken from a frame without the attrs, which pandas from 2.2 on
+    # deep copies into each column taken from the frame itself. The
+    # constructor leaves them out on every version so far; cleared anyway.
+    bare = pd.DataFrame(obj, copy=False)
+    bare.attrs = {}
+    data = [_values(bare.iloc[:, i]) for i in range(bare.shape[1])]
     content = {
         "columns": obj.columns,
         "index": obj.index,
@@ -644,20 +651,35 @@ _OWNED_ARRAYS = object()
 # the same for the writer, under which _pandas_state keeps the owned entries
 # it prepared for each object
 _PREPARED_DATA = object()
-# and under which it counts the ``attrs`` being saved, see _ATTRS_MESSAGE
-_IN_ATTRS = object()
-# and under which the loaders keep the nodes _check_attrs visited
-_ATTRS_SEEN = object()
+# and under which the loaders keep the nodes _check_holds_none visited, for
+# each entry of _MAY_NOT_HOLD
+_CHECKED = object()
 
-# The loaders of the objects with ``attrs``, which may not hold such objects:
-# pandas deep copies ``attrs`` on most operations, and a Series or DataFrame
-# deep copies its own ``attrs`` afresh, so objects a file shares between
-# them, a few bytes each, would be copied once per path to them, a number
-# doubling with each level.
-_WITH_ATTRS = ("PandasSeriesNode", "PandasDataFrameNode")
-_ATTRS_MESSAGE = (
-    "The attrs of a pandas Series or DataFrame cannot hold a Series or a DataFrame."
-)
+# The entries which may not hold some pandas objects, with the loaders of
+# these objects and the message of the refusal. pandas deep copies the
+# ``attrs`` of a Series or DataFrame on most operations, and the names of an
+# Index when it is copied, each with a deep copy of its own, which a Series
+# or DataFrame in the attrs, or an Index in the names, starts afresh: objects
+# a file shares between them, a few bytes each, would be copied once per path
+# to them, a number doubling with each level. A Series' name, which pandas
+# gives to the Index of a frame's columns, follows the same rule.
+_MAY_NOT_HOLD = {
+    "attrs": (
+        ("PandasSeriesNode", "PandasDataFrameNode"),
+        "The attrs of a pandas Series or DataFrame cannot hold a Series or a"
+        " DataFrame, nor an object holding them.",
+    ),
+    "name": (
+        (
+            "PandasSeriesNode",
+            "PandasDataFrameNode",
+            "PandasIndexNode",
+            "PandasRangeIndexNode",
+        ),
+        "The name of a pandas Index or Series cannot hold an Index, a Series or"
+        " a DataFrame, nor an object holding them.",
+    ),
+}
 
 # The entries holding the data of a pandas object, each node of which, or of
 # the list it holds, belongs to that object alone: a file naming one array for
@@ -674,17 +696,18 @@ _OWNED_ENTRIES = ("values", "codes", "mask", "data", "attrs")
 _CORRUPTED = "This is probably due to a corrupted or a malicious file."
 
 
-def _check_attrs(attrs: Node, seen: set[int]) -> None:
-    # See _WITH_ATTRS. Run when the object is built, when every node of the
+def _check_holds_none(entry: Node, key: str, seen: set[int]) -> None:
+    # See _MAY_NOT_HOLD. Run when the object is built, when every node of the
     # file is complete, including those still being read when the object was:
-    # its attrs may refer to an object that holds it. ``seen`` is shared by all
-    # the objects of a file, so that every node is visited once, and this costs
-    # what the file holds, whatever the objects it shares; the load stops at
-    # the first Series or DataFrame found.
-    stack: list[Any] = [attrs]
+    # its entry may refer to an object that holds it. ``seen`` is shared by
+    # the objects of a file for each entry, so that every node is visited
+    # once, and this costs what the file holds, whatever the objects it
+    # shares; the load stops at the first object found.
+    loaders, message = _MAY_NOT_HOLD[key]
+    stack: list[Any] = [entry]
     while stack:
         node = stack.pop()
-        if isinstance(node, list):
+        if isinstance(node, (list, tuple)):
             stack.extend(node)
             continue
         if isinstance(node, dict):
@@ -693,8 +716,8 @@ def _check_attrs(attrs: Node, seen: set[int]) -> None:
         if not isinstance(node, Node) or id(node) in seen:
             continue
         seen.add(id(node))
-        if type(node).__name__ in _WITH_ATTRS:
-            raise ValueError(f"{_ATTRS_MESSAGE} {_CORRUPTED}")
+        if type(node).__name__ in loaders:
+            raise ValueError(f"{message} {_CORRUPTED}")
         stack.extend(node.children.values())
         stack.append(getattr(node, "cached", None))
 
@@ -817,9 +840,9 @@ class _PandasNode(Node):
         return _public_name(type(obj))
 
     def _construct(self):
-        if "attrs" in self.content:
-            memo = cast(Any, self._load_context.memo)
-            _check_attrs(self.content["attrs"], memo.setdefault(_ATTRS_SEEN, set()))
+        checked = cast(Any, self._load_context.memo).setdefault(_CHECKED, {})
+        for key in _MAY_NOT_HOLD.keys() & self.content.keys():
+            _check_holds_none(self.content[key], key, checked.setdefault(key, set()))
         # The children first: their errors, e.g. of a trusted object in the
         # attrs of a Series, are their own.
         self._construct_content()
