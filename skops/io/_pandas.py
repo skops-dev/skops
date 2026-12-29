@@ -651,14 +651,26 @@ def datetime_tz_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str
 
 
 def categorical_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    import pandas as pd
+
     # The string form of a categorical dtype does not include its categories.
-    content = {"categories": obj.categories, "ordered": obj.ordered}
+    # pandas keeps the flag as given, e.g. a numpy bool, which would be saved
+    # as an array; None, for no categories, stays None
+    ordered = None if obj.ordered is None else bool(obj.ordered)
+    categories = obj.categories
+    if isinstance(categories, pd.RangeIndex):
+        # loaded as a plain index, see PandasCategoricalDtypeNode
+        categories = pd.Index(np.asarray(categories))
+    content = {"categories": categories, "ordered": ordered}
     return _pandas_state(obj, "PandasCategoricalDtypeNode", content, save_context)
 
 
-# The key under which the loaders record the values they copied, see
-# _PandasNode._claim_values; an object no file can name as an ``__id__``.
+# The keys under which the loaders record, in the memo of the load context,
+# the values they copied and the arrays they made of lists of strings, see
+# _PandasNode._claim_values and _PandasNode._values; objects no file can name
+# as an ``__id__``.
 _COPIED_VALUES = object()
+_STRING_VALUES = object()
 
 
 class _PandasNode(Node):
@@ -688,6 +700,7 @@ class _PandasNode(Node):
     ) -> None:
         super().__init__(state, load_context, trusted)
         self._load_context = load_context
+        self._content: dict[str, Any] | None = None
         trusted = _public_trusted(trusted)
         self.trusted = self._get_trusted(trusted, [])
         declared_ok = (
@@ -732,12 +745,36 @@ class _PandasNode(Node):
         # instance can be any hashable.
         raise NotImplementedError  # pragma: no cover
 
-    def _claim_values(self) -> None:
-        # The loaders that copy their values, the string arrays and the time
-        # zone aware datetime arrays, each need values of their own: one array
-        # named by many of them through its ``__id__`` costs nothing in the
-        # file and a full copy per loader. pandas never writes such sharing.
-        node = self.content["values"]
+    def _values(self, values: Any) -> Any:
+        # _array_values, which makes an object array of a list of strings:
+        # once per list, which many nodes may name through its ``__id__``.
+        if not isinstance(values, list):
+            return _array_values(values)
+        memo = cast(Any, self._load_context.memo)
+        made = memo.setdefault(_STRING_VALUES, {})
+        if id(values) not in made:
+            # the list is kept, so that its id is not reused
+            made[id(values)] = (values, _array_values(values))
+        return made[id(values)][1]
+
+    def _claim_values(self, key: str = "values") -> None:
+        # The loaders that copy their values, e.g. the string arrays, the time
+        # zone aware datetime arrays and the columns of a DataFrame, which
+        # pandas consolidates, each need values of their own: one array named
+        # by many of them through its ``__id__`` costs nothing in the file and
+        # a full copy per loader. skops never writes such sharing; values it
+        # does share, e.g. between an Index and a Series, are not copied.
+        self._claim(self.content[key])
+
+    def _claim_if_copied(self, source: Any, built: Any) -> None:
+        # Claims the values of ``built``, an Index or a Series, if pandas
+        # copied ``source`` to make them, e.g. strings converted to the string
+        # dtype of pandas 3.
+        data = getattr(getattr(built, "array", None), "_ndarray", None)
+        if data is None or not np.may_share_memory(data, source):
+            self._claim_values()
+
+    def _claim(self, node: Node) -> None:
         if isinstance(node, CachedNode):
             node = node.cached
         memo = cast(Any, self._load_context.memo)
@@ -751,7 +788,12 @@ class _PandasNode(Node):
         claimed.add(id(node))
 
     def _construct_content(self) -> dict[str, Any]:
-        return {key: node.construct() for key, node in self.content.items()}
+        # constructed once, in _construct, before the build
+        if self._content is None:
+            self._content = {
+                key: node.construct() for key, node in self.content.items()
+            }
+        return self._content
 
     def _build(self):
         raise NotImplementedError  # pragma: no cover
@@ -762,6 +804,9 @@ class _PandasNode(Node):
         return _public_name(type(obj))
 
     def _construct(self):
+        # The children first: their errors, e.g. of a trusted object in the
+        # attrs of a Series, are their own.
+        self._construct_content()
         try:
             obj = self._build()
         except (TypeError, NotImplementedError, OverflowError) as err:
@@ -798,16 +843,18 @@ class PandasIndexNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
-        values = _array_values(content["values"])
+        values = self._values(content["values"])
         # The dtype is passed to prevent inference, and ``tupleize_cols`` keeps
         # an object Index of tuples from becoming a MultiIndex.
-        return pd.Index(
+        index = pd.Index(
             values,
             dtype=values.dtype,
             name=content["name"],
             tupleize_cols=False,
             copy=False,
         )
+        self._claim_if_copied(values, index)
+        return index
 
 
 class PandasRangeIndexNode(_PandasNode):
@@ -922,7 +969,7 @@ class PandasSeriesNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
-        values, index = _array_values(content["values"]), content["index"]
+        values, index = self._values(content["values"]), content["index"]
         if len(values) != len(index):
             raise ValueError(
                 f"A Series of {len(values)} values cannot have an index of"
@@ -933,6 +980,7 @@ class PandasSeriesNode(_PandasNode):
         series = pd.Series(
             values, index=index, dtype=values.dtype, name=name, copy=False
         )
+        self._claim_if_copied(values, series)
         return _with_frame_content(series, content)
 
 
@@ -955,7 +1003,7 @@ class PandasDataFrameNode(_PandasNode):
         index, column_labels = content["index"], content["columns"]
         # before _array_values, which makes a new array of each list of strings
         _check_distinct(content["data"], "columns of a DataFrame")
-        data = [_array_values(values) for values in content["data"]]
+        data = [self._values(values) for values in content["data"]]
         # Checked before building anything: pd.concat pads columns of
         # different lengths, so one long column and many short ones would
         # take rows times columns of memory before the index is assigned.
@@ -968,6 +1016,9 @@ class PandasDataFrameNode(_PandasNode):
                 " a malicious file."
             )
         if data:
+            # pandas copies the columns into blocks of their dtype
+            for node in cast(ListNode, self.content["data"]).content:
+                self._claim(node)
             # Series with the dtypes of the values, so that nothing is inferred,
             # and without copying the arrays just read from the file
             columns = {
@@ -993,7 +1044,7 @@ class PandasNumpyBackedArrayNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
-        values, tz = _array_values(content["values"]), content["tz"]
+        values, tz = self._values(content["values"]), content["tz"]
         # A DatetimeArray or TimedeltaArray, which ``pd.array`` infers from the
         # dtype of the values on every pandas version.
         kind = "M" if self.class_name == "DatetimeArray" else "m"
@@ -1007,9 +1058,17 @@ class PandasNumpyBackedArrayNode(_PandasNode):
                 "A TimedeltaArray has no time zone. This is probably due to a"
                 " corrupted or a malicious file."
             )
+        if np.datetime_data(values.dtype)[0] not in ("s", "ms", "us", "ns"):
+            # pandas converts other units, and skops writes none of them
+            raise ValueError(
+                f"The values of a {self.class_name} have an unsupported unit,"
+                f" {values.dtype}. This is probably due to a corrupted or a"
+                " malicious file."
+            )
         if tz is not None:
+            # localising copies the values
             self._claim_values()
-        array = pd.array(values)
+        array = pd.array(values, copy=False)
         if tz is not None:
             array = array.tz_localize("UTC").tz_convert(_timezone(tz))
         return array
@@ -1111,7 +1170,12 @@ class PandasCategoricalNode(_PandasNode):
 
         content = self._construct_content()
         codes = _numpy_1d(content["codes"], "codes of a Categorical")
-        return pd.Categorical.from_codes(codes, dtype=content["dtype"])
+        categorical = pd.Categorical.from_codes(codes, dtype=content["dtype"])
+        if not np.shares_memory(categorical.codes, codes):
+            # pandas converted the codes, which skops writes in the type pandas
+            # keeps them in: at most one such copy per array
+            self._claim_values("codes")
+        return categorical
 
 
 _STRING_ARRAYS = ("StringArray", "ArrowStringArray")
@@ -1134,7 +1198,7 @@ class PandasExtensionArrayNode(_PandasNode):
 
         content = self._construct_content()
         self._claim_values()
-        return pd.array(_array_values(content["values"]), dtype=content["dtype"])
+        return pd.array(self._values(content["values"]), dtype=content["dtype"])
 
     def _built_name(self, obj: Any) -> str | None:
         # The class of a string array follows the string storage of the
@@ -1211,7 +1275,13 @@ class PandasCategoricalDtypeNode(_PandasNode):
     _classes = ("CategoricalDtype",)
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"categories": _INDEX_NODES + (JsonNode,), "ordered": (JsonNode,)}
+        # Not a RangeIndex, which holds any number of categories in a few
+        # bytes, all of which pandas materialises on first use, e.g. a repr;
+        # the writer saves one as a plain index.
+        return {
+            "categories": (PandasIndexNode, PandasMultiIndexNode, JsonNode),
+            "ordered": (JsonNode,),
+        }
 
     def _build(self):
         import pandas as pd
@@ -1266,13 +1336,6 @@ _TZ_NODES = (JsonNode, ConstructorFromReduceNode)
 
 
 _registered = False
-
-
-def unsupported_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    raise UnsupportedTypeException(
-        f"Objects of type {get_module(type(obj))}.{type(obj).__name__} are not"
-        " supported: loading them would call pandas with arguments from the file."
-    )
 
 
 def _generic_outside_pandas(func):
@@ -1333,11 +1396,6 @@ def register_if_imported() -> None:
     # StringArray subclasses NumpyExtensionArray, but its numpy form is an
     # object array which loses the string dtype, so it takes the generic path.
     dispatch_functions.append((pd.arrays.StringArray, extension_array_get_state))
-    # Saved through their state, these would be rebuilt by calling pandas with
-    # arguments from the file, which parses strings such as dates and
-    # frequencies; they are not part of what skops supports, see PANDAS_UNSUPPORTED
-    for cls in (pd.Period, pd.Interval, pd.offsets.BaseOffset):
-        dispatch_functions.append((cls, unsupported_get_state))
 
     extensions = pd.api.extensions
     extension_types = (extensions.ExtensionArray, extensions.ExtensionDtype)
@@ -1381,13 +1439,6 @@ PANDAS_TYPES: tuple[str, ...] = tuple(
         }
     )
 )
-
-# Public names of pandas classes that no loader may build, so that a crafted
-# file cannot have them built through a generic loader either, see
-# unsupported_get_state.
-PANDAS_UNSUPPORTED = ("pandas.Period", "pandas.Interval", "pandas.DateOffset")
-for _name in PANDAS_UNSUPPORTED:
-    RESERVED_TYPE_LOADERS[_name] = set()
 
 # The pandas types are only loaded by these loaders, see RESERVED_TYPE_LOADERS:
 # trusting PANDAS_TYPES must not let a generic loader build them, e.g. a

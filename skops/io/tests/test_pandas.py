@@ -1800,30 +1800,6 @@ def test_copied_values_are_not_shared(make):
         _loads(_with_edited_schema(dumped, edit))
 
 
-@pytest.mark.parametrize(
-    "obj",
-    [
-        pd.Period("2024-01", freq="M"),
-        pd.Interval(0, 1),
-        pd.offsets.Day(2),
-        pd.DateOffset(months=1),
-    ],
-    ids=repr,
-)
-def test_parsed_pandas_scalars_are_unsupported(obj):
-    # rebuilt by calling pandas with arguments from the file, which parses
-    # dates and frequencies: refused when saving, and when a file names them
-    with pytest.raises(UnsupportedTypeException, match="not supported"):
-        dumps(obj)
-
-
-@pytest.mark.parametrize("name", ["Period", "Interval", "DateOffset"])
-def test_parsed_pandas_scalars_are_refused_when_loading(name):
-    crafted = _constructor_call_file("pandas", name, "2020Q1", "Q-NOV")
-    with pytest.raises(ValueError, match="cannot be loaded"):
-        get_untrusted_types(data=crafted)
-
-
 def test_class_without_module_name_can_be_saved():
     # a class whose __module__ is None saved before the pandas support
     class NoModule:
@@ -1874,3 +1850,166 @@ def test_local_dateutil_zone_is_unsupported():
     dateutil_tz = pytest.importorskip("dateutil.tz")
     with pytest.raises(UnsupportedTypeException, match="local zone"):
         dumps(pd.DatetimeTZDtype("ns", dateutil_tz.tzlocal()))
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        pd.Period("2024-01", freq="M"),
+        pd.Interval(0, 1),
+        pd.offsets.Day(2),
+        pd.offsets.MonthEnd(),
+        pd.DateOffset(months=1),
+    ],
+    ids=repr,
+)
+def test_other_pandas_scalars_are_saved_through_their_state(obj):
+    # Not built by skops' pandas loaders: saved as before pandas was supported,
+    # under names the user trusts explicitly, as listed
+    dumped = dumps(obj)
+    untrusted = get_untrusted_types(data=dumped)
+    assert untrusted
+    assert not set(untrusted) & set(PANDAS_TYPES)
+    assert loads(dumped, trusted=untrusted) == obj
+
+
+def test_numpy_bool_ordered_flag_round_trips():
+    # pandas keeps the flag as given; it is saved as a bool
+    dtype = pd.CategoricalDtype(["a", "b"], ordered=np.True_)
+    loaded = _loads(dumps(dtype))
+    assert loaded == dtype
+    assert loaded.ordered is True
+
+
+def test_range_categories_are_saved_as_an_index():
+    dtype = pd.CategoricalDtype(pd.RangeIndex(3))
+    assert isinstance(dtype.categories, pd.RangeIndex)
+    loaded = _loads(dumps(dtype))
+    assert loaded == dtype
+    assert not isinstance(loaded.categories, pd.RangeIndex)
+
+
+def test_range_categories_are_refused():
+    # a RangeIndex holds any number of categories in a few bytes, which pandas
+    # materialises on first use
+    dumped = dumps(pd.CategoricalDtype([0, 1, 2]))
+    range_state = json.loads(
+        ZipFile(io.BytesIO(dumps(pd.RangeIndex(10**12)))).read("schema.json")
+    )
+    del range_state["protocol"], range_state["_skops_version"]
+
+    def edit(schema):
+        range_state["__id__"] = 4242
+        schema["content"]["categories"] = range_state
+
+    with pytest.raises(ValueError, match="got PandasRangeIndexNode"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+def test_naive_datetime_values_are_not_copied():
+    # wrapped, not copied: values shared by many arrays cost nothing more
+    values = pd.array(pd.to_datetime(["2024-01-01", "2024-01-02"]))
+    dumped = dumps([values, values.copy()])
+
+    def edit(schema):
+        first, second = schema["content"]
+        second["content"]["values"] = _reference(first["content"]["values"])
+
+    first, second = _loads(_with_edited_schema(dumped, edit))
+    assert np.shares_memory(first._ndarray, second._ndarray)
+
+
+@pytest.mark.parametrize("unit", ["D", "h", "Y"])
+def test_datetime_values_of_other_units_are_refused(unit):
+    dumped = dumps(pd.array(pd.to_datetime(["2024-01-01"])))
+
+    def edit(schema, files):
+        node = schema["content"]["values"]
+        files[node["file"]] = _npy(np.array(["2024-01-01"], dtype=f"M8[{unit}]"))
+
+    with pytest.raises(ValueError, match="unsupported unit"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: pd.Index(["a", "b"], dtype=object),
+        lambda: pd.Series(["a", "b"], dtype=object),
+        lambda: pd.Index(pd.to_datetime(["2024-01-01", "2024-01-02"])),
+    ],
+    ids=["Index", "Series", "DatetimeIndex"],
+)
+def test_values_shared_without_copy_load(make):
+    # values shared by loaders that wrap them cost nothing more
+    dumped = dumps([make(), make()])
+
+    def edit(schema):
+        first, second = schema["content"]
+        second["content"]["values"] = _reference(first["content"]["values"])
+
+    first, second = _loads(_with_edited_schema(dumped, edit))
+    assert np.shares_memory(first.array._ndarray, second.array._ndarray)
+
+
+def test_values_copied_by_pandas_are_not_shared():
+    # pandas copies values it converts, e.g. strings to the string dtype of
+    # pandas 3, or the columns of a DataFrame into blocks
+    frame = pd.DataFrame({"a": [1, 2]})
+    dumped = dumps([frame, frame.copy()])
+
+    def edit(schema):
+        first, second = schema["content"]
+        column = first["content"]["data"]["content"][0]
+        second["content"]["data"]["content"][0] = _reference(column)
+
+    with pytest.raises(ValueError, match="values of another pandas array"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+def test_converted_codes_are_not_shared():
+    # pandas converts codes of another integer type, a copy for each array
+    dumped = dumps([pd.Categorical(["a", "b"]), pd.Categorical(["a", "b"])])
+
+    def edit(schema, files):
+        first, second = schema["content"]
+        codes = first["content"]["codes"]
+        files[codes["file"]] = _npy(np.array([0, 1], dtype=np.int64))
+        second["content"]["codes"] = _reference(codes)
+
+    with pytest.raises(ValueError, match="values of another pandas array"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+def test_void_columns_are_unsupported():
+    with pytest.raises(UnsupportedTypeException, match="not supported"):
+        dumps(pd.Series(np.zeros(2, dtype="V4")))
+
+
+def test_void_codes_are_refused():
+    dumped = dumps(pd.Categorical(["a", "b"]))
+
+    def edit(schema, files):
+        codes = schema["content"]["codes"]
+        files[codes["file"]] = _npy(np.zeros(2, dtype="V1"))
+
+    with pytest.raises(ValueError, match="cannot be loaded as pandas values"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+class _RaisesOnLoad:
+    def __init__(self):
+        self.value = 1
+
+    def __setstate__(self, state):
+        raise TypeError("my own error")
+
+
+def test_errors_of_children_are_not_reported_as_pandas_errors():
+    # only pandas' own build is reported as a corrupted file
+    series = pd.Series([1, 2])
+    series.attrs["obj"] = _RaisesOnLoad()
+    dumped = dumps(series)
+    trusted = [*TRUSTED, *get_untrusted_types(data=dumped)]
+    with pytest.raises(TypeError, match="my own error"):
+        loads(dumped, trusted=trusted)

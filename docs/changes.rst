@@ -79,12 +79,12 @@ v0.17
   saved. The pyarrow backed arrays and dtypes, those with an ``ArrowDtype``,
   the period, interval and sparse arrays, dtypes and indexes, the plain
   ``NumpyExtensionArray``, the named and local time zones of dateutil are
-  not supported yet. The ``Period``, ``Interval`` and date offset scalars,
-  which earlier versions saved through their state, are now refused, since
-  pandas would build them by parsing strings from the file. Files written by
-  earlier versions of skops with pandas 3 that hold pandas objects saved them
-  through their state, and are refused as possibly malicious; those versions
-  could not load most of them back either, so save the original objects again.
+  not supported yet. Other pandas objects, such as ``Period``, ``Interval``
+  and date offsets, are saved through their state as before. Files written by
+  earlier versions of skops with pandas 3 that hold the pandas types above
+  saved them through their state, and are refused as possibly malicious; those
+  versions could not load most of them back either, so save the original
+  objects again.
   :pr:`552` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to
