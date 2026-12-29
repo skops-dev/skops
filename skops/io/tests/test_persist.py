@@ -1,9 +1,11 @@
 import array
+import copyreg
 import importlib
 import inspect
 import io
 import json
 import operator
+import os
 import re
 import struct
 import sys
@@ -3066,21 +3068,27 @@ def test_defaultdict_subclass_with_any_constructor_and_state(obj):
     assert loaded_obj.__dict__ == obj.__dict__
 
 
-@pytest.mark.parametrize("args", [[JSON_ONE, JSON_ONE], [JSON_ONE]])
-def test_defaultdict_subclass_with_more_arguments_is_rejected(args):
+@pytest.mark.parametrize(
+    "change", [{"args": [JSON_ONE, JSON_ONE]}, {"kwargs": {"x": JSON_ONE}}]
+)
+def test_defaultdict_subclass_with_more_arguments_is_rejected(change):
     # ``defaultdict.__init__`` would take more arguments as items
     obj = DefaultDictNoArgs2()
     obj.tag = "t"
     schema = _schema_of(dumps(obj))
-    schema["args"] = args
-    data = _file_of(schema)
-    if len(args) == 1:
-        # one argument is the default factory, which must be callable
-        with pytest.raises(TypeError, match="callable"):
-            loads(data, trusted=[DefaultDictNoArgs2])
-        return
+    assert schema["call"] == "defaultdict"
+    schema.update(change)
     with pytest.raises(ValueError, match="at most the default factory"):
-        loads(data, trusted=[DefaultDictNoArgs2])
+        get_untrusted_types(data=_file_of(schema))
+
+
+def test_defaultdict_subclass_with_a_factory_which_is_not_callable():
+    obj = DefaultDictNoArgs2()
+    obj.tag = "t"
+    schema = _schema_of(dumps(obj))
+    schema["args"] = [JSON_ONE]
+    with pytest.raises(TypeError, match="callable"):
+        loads(_file_of(schema), trusted=[DefaultDictNoArgs2])
 
 
 def _rebuild_defaultdict(cls, items):
@@ -3105,18 +3113,68 @@ def test_defaultdict_subclass_reducing_to_another_callable_keeps_its_factory():
     assert loaded_obj.default_factory is list
 
 
-class ReducingWithArgsItsConstructorRejects:
-    def __init__(self, a):
-        self.a = a
+class DefaultDictWithNewArgs(defaultdict):
+    tag: object
+
+    def __new__(cls, tag, **kwargs):
+        obj = super().__new__(cls)
+        obj.tag = tag
+        return obj
+
+    def __init__(self, tag, **kwargs):
+        super().__init__()
 
     def __reduce__(self):
-        return type(self), (1, 2)
+        # pickle's own form for an object created with ``__new__`` arguments
+        return (
+            getattr(copyreg, "__newobj__"),
+            (type(self), self.tag),
+            None,
+            None,
+            iter(self.items()),
+        )
 
 
-def test_reduce_to_a_call_the_constructor_rejects_is_refused():
-    # It would fail when loading, as it does with pickle.
-    with pytest.raises(UnsupportedTypeException, match="constructor does not accept"):
-        dumps(ReducingWithArgsItsConstructorRejects(1))
+class DefaultDictWithNewKwargs(DefaultDictWithNewArgs):
+    def __reduce_ex__(self, protocol):
+        return (
+            getattr(copyreg, "__newobj_ex__"),
+            (type(self), (self.tag,), {"flag": True}),
+            None,
+            None,
+            iter(self.items()),
+        )
+
+
+@pytest.mark.parametrize("tag", ["t", dict])
+@pytest.mark.parametrize("cls", [DefaultDictWithNewArgs, DefaultDictWithNewKwargs])
+def test_defaultdict_subclass_created_with_new_arguments(cls, tag):
+    # The arguments are given to ``__new__``, as pickle does, and not taken
+    # for the default factory.
+    obj = cls(tag)
+    obj["a"] = 1
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is cls
+    assert loaded_obj == obj
+    assert loaded_obj.tag is tag
+    assert loaded_obj.default_factory is None
+
+
+def test_call_defaultdict_of_another_type_is_rejected():
+    schema = _schema_of(dumps({"a": 1}))
+    schema["call"] = "defaultdict"
+    with pytest.raises(ValueError, match="Expected a defaultdict for the call"):
+        loads(_file_of(schema), trusted=[dict])
+
+
+def test_struct_sequence():
+    # it reduces to a call of its class with two arguments, which its text
+    # signature does not show
+    obj = os.stat_result(range(10))
+    loaded_obj = loads(dumps(obj), trusted=[os.stat_result])
+    assert loaded_obj == obj
+    assert type(loaded_obj) is os.stat_result
 
 
 def _consume_nodes(nodes, *args, **kwargs) -> None:

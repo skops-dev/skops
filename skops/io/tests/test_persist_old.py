@@ -383,7 +383,7 @@ def test_general_nodes_v2_not_in_current_protocol(obj, loader):
     trusted = get_untrusted_types(data=dumps(obj))
     if loader == "ObjectNode":
         # read by the current ObjectNode, which requires the "call" entry
-        with pytest.raises(ValueError, match="Expected 'type' or 'new'"):
+        with pytest.raises(ValueError, match="Expected 'type', 'new' or 'defaultdict'"):
             loads(data, trusted=trusted)
         return
     with pytest.raises(TypeError, match=f"Can't find loader {loader}"):

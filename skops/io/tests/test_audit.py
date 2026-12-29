@@ -214,8 +214,8 @@ def test_method_node_invalid_state():
 @pytest.mark.parametrize(
     "key, value, msg",
     [
-        ("call", "eval", "Expected 'type' or 'new' as the call of an object"),
-        ("call", None, "Expected 'type' or 'new' as the call of an object"),
+        ("call", "eval", "Expected 'type', 'new' or 'defaultdict' as the call"),
+        ("call", None, "Expected 'type', 'new' or 'defaultdict' as the call"),
         ("args", {}, "Expected a list as the arguments of an object"),
         ("kwargs", [], "Expected a dict as the keyword arguments of an object"),
         ("listitems", {}, "Expected a list as the list items of an object"),

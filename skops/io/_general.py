@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copyreg
-import inspect
 import io
 import json
 import operator
@@ -176,8 +175,11 @@ class _Reduced:
 
     The object is ``cls(*args, **kwargs)`` if ``call`` is ``"type"``, and
     ``cls.__new__(cls, *args, **kwargs)`` if it is ``"new"``, where ``cls`` is
-    the type of the object. ``listitems`` are then added to it, ``dictitems``
-    set on it, and ``state`` given to it, in this order, as pickle does.
+    the type of the object. A ``defaultdict`` subclass uses ``"defaultdict"``:
+    ``cls.__new__(cls)``, initialized with ``defaultdict.__init__(obj, *args)``,
+    where ``args`` is its default factory, if it has one. ``listitems`` are
+    then added to it, ``dictitems`` set on it, and ``state`` given to it, in
+    this order, as pickle does.
     """
 
     call: str
@@ -216,30 +218,13 @@ def _has_inherited_dict_reduce(obj: Any) -> bool:
     )
 
 
-def _check_constructor_takes(cls: type, *args: Any) -> None:
-    """Refuse ``cls`` if it cannot be called with ``args`` when loading."""
-    try:
-        signature = inspect.signature(cls)
-    except (TypeError, ValueError):
-        # no signature to check, e.g. of some extension types
-        return
-    try:
-        signature.bind(*args)
-    except TypeError as err:
-        raise UnsupportedTypeException(
-            f"Objects of type {cls.__name__} are not supported, since they are"
-            f" created by calling their class with {len(args)} argument(s),"
-            f" which its constructor does not accept: {err}"
-        ) from err
-
-
-def _default_factory_args(obj: Any) -> tuple[Any, ...]:
-    """The arguments a ``defaultdict`` created with ``__new__`` is initialized
-    with, see ``ObjectNode._construct``: its default factory, if it has one.
+def _new_defaultdict(obj: defaultdict, **kwargs: Any) -> _Reduced:
+    """``obj`` created with ``__new__`` and given its default factory by the
+    built-in ``defaultdict.__init__``, see ``ObjectNode._construct``, so that
+    the constructor of a subclass, whatever it takes, is not called.
     """
-    if isinstance(obj, defaultdict) and obj.default_factory is not None:
-        return (obj.default_factory,)
-    return ()
+    args = () if obj.default_factory is None else (obj.default_factory,)
+    return _Reduced(call="defaultdict", args=args, **kwargs)
 
 
 def _reduce_override(obj: Any) -> _Reduced | None:
@@ -264,14 +249,12 @@ def _reduce_override(obj: Any) -> _Reduced | None:
         # whose constructor takes other arguments does not accept, and without
         # the attributes of a subclass. Like any other dict (subclass), it is
         # created with ``__new__`` and filled in place instead, and given its
-        # attributes; a ``defaultdict`` gets its default factory as the
-        # argument of ``defaultdict.__init__``, see ``ObjectNode._construct``.
-        return _Reduced(
-            call="new",
-            args=_default_factory_args(obj),
-            state=_default_state(obj),
-            dictitems=list(obj.items()),
-        )
+        # attributes; a ``defaultdict`` also gets its default factory back.
+        state = _default_state(obj)
+        dictitems = list(obj.items())
+        if isinstance(obj, defaultdict):
+            return _new_defaultdict(obj, state=state, dictitems=dictitems)
+        return _Reduced(call="new", state=state, dictitems=dictitems)
     if cls is operator.methodcaller:
         # With keyword arguments, ``methodcaller`` reduces to a call of
         # ``partial(methodcaller, name, **kwargs)``, not of its class.
@@ -340,8 +323,6 @@ def _reduce(obj: Any) -> _Reduced | None:
 
     if setter is None and isinstance(args, tuple):
         if func is cls:
-            # it would fail when loading, as it does with pickle
-            _check_constructor_takes(cls, *args)
             return _Reduced("type", args, {}, state, listitems, dictitems)
         if func is _NEWOBJ and args[:1] == (cls,):
             return _Reduced("new", args[1:], {}, state, listitems, dictitems)
@@ -402,13 +383,16 @@ def _fallback_reduce(obj: Any) -> _Reduced:
     """
     listitems = list(obj) if isinstance(obj, list) else None
     dictitems = list(obj.items()) if isinstance(obj, dict) else None
-    reduced = _Reduced(
-        call="new",
-        args=_immutable_value(obj) or _default_factory_args(obj),
-        state=_default_state(obj),
-        listitems=listitems,
-        dictitems=dictitems,
-    )
+    if isinstance(obj, defaultdict):
+        reduced = _new_defaultdict(obj, state=_default_state(obj), dictitems=dictitems)
+    else:
+        reduced = _Reduced(
+            call="new",
+            args=_immutable_value(obj),
+            state=_default_state(obj),
+            listitems=listitems,
+            dictitems=dictitems,
+        )
     _check_fallback(obj, reduced)
     return reduced
 
@@ -558,10 +542,10 @@ class ObjectNode(Node):
     The state is written by ``object_get_state``, with these entries:
 
     - ``call``: ``"type"`` to call the class with ``args`` and ``kwargs``, and
-      ``"new"`` to call its ``__new__`` with them instead. A ``defaultdict``
-      (subclass) is created with ``__new__`` alone and then given its default
-      factory, the one argument, with the built-in ``defaultdict.__init__``,
-      so that its own constructor is not called.
+      ``"new"`` to call its ``__new__`` with them instead. ``"defaultdict"``
+      creates a ``defaultdict`` (subclass) with ``__new__`` alone and gives it
+      its default factory, the one argument if any, with the built-in
+      ``defaultdict.__init__``, so that its own constructor is not called.
     - ``args`` and ``kwargs``, optional: the arguments of that call.
     - ``listitems``, optional: items added to the object with ``extend``, or
       ``append`` if it has no ``extend``; a set gets them with ``set.update``.
@@ -584,10 +568,11 @@ class ObjectNode(Node):
         # ``is_self_safe``.
         self.trusted = self._get_trusted(trusted, [])
         self.call = state.get("call")
-        if self.call not in ("type", "new"):
+        if self.call not in ("type", "new", "defaultdict"):
             raise ValueError(
-                f"Expected 'type' or 'new' as the call of an object, got {self.call!r}."
-                " This is probably due to a corrupted or a malicious file."
+                "Expected 'type', 'new' or 'defaultdict' as the call of an object,"
+                f" got {self.call!r}. This is probably due to a corrupted or a"
+                " malicious file."
             )
         self.args = _get_tree_list(
             state.get("args", []), load_context, trusted, "arguments"
@@ -603,6 +588,13 @@ class ObjectNode(Node):
             key: get_tree(value, load_context, trusted=trusted)
             for key, value in kwargs.items()
         }
+        if self.call == "defaultdict" and (len(self.args) > 1 or self.kwargs):
+            # ``defaultdict.__init__`` would take more as items
+            raise ValueError(
+                "Expected at most the default factory as the argument of the call"
+                " 'defaultdict'. This is probably due to a corrupted or a malicious"
+                " file."
+            )
         self.listitems = _get_tree_list(
             state.get("listitems", []), load_context, trusted, "list items"
         )
@@ -691,11 +683,10 @@ class ObjectNode(Node):
         kwargs = {key: value.construct() for key, value in self.kwargs.items()}
         if self.call == "type":
             instance = cls(*args, **kwargs)
-        elif isinstance(cls, type) and issubclass(cls, defaultdict):
-            if len(args) > 1 or kwargs:
-                # ``defaultdict.__init__`` would take more as items
+        elif self.call == "defaultdict":
+            if not (isinstance(cls, type) and issubclass(cls, defaultdict)):
                 raise ValueError(
-                    f"Expected at most the default factory as the argument of"
+                    f"Expected a defaultdict for the call 'defaultdict', got"
                     f" {self.format()}. This is probably due to a corrupted or a"
                     " malicious file."
                 )
