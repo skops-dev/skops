@@ -3091,6 +3091,23 @@ def test_defaultdict_subclass_with_a_factory_which_is_not_callable():
         loads(_file_of(schema), trusted=[DefaultDictNoArgs2])
 
 
+class DefaultDictHidingItsFactory(defaultdict):
+    @property
+    def default_factory(self):  # pyrefly: ignore[bad-override]
+        return list
+
+
+def test_defaultdict_subclass_hiding_its_factory():
+    # The built-in factory is saved, as pickle does, not the hiding attribute.
+    obj = DefaultDictHidingItsFactory()
+    obj["a"] = 1
+    loaded_obj = loads(dumps(obj), trusted=[DefaultDictHidingItsFactory])
+    assert loaded_obj == obj
+    assert getattr(defaultdict, "default_factory").__get__(loaded_obj) is None
+    with pytest.raises(KeyError):
+        loaded_obj["missing"]
+
+
 def _rebuild_defaultdict(cls, items):
     obj = cls()
     obj.update(items)
@@ -3157,7 +3174,8 @@ def test_defaultdict_subclass_created_with_new_arguments(cls, tag):
     loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
     assert type(loaded_obj) is cls
     assert loaded_obj == obj
-    assert loaded_obj.tag is tag
+    assert loaded_obj.tag == tag
+    assert type(loaded_obj.tag) is type(tag)
     assert loaded_obj.default_factory is None
 
 

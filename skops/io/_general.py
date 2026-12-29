@@ -223,7 +223,9 @@ def _new_defaultdict(obj: defaultdict, **kwargs: Any) -> _Reduced:
     built-in ``defaultdict.__init__``, see ``ObjectNode._construct``, so that
     the constructor of a subclass, whatever it takes, is not called.
     """
-    args = () if obj.default_factory is None else (obj.default_factory,)
+    # the built-in attribute, which a subclass could hide
+    factory = getattr(defaultdict, "default_factory").__get__(obj)
+    args = () if factory is None else (factory,)
     return _Reduced(call="defaultdict", args=args, **kwargs)
 
 
