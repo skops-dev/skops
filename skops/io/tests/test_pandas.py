@@ -278,7 +278,7 @@ def test_duplicate_labels_flag_is_validated():
     def edit(schema):
         schema["content"]["allows_duplicate_labels"]["content"] = "false"
 
-    with pytest.raises(pd.errors.DuplicateLabelError):
+    with pytest.raises(ValueError, match="Index has duplicates"):
         _loads(_with_edited_schema(dumped, edit))
 
 
@@ -1406,7 +1406,7 @@ def test_columns_referring_to_one_array_are_refused(values):
         data = schema["content"]["data"]["content"]
         data[1] = data[2] = _reference(data[0])
 
-    with pytest.raises(ValueError, match="same array more than once"):
+    with pytest.raises(ValueError, match="also an array of another object"):
         _loads(_with_edited_schema(dumped, edit))
 
 
@@ -1429,7 +1429,7 @@ def test_multiindex_codes_referring_to_one_array_are_refused():
         codes = schema["content"]["codes"]["content"]
         codes[1] = _reference(codes[0])
 
-    with pytest.raises(ValueError, match="same array more than once"):
+    with pytest.raises(ValueError, match="also an array of another object"):
         _loads(_with_edited_schema(dumped, edit))
 
 
@@ -1478,13 +1478,21 @@ def test_multiindex_is_validated():
     with pytest.raises(ValueError, match="must be integers"):
         _loads(_with_edited_files(dumped, float_codes))
 
-    def nan_level(schema, files):
-        level = schema["content"]["levels"]["content"][0]["content"]["values"]
-        files[level["file"]] = _npy(np.array([0.0, np.nan]))
+    def array_level(schema, files):
+        level = schema["content"]["levels"]["content"][0]
+        level.update(level["content"]["values"])
+        del level["content"]
 
-    float_index = pd.MultiIndex.from_arrays([[1.0, 0.0]])
-    with pytest.raises(ValueError, match="cannot hold missing values"):
-        _loads(_with_edited_files(dumps(float_index), nan_level))
+    with pytest.raises(ValueError, match="must be indexes"):
+        _loads(_with_edited_files(dumped, array_level))
+
+    def short_codes(schema, files):
+        files[schema["content"]["codes"]["content"][0]["file"]] = _npy(
+            np.array([0], dtype=np.int8)
+        )
+
+    with pytest.raises(ValueError, match="codes of one length"):
+        _loads(_with_edited_files(dumped, short_codes))
     # a sortorder that holds is kept
     index = pd.MultiIndex(levels=[[0, 1]], codes=[[0, 1]], sortorder=1)
     assert _loads(dumps(index)).sortorder == 1
@@ -1796,7 +1804,7 @@ def test_copied_values_are_not_shared(make):
         first, second = schema["content"]
         second["content"]["values"] = _reference(first["content"]["values"])
 
-    with pytest.raises(ValueError, match="values of another pandas array"):
+    with pytest.raises(ValueError, match="also an array of another object"):
         _loads(_with_edited_schema(dumped, edit))
 
 
@@ -1906,19 +1914,6 @@ def test_range_categories_are_refused():
         _loads(_with_edited_schema(dumped, edit))
 
 
-def test_naive_datetime_values_are_not_copied():
-    # wrapped, not copied: values shared by many arrays cost nothing more
-    values = pd.array(pd.to_datetime(["2024-01-01", "2024-01-02"]))
-    dumped = dumps([values, values.copy()])
-
-    def edit(schema):
-        first, second = schema["content"]
-        second["content"]["values"] = _reference(first["content"]["values"])
-
-    first, second = _loads(_with_edited_schema(dumped, edit))
-    assert np.shares_memory(first._ndarray, second._ndarray)
-
-
 @pytest.mark.parametrize("dtype", ["M8[D]", "M8[h]", "M8[Y]", "M8[2ns]", ">M8[ns]"])
 def test_datetime_values_of_other_units_are_refused(dtype):
     # pandas converts them, a copy per array, or refuses them
@@ -1928,29 +1923,8 @@ def test_datetime_values_of_other_units_are_refused(dtype):
         node = schema["content"]["values"]
         files[node["file"]] = _npy(np.array(["2024-01-01"], dtype=dtype))
 
-    with pytest.raises(ValueError, match="unsupported unit"):
+    with pytest.raises(ValueError, match="unsupported unit|cannot be loaded as"):
         _loads(_with_edited_files(dumped, edit))
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: pd.Index(["a", "b"], dtype=object),
-        lambda: pd.Series(["a", "b"], dtype=object),
-        lambda: pd.Index(pd.to_datetime(["2024-01-01", "2024-01-02"])),
-    ],
-    ids=["Index", "Series", "DatetimeIndex"],
-)
-def test_values_shared_without_copy_load(make):
-    # values shared by loaders that wrap them cost nothing more
-    dumped = dumps([make(), make()])
-
-    def edit(schema):
-        first, second = schema["content"]
-        second["content"]["values"] = _reference(first["content"]["values"])
-
-    first, second = _loads(_with_edited_schema(dumped, edit))
-    assert np.shares_memory(first.array._ndarray, second.array._ndarray)
 
 
 def test_converted_codes_are_not_shared():
@@ -1963,7 +1937,7 @@ def test_converted_codes_are_not_shared():
         files[codes["file"]] = _npy(np.array([0, 1], dtype=np.int64))
         second["content"]["codes"] = _reference(codes)
 
-    with pytest.raises(ValueError, match="values of another pandas array"):
+    with pytest.raises(ValueError, match="also an array of another object"):
         _loads(_with_edited_files(dumped, edit))
 
 
@@ -2032,6 +2006,22 @@ def _frame():
         lambda: (lambda idx: [idx, idx.rename("n")])(_frame().index),
         lambda: (lambda a: [pd.Series(a), pd.Index(a)])(pd.array([1, 2], "Int64")),
     ],
+    ids=[
+        "frame-and-columns-of-another",
+        "frame-and-its-columns",
+        "shallow-copy",
+        "deep-copy",
+        "slices",
+        "head",
+        "set-index-Int64",
+        "set-index-category",
+        "Int64-to-frame",
+        "category-to-frame",
+        "category-shallow-copy",
+        "tz-shallow-copy",
+        "index-rename",
+        "Int64-series-and-index",
+    ],
 )
 def test_objects_sharing_values_round_trip(make):
     # The values skops shares between the objects it writes, e.g. a DataFrame
@@ -2060,5 +2050,140 @@ def test_shared_values_of_string_arrays_are_refused_in_a_frame():
             column["content"]["values"]
         )
 
-    with pytest.raises(ValueError, match="values of another pandas array"):
+    with pytest.raises(ValueError, match="also an array of another object"):
         _loads(_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: pd.Index(["a", "b"], dtype=object),
+        lambda: pd.Series([1.0, 2.0]),
+        lambda: pd.Index(pd.to_datetime(["2024-01-01", "2024-01-02"])),
+        lambda: pd.array(pd.to_datetime(["2024-01-01", "2024-01-02"])),
+        lambda: pd.array([1, None], dtype="Int64"),
+    ],
+    ids=["Index", "Series", "DatetimeIndex", "DatetimeArray", "IntegerArray"],
+)
+def test_arrays_of_pandas_objects_are_their_own(make):
+    # pandas may copy the values of each object, e.g. to convert them, so a
+    # file naming one array for many objects is refused while it is read
+    dumped = dumps([make(), make()])
+
+    def edit(schema):
+        first, second = schema["content"]
+        second["content"]["values"] = first["content"]["values"]
+
+    with pytest.raises(ValueError, match="also an array of another object"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+def test_shared_arrays_are_written_for_each_object():
+    # an array pandas shares between objects, e.g. before pandas 3 a frame and
+    # its column, is written for each of them
+    values = np.arange(3.0)
+    objs = [pd.Series(values, copy=False), pd.Index(values, copy=False), values]
+    loaded = _loads(dumps(objs))
+    _assert_vals_equal(objs, loaded)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: (
+            pd.DataFrame({"a": [1, 1, None], "b": [1, 2, 3]})
+            .groupby(["a", "b"], dropna=False)
+            .size()
+        ),
+        lambda: pd.DataFrame({"a": [1.0, None], "b": ["x", "y"]}).value_counts(
+            dropna=False
+        ),
+    ],
+    ids=["groupby", "value_counts"],
+)
+def test_multiindex_levels_with_missing_values_round_trip(make):
+    # pandas puts a missing value in a level, with codes pointing at it
+    obj = make()
+    _assert_vals_equal(obj, _loads(dumps(obj)))
+
+
+def test_string_array_class_follows_its_storage():
+    dumped = dumps(pd.array(["a", "b"], dtype=pd.StringDtype("python")))
+
+    def edit(schema):
+        schema["content"]["dtype"]["content"]["storage"]["content"] = json.dumps(
+            "pyarrow"
+        )
+
+    with pytest.raises(ValueError, match="cannot have the storage"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+def test_string_array_values_are_a_list_of_strings():
+    # an array of numbers would be turned into strings one by one
+    dumped = dumps(pd.array(["a", "b"], dtype="string"))
+
+    def edit(schema, files):
+        node = schema["content"]["values"]
+        node.update(
+            {
+                "__class__": "ndarray",
+                "__module__": "numpy",
+                "__loader__": "NdArrayNode",
+                "type": "numpy",
+                "shape": "[2]",
+                "file": "values.npy",
+            }
+        )
+        node.pop("content"), node.pop("is_json")
+        files["values.npy"] = _npy(np.arange(2))
+
+    with pytest.raises(ValueError, match="Expected a node of type"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+def test_fixed_width_string_values_are_refused():
+    # skops saves strings as lists; numpy strings would become a Python object
+    # per item
+    dumped = dumps(pd.Index([1.0, 2.0]))
+
+    def edit(schema, files):
+        files[schema["content"]["values"]["file"]] = _npy(np.array(["a", "b"]))
+
+    with pytest.raises(ValueError, match="cannot be loaded as pandas values"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+def test_nan_strings_keep_nan_without_a_nan_string_dtype():
+    # pandas versions without strings with NaN as missing value keep them in
+    # an object array, with NaN as missing value too
+    from skops.io._pandas import _string_dtype
+
+    dumped = dumps(pd.array(["a", None], dtype=pd.StringDtype("python")))
+
+    def edit(schema):
+        schema["content"]["dtype"]["content"]["na_value"]["content"] = json.dumps("NaN")
+
+    loaded = _loads(_with_edited_schema(dumped, edit))
+    assert loaded[0] == "a"
+    if _string_dtype("python", nan=True) == np.dtype(object):
+        assert loaded[1] is np.nan or loaded[1] != loaded[1]
+
+
+def test_saving_does_not_need_pandas_importable(monkeypatch):
+    # a test suite may hide pandas, e.g. with sys.modules["pandas"] = None
+    import skops.io._pandas as pandas_module
+
+    monkeypatch.setattr(pandas_module, "_registered", False)
+    monkeypatch.setitem(sys.modules, "pandas", None)
+    assert loads(dumps({"a": 1})) == {"a": 1}
+
+
+def test_zoneinfo_subclasses_are_saved_as_zoneinfo():
+    class Zone(zoneinfo.ZoneInfo):
+        pass
+
+    dtype = pd.DatetimeTZDtype("ns", Zone("Europe/Berlin"))
+    loaded = _loads(dumps(dtype))
+    assert type(loaded.tz) is zoneinfo.ZoneInfo
+    assert loaded.tz.key == "Europe/Berlin"

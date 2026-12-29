@@ -75,7 +75,8 @@ v0.17
   more than the pandas names. The dtypes are kept, including the missing value
   and, with pyarrow installed, the storage of a string dtype, and so are the
   ``attrs`` and ``flags`` of a Series or DataFrame; the ``freq`` of an index
-  is not. The pandas classes themselves, rather than their instances, cannot be
+  is not. Arrays shared between pandas objects are saved for each of them. The
+  pandas classes themselves, rather than their instances, cannot be
   saved. The pyarrow backed arrays and dtypes, those with an ``ArrowDtype``,
   the period, interval and sparse arrays, dtypes and indexes, the plain
   ``NumpyExtensionArray``, the named and local time zones of dateutil are

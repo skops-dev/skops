@@ -209,9 +209,35 @@ def _pandas_state(
         "__module__": module,
         "__loader__": loader,
         "content": {
-            key: get_state(value, save_context) for key, value in content.items()
+            key: get_state(_own_arrays(value, save_context), save_context)
+            for key, value in content.items()
         },
     }
+
+
+def _own_arrays(value: Any, save_context: SaveContext) -> Any:
+    """``value``, with a copy of each numpy array already saved.
+
+    The arrays of a pandas object, e.g. the values of a Series, the columns of
+    a DataFrame or the codes of a MultiIndex, are written for it alone, since
+    the loader refuses a pandas object whose arrays are those of another
+    object, see ``_PandasNode._check_own_arrays``. pandas shares arrays
+    between objects, e.g. a DataFrame and one of its columns before pandas 3.
+    """
+    if isinstance(value, (np.ndarray, np.generic)):
+        return value.copy() if id(value) in save_context.memo else value
+    if type(value) is list:
+        seen: set[int] = set()
+        items = []
+        for item in value:
+            item = _own_arrays(item, save_context)
+            if isinstance(item, np.ndarray):
+                if id(item) in seen:
+                    item = item.copy()
+                seen.add(id(item))
+            items.append(item)
+        return items
+    return value
 
 
 def _values(obj: Any) -> Any:
@@ -293,12 +319,17 @@ def _array_values(values: Any) -> Any:
 
 
 def _check_item_size(values: Any) -> None:
-    # A numpy dtype whose items take no bytes, e.g. "<U0", holds any number of
-    # items in a file of a few hundred bytes, while pandas allocates for every
-    # one of them. pandas never writes these, nor void items.
+    # Numpy dtypes skops never writes for pandas values, which pandas turns
+    # into far more memory than the file holds: items of no bytes, e.g. "<U0",
+    # any number of which fit in a few hundred bytes; fixed width strings,
+    # which become a Python object per item, strings being saved as lists;
+    # void items; and dates and durations in another byte order, which pandas
+    # converts.
     dtype = values.dtype
     if isinstance(dtype, np.dtype) and (
-        dtype.kind == "V" or (dtype.itemsize == 0 and len(values))
+        dtype.kind in "VU"
+        or (dtype.itemsize == 0 and len(values))
+        or (dtype.kind in "Mm" and not dtype.isnative)
     ):
         raise ValueError(
             f"Arrays of dtype {dtype} cannot be loaded as pandas values. This is"
@@ -316,19 +347,6 @@ def _numpy_1d(values: Any, what: str) -> np.ndarray:
         )
     _check_item_size(values)
     return values
-
-
-def _check_distinct(values: list[Any], what: str) -> None:
-    # Arrays a file names once each. A file can refer to one array many times
-    # through its ``__id__``, which costs it nothing, while pandas copies every
-    # occurrence, e.g. pd.concat for the columns of a DataFrame: rows times
-    # columns of memory from a file of rows plus columns. The writers never
-    # repeat an array there, see dataframe_get_state.
-    if len({id(value) for value in values}) != len(values):
-        raise ValueError(
-            f"The {what} refer to the same array more than once. This is probably"
-            " due to a corrupted or a malicious file."
-        )
 
 
 def _is_lexsorted(codes: list[np.ndarray]) -> bool:
@@ -399,17 +417,9 @@ def series_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 
 
 def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    # Columns can share one array, e.g. after ``pd.concat([s, s], axis=1)``,
-    # or ``df["b"] = df["a"]`` for an extension column on pandas 3. Each is
-    # written on its own, since the loader refuses a frame whose columns refer
-    # to one array, see _check_distinct.
-    data, seen = [], set()
-    for i in range(obj.shape[1]):
-        values = _values(obj.iloc[:, i])
-        if id(values) in seen:
-            values = values.copy()
-        seen.add(id(values))
-        data.append(values)
+    # Columns sharing one array, e.g. after ``pd.concat([s, s], axis=1)``,
+    # are each written on their own, see _own_arrays.
+    data = [_values(obj.iloc[:, i]) for i in range(obj.shape[1])]
     content = {
         "columns": obj.columns,
         "index": obj.index,
@@ -445,7 +455,8 @@ def _zone(tz: Any) -> str | zoneinfo.ZoneInfo:
                 " supported, since their time zone data cannot be loaded from a"
                 " key; create the zone with ZoneInfo(key) instead."
             ) from err
-        return tz
+        # a subclass, e.g. pendulum's, as the zone of its key
+        return tz if type(tz) is zoneinfo.ZoneInfo else zoneinfo.ZoneInfo(tz.key)
     if type(tz).__module__.partition(".")[0] == "dateutil" and type(tz).__name__ in (
         "tzlocal",
         "tzwinlocal",
@@ -665,12 +676,13 @@ def categorical_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str
     return _pandas_state(obj, "PandasCategoricalDtypeNode", content, save_context)
 
 
-# The keys under which the loaders record, in the memo of the load context,
-# the values they copied and the arrays they made of lists of strings, see
-# _PandasNode._claim_values and _PandasNode._values; objects no file can name
-# as an ``__id__``.
-_COPIED_VALUES = object()
-_STRING_VALUES = object()
+# The key under which the loaders record, in the memo of the load context, the
+# array nodes pandas objects hold, see _PandasNode._check_own_arrays: an object
+# no file can name as an ``__id__``, nodes being kept there for the whole load.
+_OWNED_ARRAYS = object()
+
+# the end of the messages of the loaders' errors
+_CORRUPTED = "This is probably due to a corrupted or a malicious file."
 
 
 class _PandasNode(Node):
@@ -731,6 +743,7 @@ class _PandasNode(Node):
             for key, value in state["content"].items()
         }
         self.children = dict(self.content)
+        self._check_own_arrays()
         zone = self.content.get("tz")
         if isinstance(zone, ConstructorFromReduceNode) and (
             f"{zone.module_name}.{zone.class_name}" != "zoneinfo.ZoneInfo"
@@ -745,37 +758,32 @@ class _PandasNode(Node):
         # instance can be any hashable.
         raise NotImplementedError  # pragma: no cover
 
-    def _values(self, values: Any) -> Any:
-        # _array_values, which makes an object array of a list of strings:
-        # once per list, which many nodes may name through its ``__id__``.
-        if not isinstance(values, list):
-            return _array_values(values)
+    def _check_own_arrays(self) -> None:
+        # The arrays and lists of strings of a pandas object are its own: a
+        # file naming one array for many objects through its ``__id__`` costs
+        # nothing, while pandas may copy it for each, e.g. to convert strings,
+        # codes or byte orders, or to consolidate the columns of a DataFrame.
+        # The writer copies arrays already saved, see _own_arrays. Objects
+        # shared as a whole, e.g. the index of many Series, are built once.
+        # A node named again is the same node, see get_tree.
         memo = cast(Any, self._load_context.memo)
-        made = memo.setdefault(_STRING_VALUES, {})
-        if id(values) not in made:
-            # the list is kept, so that its id is not reused
-            made[id(values)] = (values, _array_values(values))
-        return made[id(values)][1]
-
-    def _claim_values(self, key: str = "values") -> None:
-        # The loaders that always copy their values, the string arrays, the
-        # time zone aware datetime arrays, and categoricals whose codes pandas
-        # converts, each need values of their own: one array named by many of
-        # them through its ``__id__`` costs nothing in the file and a full copy
-        # per loader. skops never writes such sharing. Values skops does share,
-        # e.g. between a DataFrame and one of its columns, are not claimed.
-        node = self.content[key]
-        if isinstance(node, CachedNode):
-            node = node.cached
-        memo = cast(Any, self._load_context.memo)
-        claimed = memo.setdefault(_COPIED_VALUES, set())
-        if id(node) in claimed:
-            raise ValueError(
-                f"The values of {self.module_name}.{self.class_name} are the"
-                " values of another pandas array. This is probably due to a"
-                " corrupted or a malicious file."
-            )
-        claimed.add(id(node))
+        owned = memo.setdefault(_OWNED_ARRAYS, set())
+        for child in self.content.values():
+            for node in child.content if isinstance(child, ListNode) else [child]:
+                if isinstance(node, CachedNode):
+                    node = node.cached
+                is_array = isinstance(node, NdArrayNode) or (
+                    isinstance(node, JsonNode) and node.class_name == "list"
+                )
+                if not is_array:
+                    continue
+                if id(node) in owned:
+                    raise ValueError(
+                        f"An array of {self.module_name}.{self.class_name} is"
+                        " also an array of another object. This is probably due"
+                        " to a corrupted or a malicious file."
+                    )
+                owned.add(id(node))
 
     def _construct_content(self) -> dict[str, Any]:
         # constructed once, in _construct, before the build
@@ -799,8 +807,11 @@ class _PandasNode(Node):
         self._construct_content()
         try:
             obj = self._build()
-        except (TypeError, NotImplementedError, OverflowError) as err:
-            # pandas refusing values skops never writes, e.g. a float16 index
+        except (TypeError, NotImplementedError, OverflowError, ValueError) as err:
+            # pandas refusing values skops never writes, e.g. a float16 index;
+            # the errors of skops' own checks say so already
+            if isinstance(err, ValueError) and _CORRUPTED in str(err):
+                raise
             raise ValueError(
                 f"The data of {self.module_name}.{self.class_name} cannot be"
                 f" built: {err}. This is probably due to a corrupted or a"
@@ -833,17 +844,16 @@ class PandasIndexNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
-        values = self._values(content["values"])
+        values = _array_values(content["values"])
         # The dtype is passed to prevent inference, and ``tupleize_cols`` keeps
         # an object Index of tuples from becoming a MultiIndex.
-        index = pd.Index(
+        return pd.Index(
             values,
             dtype=values.dtype,
             name=content["name"],
             tupleize_cols=False,
             copy=False,
         )
-        return index
 
 
 class PandasRangeIndexNode(_PandasNode):
@@ -895,25 +905,20 @@ class PandasMultiIndexNode(_PandasNode):
         # The checks of pandas' verify_integrity, done here so that they cost
         # what the file holds: pandas computes isna over every level, so a
         # RangeIndex level of 10**9 labels, which takes no space in a file,
-        # would take a gigabyte. Codes are refused when the file names one
-        # array for several levels, which pandas never writes.
+        # would take a gigabyte.
         message = "This is probably due to a corrupted or a malicious file."
         if not all(isinstance(level, pd.Index) for level in levels):
             raise ValueError(f"The levels of a MultiIndex must be indexes. {message}")
         codes = [
             _numpy_1d(level_codes, "codes of a MultiIndex") for level_codes in codes
         ]
-        _check_distinct(codes, "codes of a MultiIndex")
         if len(levels) != len(codes) or len({len(c) for c in codes}) > 1:
             raise ValueError(
                 f"A MultiIndex needs codes of one length for each level. {message}"
             )
+        # A level may hold a missing value, once since levels are unique, with
+        # codes pointing at it, e.g. after groupby(..., dropna=False).
         for level, level_codes in zip(levels, codes):
-            if level.hasnans:
-                # pandas codes a missing value -1 and never puts it in a level
-                raise ValueError(
-                    f"The levels of a MultiIndex cannot hold missing values. {message}"
-                )
             if level_codes.dtype.kind not in "iu" or not level.is_unique:
                 raise ValueError(
                     "The codes of a MultiIndex must be integers into levels of"
@@ -958,7 +963,7 @@ class PandasSeriesNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
-        values, index = self._values(content["values"]), content["index"]
+        values, index = _array_values(content["values"]), content["index"]
         if len(values) != len(index):
             raise ValueError(
                 f"A Series of {len(values)} values cannot have an index of"
@@ -989,9 +994,7 @@ class PandasDataFrameNode(_PandasNode):
 
         content = self._construct_content()
         index, column_labels = content["index"], content["columns"]
-        # before _values, which makes an array of each list of strings
-        _check_distinct(content["data"], "columns of a DataFrame")
-        data = [self._values(values) for values in content["data"]]
+        data = [_array_values(values) for values in content["data"]]
         # Checked before building anything: pd.concat pads columns of
         # different lengths, so one long column and many short ones would
         # take rows times columns of memory before the index is assigned.
@@ -1033,7 +1036,7 @@ class PandasNumpyBackedArrayNode(_PandasNode):
         import pandas as pd
 
         content = self._construct_content()
-        values, tz = self._values(content["values"]), content["tz"]
+        values, tz = _array_values(content["values"]), content["tz"]
         # A DatetimeArray or TimedeltaArray, which ``pd.array`` infers from the
         # dtype of the values on every pandas version.
         kind = "M" if self.class_name == "DatetimeArray" else "m"
@@ -1056,9 +1059,6 @@ class PandasNumpyBackedArrayNode(_PandasNode):
                 f" {values.dtype}. This is probably due to a corrupted or a"
                 " malicious file."
             )
-        if tz is not None:
-            # localising copies the values
-            self._claim_values()
         array = pd.array(values, copy=False)
         if tz is not None:
             array = array.tz_localize("UTC").tz_convert(_timezone(tz))
@@ -1161,12 +1161,7 @@ class PandasCategoricalNode(_PandasNode):
 
         content = self._construct_content()
         codes = _numpy_1d(content["codes"], "codes of a Categorical")
-        categorical = pd.Categorical.from_codes(codes, dtype=content["dtype"])
-        if not np.may_share_memory(categorical.codes, codes):
-            # pandas converted the codes, which skops writes in the type pandas
-            # keeps them in: at most one such copy per array
-            self._claim_values("codes")
-        return categorical
+        return pd.Categorical.from_codes(codes, dtype=content["dtype"])
 
 
 _STRING_ARRAYS = ("StringArray", "ArrowStringArray")
@@ -1182,14 +1177,31 @@ class PandasExtensionArrayNode(_PandasNode):
         # Only a string dtype: with another one, pd.array would parse the
         # values as dates or integers, or materialise the categories of a
         # categorical dtype, before the class of the result is checked.
-        return {"values": (NdArrayNode, JsonNode), "dtype": (PandasStringDtypeNode,)}
+        # The values are the list of strings the writer saves, not an array,
+        # whose items pd.array would turn into strings one by one.
+        return {"values": (JsonNode,), "dtype": (PandasStringDtypeNode,)}
 
     def _build(self):
         import pandas as pd
 
         content = self._construct_content()
-        self._claim_values()
-        return pd.array(self._values(content["values"]), dtype=content["dtype"])
+        # the declared class follows the storage the file holds
+        dtype_node = self.content["dtype"]
+        assert isinstance(dtype_node, PandasStringDtypeNode)  # see _allowed_types
+        storage = dtype_node.content["storage"].construct()
+        if storage != ("python" if self.class_name == "StringArray" else "pyarrow"):
+            raise ValueError(
+                f"A {self.class_name} cannot have the storage {storage!r}. This"
+                " is probably due to a corrupted or a malicious file."
+            )
+        values, dtype = _array_values(content["values"]), content["dtype"]
+        if dtype == np.dtype(object):
+            # Strings with NaN as missing value, kept in an object array by
+            # pandas versions without such a string dtype: the writer saves
+            # missing values as None.
+            values = values.copy()
+            values[pd.isna(values)] = np.nan
+        return pd.array(values, dtype=dtype)
 
     def _built_name(self, obj: Any) -> str | None:
         # The class of a string array follows the string storage of the
@@ -1199,12 +1211,9 @@ class PandasExtensionArrayNode(_PandasNode):
         # object array, see PandasExtensionDtypeNode.
         built = _nearest_public_name(type(obj))
         string_arrays = ["pandas.arrays." + name for name in _STRING_ARRAYS]
-        if self.class_name in _STRING_ARRAYS and (
-            built in string_arrays
-            or (
-                built == "pandas.arrays.NumpyExtensionArray"
-                and obj.to_numpy().dtype == object
-            )
+        if built in string_arrays or (
+            built == "pandas.arrays.NumpyExtensionArray"
+            and obj.to_numpy().dtype == object
         ):
             return f"{self.module_name}.{self.class_name}"
         return built
@@ -1356,10 +1365,11 @@ def register_if_imported() -> None:
     enough, and skops itself never imports pandas.
     """
     global _registered
-    if _registered or "pandas" not in sys.modules:
+    # A test suite may hide pandas with ``sys.modules["pandas"] = None``, or
+    # with an import hook: only a module that is there counts.
+    pd = sys.modules.get("pandas")
+    if _registered or pd is None:
         return
-
-    import pandas as pd
 
     dispatch_functions = [
         (_Strings, strings_get_state),
