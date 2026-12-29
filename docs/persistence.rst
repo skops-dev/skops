@@ -306,10 +306,14 @@ with ``NaN`` as missing value only with pyarrow storage. The ``flags`` of a
 ``Series`` or ``DataFrame`` are kept too. Their ``attrs`` are not supported:
 pandas deep copies them on most operations, into every column, row or group it
 hands out, so a ``Series`` or ``DataFrame`` with ``attrs`` cannot be saved;
-clear them first, e.g. with ``obj.attrs = {}``. For the same reason, the name
-of an ``Index`` or ``Series`` must be a plain label: a ``str``, a number, a
-``bool``, ``None``, a numpy scalar, a ``Timestamp``, a ``Timedelta``,
-``pandas.NA`` or ``pandas.NaT``, or a tuple of these. The ``freq`` of an index is not kept, since restoring it would call
+clear them before saving, or before fitting an estimator that keeps parts of
+the data, e.g. with ``obj.attrs = {}``. For the same reason, the name of an
+``Index`` or ``Series`` must be a plain label: a ``str``, an ``int``, a
+``float``, a ``bool``, ``None``, a numpy bool, integer, float, string or
+datetime-like scalar, a ``Timestamp``, a ``Timedelta``, ``pandas.NA`` or
+``pandas.NaT``, or a flat tuple of these. Names which subclass ``str`` or
+``int``, e.g. the members of a ``str`` or ``int`` enum, are saved as the plain
+``str`` or ``int`` they are, as are such strings in a string array. The ``freq`` of an index is not kept, since restoring it would call
 pandas' offset constructors with arguments from the file. Arrays pandas shares
 between objects, e.g. a ``Series`` built over a numpy array without a copy, or
 two columns of a

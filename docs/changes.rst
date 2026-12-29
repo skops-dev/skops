@@ -73,8 +73,9 @@ v0.17
   and, with pyarrow installed, the storage of a string dtype, and so are the
   ``flags`` of a Series or DataFrame; the ``freq`` of an index is not. A Series
   or DataFrame with ``attrs`` cannot be saved, and names must be plain labels:
-  str, numbers, bools, None, numpy scalars, Timestamps, Timedeltas, NA, NaT or
-  tuples of these. Arrays shared between pandas objects are saved for each of them. The
+  str, int, float, bool, None, numpy scalars other than bytes and complex,
+  Timestamps, Timedeltas, NA, NaT or flat tuples of these; enum members and
+  other subclasses of str or int are saved as plain str or int. Arrays shared between pandas objects are saved for each of them. The
   pandas classes themselves, rather than their instances, cannot be
   saved. The ``MultiIndex``, time zone aware datetimes and their dtype, the
   pyarrow backed arrays and dtypes, those with an ``ArrowDtype``, the period,

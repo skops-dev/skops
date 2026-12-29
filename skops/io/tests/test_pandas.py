@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import enum
 import io
@@ -2178,21 +2179,29 @@ def test_names_holding_pandas_objects_cannot_be_saved(kind):
         dumps(obj)
 
 
+_NAMED = {
+    "Index": lambda: pd.Index([2], name="x"),
+    "RangeIndex": lambda: pd.RangeIndex(2, name="x"),
+    "Series": lambda: pd.Series([2.0], name="x"),
+}
+
+
+@pytest.mark.parametrize("named", list(_NAMED))
 @pytest.mark.parametrize("kind", ["Index", "Series", "DataFrame"])
-def test_names_referring_to_pandas_objects_are_refused(kind):
+def test_names_referring_to_pandas_objects_are_refused(kind, named):
     inner = {
         "Index": pd.Index([1]),
         "Series": pd.Series([1.0]),
         "DataFrame": pd.DataFrame({"a": [1.0]}),
     }[kind]
-    dumped = dumps([inner, pd.Index([2], name="x")])
+    dumped = dumps([inner, _NAMED[named]()])
 
     def edit(schema):
         first, second = schema["content"]
         second["content"]["name"] = _reference(first)
 
     with pytest.raises(ValueError, match="Expected a node of type"):
-        _loads(_with_edited_schema(dumped, edit))
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
 @pytest.mark.parametrize(
@@ -2208,29 +2217,96 @@ class _Color(str, enum.Enum):
     RED = "red"
 
 
+class _Level(enum.IntEnum):
+    LOW = 1
+
+
 @pytest.mark.parametrize(
     "name",
-    [_Color.RED, dt.date(2024, 1, 1), frozenset({1}), ("a", dt.date(2024, 1, 1))],
-    ids=["str-enum", "date", "frozenset", "tuple-of-date"],
+    [
+        dt.date(2024, 1, 1),
+        frozenset({1}),
+        ("a", dt.date(2024, 1, 1)),
+        (("a", 1), 2),
+        b"x",
+        np.bytes_(b"x"),
+        1j,
+        np.complex128(1),
+    ],
+    ids=[
+        "date",
+        "frozenset",
+        "tuple-of-date",
+        "nested-tuple",
+        "bytes",
+        "numpy-bytes",
+        "complex",
+        "numpy-complex",
+    ],
 )
-def test_names_other_than_plain_labels_cannot_be_saved(name):
-    for obj in [pd.Index([1], name=name), pd.Series([1.0], name=name)]:
-        with pytest.raises(UnsupportedTypeException, match="must be a str"):
-            dumps(obj)
+@pytest.mark.parametrize("named", list(_NAMED))
+def test_names_other_than_plain_labels_cannot_be_saved(name, named):
+    obj = _NAMED[named]()
+    obj.name = name
+    with pytest.raises(UnsupportedTypeException, match="must be a str"):
+        dumps(obj)
 
 
-def test_names_holding_objects_in_a_tuple_are_refused():
-    # the tuple node passes the node type check, its items are checked built
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        (_Color.RED, "red"),
+        (_Level.LOW, 1),
+        (np.str_("x"), "x"),
+        ((_Color.RED, _Level.LOW, np.int64(3)), ("red", 1, np.int64(3))),
+    ],
+    ids=["str-enum", "int-enum", "numpy-str", "tuple"],
+)
+@pytest.mark.parametrize("named", list(_NAMED))
+def test_names_subclassing_str_or_int_are_saved_plain(name, expected, named):
+    # e.g. the groups pandas names after a column labelled by a str enum
+    obj = _NAMED[named]()
+    obj.name = name
+    loaded = _loads(dumps(obj)).name
+    assert loaded == expected
+    items = loaded if type(loaded) is tuple else (loaded,)
+    assert all(type(i) in (str, int, np.int64) for i in items)
+
+
+def test_mapping_named_by_an_enum_label_round_trips():
+    # category_encoders names its mappings after the column labels, which
+    # may be str enum members (pandas 3 makes them plain str in str columns)
+    mapping = pd.Series([1.0, 0.0], index=pd.Index(["a", "b"], name=_Color.RED))
+    assert _loads(dumps(mapping)).index.name == "red"
+
+
+@pytest.mark.parametrize("named", list(_NAMED))
+@pytest.mark.parametrize("bad", ["object", "nested", "array"])
+def test_name_node_types_are_checked_when_read(named, bad):
+    # before anything is built, so that no object in a name is built only
+    # for the file to be refused
     from sklearn.preprocessing import StandardScaler
 
-    dumped = dumps([StandardScaler(), pd.Index([1], name=("a", 1))])
+    dumped = dumps([StandardScaler(), np.zeros(2), _NAMED[named]().rename(("a", 1))])
 
     def edit(schema):
-        estimator, index = schema["content"]
-        index["content"]["name"]["content"][1] = _reference(estimator)
+        estimator, array, obj = schema["content"]
+        items = obj["content"]["name"]["content"]
+        if bad == "object":
+            items[1] = _reference(estimator)
+        elif bad == "nested":
+            items[1] = copy.deepcopy(obj["content"]["name"])
+        else:
+            items[1] = _reference(array)
 
-    with pytest.raises(ValueError, match="must be a str"):
-        _loads(_with_edited_schema(dumped, edit))
+    edited = _with_edited_schema(dumped, edit)
+    if bad == "array":
+        # a numpy array, checked once built
+        with pytest.raises(ValueError, match="must be a str"):
+            _loads(edited)
+    else:
+        with pytest.raises(ValueError, match="Expected a node of type"):
+            get_untrusted_types(data=edited)
 
 
 @pytest.mark.parametrize(
@@ -2244,3 +2320,21 @@ def test_string_arrays_of_str_subclasses_round_trip(items):
     assert loaded.tolist() == ["red" if x is _Color.RED else str(x) for x in items]
     frame = pd.DataFrame([[1, 2]], columns=pd.Index(items, dtype="string"))
     assert _loads(dumps(frame)).columns.tolist() == loaded.tolist()
+
+
+class _CountsDeepCopies:
+    copies = 0
+
+    def __deepcopy__(self, memo):
+        type(self).copies += 1
+        return self
+
+
+def test_attrs_are_refused_before_the_columns_are_taken():
+    # pandas >= 2.2 deep copies the attrs into each column taken from a frame
+    frame = pd.DataFrame({"a": [1.0], "b": [2.0]})
+    frame.attrs = {"x": _CountsDeepCopies()}
+    _CountsDeepCopies.copies = 0
+    with pytest.raises(UnsupportedTypeException, match="obj.attrs = {}"):
+        dumps(frame)
+    assert _CountsDeepCopies.copies == 0

@@ -124,12 +124,9 @@ def _is_pandas_object(val):
 
 def _assert_pandas_equal(val1, val2, path=""):
     # Strict equality of pandas objects, up to what skops does not keep, the
-    # freq of datetime-like indexes, and including the attrs of a Series or
-    # DataFrame, which pandas does not compare.
+    # freq of datetime-like indexes.
     assert pd is not None  # only called for pandas objects
     assert type(val1) is type(val2), f"Path: type({path})"
-    if isinstance(val1, (pd.DataFrame, pd.Series)):
-        assert val1.attrs == val2.attrs, f"Path: {path}.attrs"
     if isinstance(val1, pd.DataFrame):
         pd.testing.assert_frame_equal(val1, val2, check_freq=False, obj=path or "df")
         _assert_pandas_equal(val1.index, val2.index, path=f"{path}.index")

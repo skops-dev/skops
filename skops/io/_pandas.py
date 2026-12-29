@@ -381,49 +381,74 @@ def _numpy_1d(values: Any, what: str) -> np.ndarray:
     return values
 
 
-def _is_label(value: Any) -> bool:
-    # Whether ``value`` may be the name of an Index or Series: an immutable
-    # scalar, or a tuple of them, which pandas' deep copies return as they
-    # are. pandas deep copies the names of an Index afresh whenever it copies
-    # it, so a name holding other objects, e.g. an estimator, would be copied
-    # once per Index naming it, and once per level if it held Indexes itself.
+def _is_scalar_label(value: Any) -> bool:
     import pandas as pd
 
-    if type(value) is tuple:
-        return all(_is_label(item) for item in value)
     return (
         value is None
         or value is pd.NA
         or value is pd.NaT
         or type(value) in (str, int, float, bool, pd.Timestamp, pd.Timedelta)
-        or (isinstance(value, np.generic) and value.dtype.kind in "biufcUSMm")
+        or (isinstance(value, np.generic) and value.dtype.kind in "biufUMm")
     )
 
 
+def _is_label(value: Any) -> bool:
+    # Whether ``value`` may be the name of an Index or Series: an immutable
+    # scalar, or a flat tuple of them, which pandas' deep copies return as
+    # they are. pandas deep copies the names of an Index afresh whenever it
+    # copies it, so a name holding other objects, e.g. an estimator, would be
+    # copied once per Index naming it.
+    if type(value) is tuple:
+        return all(_is_scalar_label(item) for item in value)
+    return _is_scalar_label(value)
+
+
+def _plain_label(value: Any) -> Any:
+    # A subclass of str or int, e.g. a member of a str or int enum, which
+    # pandas gives as name to the groups of a column labelled so, as the plain
+    # str or int it is.
+    if isinstance(value, str) and type(value) is not str:
+        return str.__str__(value)
+    if isinstance(value, int) and type(value) not in (int, bool):
+        return int.__index__(value)
+    return value
+
+
 _LABEL_MESSAGE = (
-    "The name of a pandas Index or Series must be a str, a number, a bool,"
-    " None, a numpy scalar, a Timestamp, a Timedelta, NA or NaT, or a tuple of"
-    " these"
+    "The name of a pandas Index or Series must be a str, an int, a float, a"
+    " bool, None, a numpy bool, int, float, str or datetime-like scalar, a"
+    " Timestamp, a Timedelta, NA or NaT, or a flat tuple of these"
 )
 
 
-def _check_name(obj: Any) -> None:
-    if not _is_label(obj.name):
+def _name(obj: Any) -> Any:
+    # The name of ``obj`` as saved, see _is_label and _plain_label.
+    name = obj.name
+    if type(name) is tuple:
+        name = tuple(_plain_label(item) for item in name)
+    else:
+        name = _plain_label(name)
+    if not _is_label(name):
         raise UnsupportedTypeException(
             f"{_LABEL_MESSAGE}, got {get_module(type(obj.name))}."
             f"{type(obj.name).__name__}."
         )
+    return name
 
 
 def index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    _check_name(obj)
-    content = {"values": _values(obj), "name": obj.name}
+    content = {"values": _values(obj), "name": _name(obj)}
     return _pandas_state(obj, "PandasIndexNode", content, save_context)
 
 
 def range_index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    _check_name(obj)
-    content = {"start": obj.start, "stop": obj.stop, "step": obj.step, "name": obj.name}
+    content = {
+        "start": obj.start,
+        "stop": obj.stop,
+        "step": obj.step,
+        "name": _name(obj),
+    }
     return _pandas_state(obj, "PandasRangeIndexNode", content, save_context)
 
 
@@ -431,7 +456,8 @@ _ATTRS_UNSUPPORTED = (
     "The attrs of a pandas Series or DataFrame are not supported: pandas deep"
     " copies them on most operations, into every column, row or group it hands"
     " out, so that what they hold would be copied over and over. Clear them"
-    " before saving, e.g. with obj.attrs = {}."
+    " before saving, or before fitting an estimator that keeps parts of the"
+    " data, e.g. with obj.attrs = {}."
 )
 
 
@@ -457,24 +483,26 @@ def _with_frame_content(obj: Any, content: dict[str, Any]) -> Any:
 
 
 def series_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    _check_name(obj)
     content = {
+        **_frame_content(obj),
         "values": _values(obj),
         "index": obj.index,
-        "name": obj.name,
-        **_frame_content(obj),
+        "name": _name(obj),
     }
     return _pandas_state(obj, "PandasSeriesNode", content, save_context)
 
 
 def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    # Checked first: from pandas 2.2 on, every column taken below gets a deep
+    # copy of the attrs.
+    frame_content = _frame_content(obj)
     # Columns sharing one array are each written on their own, see _own_arrays.
     data = [_values(obj.iloc[:, i]) for i in range(obj.shape[1])]
     content = {
         "columns": obj.columns,
         "index": obj.index,
         "data": data,
-        **_frame_content(obj),
+        **frame_content,
     }
     return _pandas_state(obj, "PandasDataFrameNode", content, save_context)
 
@@ -577,13 +605,10 @@ def extension_array_get_state(obj: Any, save_context: SaveContext) -> dict[str, 
     values = obj.to_numpy(dtype=object, na_value=None)
     # A string array may hold subclasses of str, e.g. numpy strings or the
     # members of a str enum, saved as the plain strings they are.
-    items = [
-        str.__str__(item) if isinstance(item, str) and type(item) is not str else item
-        for item in values.tolist()
-    ]
-    if all(_is_string_item(item) for item in items):
-        values = _Strings(items)
-    content = {"values": values, "dtype": obj.dtype}
+    # A new array: pandas may hand out a read-only one.
+    plain = np.empty(len(values), dtype=object)
+    plain[:] = [_plain_label(item) for item in values.tolist()]
+    content = {"values": _strings_or_array(plain), "dtype": obj.dtype}
     return _pandas_state(obj, "PandasStringArrayNode", content, save_context, name=name)
 
 
@@ -681,6 +706,17 @@ _OWNED_ENTRIES = ("values", "codes", "mask", "data")
 _CORRUPTED = "This is probably due to a corrupted or a malicious file."
 
 
+def _check_name_node(node: Node) -> None:
+    # The node types of a name, checked as the file is read, see _is_label: a
+    # flat tuple's items, and numpy scalars only, which the built name is
+    # checked against too.
+    nodes = node.content if isinstance(node, TupleNode) else [node]
+    for item in nodes:
+        _check_node_type(type(item), _SCALAR_NAME_NODES)
+        if isinstance(item, NdArrayNode) and item.type != "numpy":
+            raise ValueError(f"{_LABEL_MESSAGE}. {_CORRUPTED}")
+
+
 class _PandasNode(Node):
     """Base class of the pandas nodes.
 
@@ -739,6 +775,8 @@ class _PandasNode(Node):
             for key, value in state["content"].items()
         }
         self.children = dict(self.content)
+        if "name" in self.content:
+            _check_name_node(self.content["name"])
         for key, item_types in self._list_item_types().items():
             # None for a list still being read, named again by its ``__id__``
             items = getattr(self.content[key], "content", None)
@@ -1251,15 +1289,15 @@ _VALUES_NODES = (*_ARRAY_NODES, ObjectNode, ConstructorFromReduceNode)
 _INDEX_NODES = (PandasIndexNode, PandasRangeIndexNode)
 # The node types a name may be stored as, see _is_label, which checks the
 # built name, e.g. the items of a tuple.
-_NAME_NODES = (
+_SCALAR_NAME_NODES = (
     JsonNode,
     NdArrayNode,
-    TupleNode,
     PandasTimestampNode,
     PandasTimedeltaNode,
     PandasNANode,
     PandasNaTNode,
 )
+_NAME_NODES = (*_SCALAR_NAME_NODES, TupleNode)
 
 
 _registered = False
