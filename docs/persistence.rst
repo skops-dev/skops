@@ -305,10 +305,10 @@ with ``NaN`` as missing value only with pyarrow storage. The ``attrs`` and
 ``flags`` of a ``Series`` or ``DataFrame`` are kept too, while the ``freq`` of
 an index is not, since restoring it would call pandas' offset constructors with
 arguments from the file. Arrays pandas shares between objects, e.g. a
-``DataFrame`` and one of its columns before pandas 3, are saved for each object,
-so the loaded objects do not share memory; pandas might otherwise copy one array
-for every object naming it, which a file could use to take far more memory than
-it holds. The pyarrow backed
+``Series`` built over a numpy array without a copy, or two columns of a
+``DataFrame`` holding one extension array, are saved for each object, so the
+loaded objects do not share memory, and a file naming one array for two pandas
+objects is refused. The pyarrow backed
 arrays and dtypes, those with an ``ArrowDtype``, are not supported yet, and
 neither are the period, interval and sparse arrays, dtypes and indexes, the
 plain ``NumpyExtensionArray``. Other pandas objects, such as the ``Period``,

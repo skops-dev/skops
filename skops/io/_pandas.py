@@ -21,6 +21,12 @@ Values with a numpy dtype are stored as numpy arrays, everything else as lists
 of scalars, and strings with their missing values as a single JSON list, see
 :class:`_Strings`.
 
+The data of a pandas object, its values, codes, mask or columns, is its own:
+the writer saves arrays pandas shares between objects once for each, see
+:func:`_own_arrays`, and the loader refuses a file naming one for two objects,
+see ``_OWNED_ENTRIES``. Indexes and dtypes, which pandas does not change, may
+be shared.
+
 pandas is optional and slow to import, so ``skops.io`` does not import it. The
 ``get_state`` handlers are registered when the first pandas object is
 saved, see :func:`register_if_imported`, and the nodes only import pandas when
@@ -76,7 +82,7 @@ from typing import Any, cast
 
 import numpy as np
 
-from ._audit import CachedNode, Node, get_tree
+from ._audit import Node, _check_node_type, get_tree
 from ._general import (
     ConstructorFromReduceNode,
     DictNode,
@@ -216,25 +222,28 @@ def _pandas_state(
 
 
 def _own_arrays(value: Any, save_context: SaveContext) -> Any:
-    """``value``, with a copy of each numpy array already saved.
+    """``value``, a copy if it is an array already saved.
 
-    The arrays of a pandas object, e.g. the values of a Series, the columns of
-    a DataFrame or the codes of a MultiIndex, are written for it alone, since
-    the loader refuses a pandas object whose arrays are those of another
-    object, see ``_PandasNode._check_own_arrays``. pandas shares arrays
-    between objects, e.g. a DataFrame and one of its columns before pandas 3.
+    The arrays of a pandas object, numpy or extension arrays, are written for
+    it alone, see ``_OWNED_ENTRIES``. pandas shares them between objects, e.g.
+    a Series built over a numpy array without a copy before pandas 3, or the
+    columns of ``df.assign(b=df["a"])`` holding one extension array. A list,
+    the columns of a DataFrame or the codes of a MultiIndex, is checked item
+    by item, including for an array repeated in it.
     """
-    if isinstance(value, (np.ndarray, np.generic)):
+    import pandas as pd
+
+    arrays = (np.ndarray, pd.api.extensions.ExtensionArray)
+    if isinstance(value, arrays):
         return value.copy() if id(value) in save_context.memo else value
     if type(value) is list:
         seen: set[int] = set()
         items = []
         for item in value:
-            item = _own_arrays(item, save_context)
-            if isinstance(item, np.ndarray):
-                if id(item) in seen:
-                    item = item.copy()
+            if isinstance(item, arrays):
+                repeated = id(item) in seen or id(item) in save_context.memo
                 seen.add(id(item))
+                item = item.copy() if repeated else item
             items.append(item)
         return items
     return value
@@ -374,8 +383,15 @@ def range_index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]
 
 
 def multi_index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    import pandas as pd
+
+    # A RangeIndex level is saved as a plain index, see PandasMultiIndexNode.
+    levels = [
+        pd.Index(np.asarray(level)) if isinstance(level, pd.RangeIndex) else level
+        for level in obj.levels
+    ]
     content = {
-        "levels": list(obj.levels),
+        "levels": levels,
         "codes": list(obj.codes),
         "sortorder": obj.sortorder,
         "names": list(obj.names),
@@ -417,8 +433,7 @@ def series_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 
 
 def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    # Columns sharing one array, e.g. after ``pd.concat([s, s], axis=1)``,
-    # are each written on their own, see _own_arrays.
+    # Columns sharing one array are each written on their own, see _own_arrays.
     data = [_values(obj.iloc[:, i]) for i in range(obj.shape[1])]
     content = {
         "columns": obj.columns,
@@ -677,9 +692,19 @@ def categorical_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str
 
 
 # The key under which the loaders record, in the memo of the load context, the
-# array nodes pandas objects hold, see _PandasNode._check_own_arrays: an object
-# no file can name as an ``__id__``, nodes being kept there for the whole load.
+# nodes in the entries of _OWNED_ENTRIES: an object no file can name as an
+# ``__id__``, nodes being kept there for the whole load.
 _OWNED_ARRAYS = object()
+
+# The entries holding the data of a pandas object, each node of which, or of
+# the list it holds, belongs to that object alone: a file naming one array for
+# many objects through its ``__id__`` costs nothing, while pandas may copy it
+# for each, e.g. to convert strings, codes or byte orders, or to consolidate
+# the columns of a DataFrame. Whatever the node claims to be, since a JSON node
+# declared as a ``str`` may hold a list. The writer writes them so, see
+# _own_arrays. Other entries, e.g. an index or the dtype, may be shared: they
+# are built once, and pandas does not change them.
+_OWNED_ENTRIES = ("values", "codes", "mask", "data")
 
 # the end of the messages of the loaders' errors
 _CORRUPTED = "This is probably due to a corrupted or a malicious file."
@@ -759,24 +784,20 @@ class _PandasNode(Node):
         raise NotImplementedError  # pragma: no cover
 
     def _check_own_arrays(self) -> None:
-        # The arrays and lists of strings of a pandas object are its own: a
-        # file naming one array for many objects through its ``__id__`` costs
-        # nothing, while pandas may copy it for each, e.g. to convert strings,
-        # codes or byte orders, or to consolidate the columns of a DataFrame.
-        # The writer copies arrays already saved, see _own_arrays. Objects
-        # shared as a whole, e.g. the index of many Series, are built once.
-        # A node named again is the same node, see get_tree.
+        # See _OWNED_ENTRIES. A node named again by its ``__id__`` is the same
+        # node, see get_tree.
         memo = cast(Any, self._load_context.memo)
         owned = memo.setdefault(_OWNED_ARRAYS, set())
-        for child in self.content.values():
-            for node in child.content if isinstance(child, ListNode) else [child]:
-                if isinstance(node, CachedNode):
-                    node = node.cached
-                is_array = isinstance(node, NdArrayNode) or (
-                    isinstance(node, JsonNode) and node.class_name == "list"
-                )
-                if not is_array:
-                    continue
+        for key in _OWNED_ENTRIES:
+            child = self.content.get(key)
+            if child is None:
+                continue
+            nodes = [child]
+            if isinstance(child, ListNode):
+                nodes += child.content
+            for node in nodes:
+                if key == "data" and node is not child:
+                    _check_node_type(type(node), _VALUES_NODES)
                 if id(node) in owned:
                     raise ValueError(
                         f"An array of {self.module_name}.{self.class_name} is"
@@ -907,8 +928,16 @@ class PandasMultiIndexNode(_PandasNode):
         # RangeIndex level of 10**9 labels, which takes no space in a file,
         # would take a gigabyte.
         message = "This is probably due to a corrupted or a malicious file."
-        if not all(isinstance(level, pd.Index) for level in levels):
-            raise ValueError(f"The levels of a MultiIndex must be indexes. {message}")
+        # Not a RangeIndex, which holds any number of labels in a few bytes,
+        # all of which pandas materialises on first use, e.g. a repr; the
+        # writer saves one as a plain index.
+        if not all(
+            isinstance(level, pd.Index) and not isinstance(level, pd.RangeIndex)
+            for level in levels
+        ):
+            raise ValueError(
+                f"The levels of a MultiIndex must be indexes, not ranges. {message}"
+            )
         codes = [
             _numpy_1d(level_codes, "codes of a MultiIndex") for level_codes in codes
         ]
