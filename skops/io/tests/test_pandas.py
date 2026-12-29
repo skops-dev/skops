@@ -2205,12 +2205,35 @@ def test_names_referring_to_pandas_objects_are_refused(kind, named):
 
 
 @pytest.mark.parametrize(
-    "name", ["x", 1, 1.5, None, ("a", 1), pd.Timestamp("2024-01-01"), np.int64(3)]
+    "name",
+    [
+        "x",
+        1,
+        1.5,
+        True,
+        None,
+        ("a", 1),
+        ("a", None, True),
+        pd.Timestamp("2024-01-01"),
+        pd.Timedelta(1),
+        pd.NA,
+        pd.NaT,
+        np.int64(3),
+        np.bool_(True),
+        np.float32(1.5),
+        np.datetime64("2024-01-01"),
+        np.timedelta64(1, "s"),
+    ],
+    ids=repr,
 )
 def test_plain_names_round_trip(name):
     for obj in [pd.Index([1], name=name), pd.Series([1.0], name=name)]:
-        loaded = _loads(dumps(obj))
-        assert loaded.name == name
+        loaded = _loads(dumps(obj)).name
+        items = zip(loaded, name) if type(name) is tuple else [(loaded, name)]
+        assert type(loaded) is type(name)
+        for got, expected in items:
+            assert type(got) is type(expected)
+            assert got is expected or got == expected
 
 
 class _Color(str, enum.Enum):
@@ -2248,8 +2271,44 @@ class _Level(enum.IntEnum):
 def test_names_other_than_plain_labels_cannot_be_saved(name, named):
     obj = _NAMED[named]()
     obj.name = name
-    with pytest.raises(UnsupportedTypeException, match="must be a str"):
+    # the item which is not a plain label is named
+    got = (
+        "a nested tuple"
+        if isinstance(name, tuple) and isinstance(name[0], tuple)
+        else (name[-1] if isinstance(name, tuple) else name).__class__.__name__
+    )
+    with pytest.raises(UnsupportedTypeException, match=f"must be a str.*got.*{got}"):
         dumps(obj)
+
+
+@pytest.mark.parametrize("named", list(_NAMED))
+def test_names_referring_to_a_tuple_being_read_are_refused(named):
+    dumped = dumps((_NAMED[named]().rename(("a", 1)),))
+
+    def edit(schema):
+        obj = schema["content"][0]
+        obj["content"]["name"] = {
+            "__class__": "tuple",
+            "__module__": "builtins",
+            "__loader__": "CachedNode",
+            "__id__": schema["__id__"],
+            "content": schema["__id__"],
+        }
+
+    with pytest.raises(ValueError, match="must be a str|Expected a node of type"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize("named", list(_NAMED))
+def test_names_of_object_arrays_are_refused_when_read(named):
+    dumped = dumps([np.array(["x"], dtype=object), _NAMED[named]().rename(("a", 1))])
+
+    def edit(schema):
+        array, obj = schema["content"]
+        obj["content"]["name"]["content"][1] = _reference(array)
+
+    with pytest.raises(ValueError, match="must be a str"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
 @pytest.mark.parametrize(

@@ -430,10 +430,14 @@ def _name(obj: Any) -> Any:
     else:
         name = _plain_label(name)
     if not _is_label(name):
-        raise UnsupportedTypeException(
-            f"{_LABEL_MESSAGE}, got {get_module(type(obj.name))}."
-            f"{type(obj.name).__name__}."
+        items = name if type(name) is tuple else (name,)
+        bad = next(item for item in items if not _is_scalar_label(item))
+        got = (
+            "a nested tuple"
+            if type(name) is tuple and isinstance(bad, tuple)
+            else f"{get_module(type(bad))}.{type(bad).__name__}"
         )
+        raise UnsupportedTypeException(f"{_LABEL_MESSAGE}, got {got}.")
     return name
 
 
@@ -710,7 +714,12 @@ def _check_name_node(node: Node) -> None:
     # The node types of a name, checked as the file is read, see _is_label: a
     # flat tuple's items, and numpy scalars only, which the built name is
     # checked against too.
-    nodes = node.content if isinstance(node, TupleNode) else [node]
+    nodes = [node]
+    if isinstance(node, TupleNode):
+        # None for a tuple still being read, named again by its ``__id__``
+        nodes = getattr(node, "content", None)
+        if not isinstance(nodes, list):
+            raise ValueError(f"{_LABEL_MESSAGE}. {_CORRUPTED}")
     for item in nodes:
         _check_node_type(type(item), _SCALAR_NAME_NODES)
         if isinstance(item, NdArrayNode) and item.type != "numpy":
@@ -790,8 +799,7 @@ class _PandasNode(Node):
         self._check_own_arrays()
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        # The node types each entry may hold, ``None`` for any: names for
-        # instance can be any hashable.
+        # The node types each entry may hold, ``None`` for any.
         raise NotImplementedError  # pragma: no cover
 
     def _list_item_types(self) -> dict[str, tuple[type[Node], ...]]:
@@ -1287,8 +1295,9 @@ _ARRAY_NODES = (
 # values must be an array, see _array_values.
 _VALUES_NODES = (*_ARRAY_NODES, ObjectNode, ConstructorFromReduceNode)
 _INDEX_NODES = (PandasIndexNode, PandasRangeIndexNode)
-# The node types a name may be stored as, see _is_label, which checks the
-# built name, e.g. the items of a tuple.
+# The node types a name, or each item of a tuple name, may be stored as,
+# checked as the file is read by _check_name_node; the built name is checked
+# by _is_label.
 _SCALAR_NAME_NODES = (
     JsonNode,
     NdArrayNode,
