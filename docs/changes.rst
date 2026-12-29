@@ -30,7 +30,9 @@ v0.17
   to a state setter, is refused instead of losing its items; so are a
   ``property``, a 0-dimensional NumPy array of dtype object, and objects which
   used to be saved but failed to load, such as ``...``, ``NotImplemented``,
-  ``array.array`` and compiled regular expressions. ``dict``, ``list``,
+  ``array.array``, compiled regular expressions, and objects which reduce to
+  a call of their class with arguments its constructor does not accept.
+  ``dict``, ``list``,
   ``set``, ``tuple``, ``slice``, ``OrderedDict`` and ``defaultdict`` are
   trusted by default as before, but only in the form skops saves them in,
   e.g. a tuple created from a list whose items are in the file; a file which
@@ -117,10 +119,7 @@ v0.17
     refer back to the set can be loaded. Subclasses of
     ``collections.defaultdict``, ``OrderedDict`` and ``Counter`` are created
     the same way, and keep their default factory, order and attributes; pickle
-    drops the attributes of ``Counter`` and ``defaultdict`` subclasses. A
-    ``defaultdict`` subclass with a ``__setstate__`` or ``__getstate__`` of its
-    own is built through its constructor with the default factory, as pickle
-    does, and refused when saving if its constructor does not accept that
+    drops the attributes of ``Counter`` and ``defaultdict`` subclasses
     (:pr:`602`). Files written with an earlier protocol load as before.
 
   - Loading: bound methods inherited from a class defined in another module

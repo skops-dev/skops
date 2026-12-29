@@ -201,38 +201,18 @@ _DICT_REDUCE_BASES = (OrderedDict, Counter, defaultdict)
 
 def _has_inherited_dict_reduce(obj: Any) -> bool:
     """Whether ``obj`` is a subclass instance reduced by one of
-    ``_DICT_REDUCE_BASES``, and not an exact ``OrderedDict``, which is saved as
-    its class reduces it.
+    ``_DICT_REDUCE_BASES``, and not an exact ``OrderedDict`` or ``defaultdict``,
+    which are saved as their class reduces them, the form they are trusted in
+    by default.
     """
     cls = type(obj)
-    if cls is OrderedDict or not isinstance(obj, _DICT_REDUCE_BASES):
+    if cls in (OrderedDict, defaultdict) or not isinstance(obj, _DICT_REDUCE_BASES):
         return False
     if cls.__reduce_ex__ is not object.__reduce_ex__:
-        return False
-    if isinstance(obj, defaultdict) and not _has_default_state(cls):
-        # its default factory is set like a slot, which needs the default
-        # state format, see ``_with_slot``
         return False
     return any(
         isinstance(obj, base) and cls.__reduce__ is base.__reduce__
         for base in _DICT_REDUCE_BASES
-    )
-
-
-def _has_default_state(cls: type) -> bool:
-    """Whether ``cls`` gets and sets its state the way ``object`` does."""
-    return not hasattr(cls, "__setstate__") and getattr(
-        cls, "__getstate__", None
-    ) is getattr(object, "__getstate__", None)
-
-
-def _has_inherited_reduce(obj: Any, base: type) -> bool:
-    """Whether ``obj`` is reduced by the ``__reduce__`` of ``base``."""
-    cls = type(obj)
-    return (
-        isinstance(obj, base)
-        and cls.__reduce_ex__ is object.__reduce_ex__
-        and cls.__reduce__ is base.__reduce__
     )
 
 
@@ -253,17 +233,13 @@ def _check_constructor_takes(cls: type, *args: Any) -> None:
         ) from err
 
 
-def _with_slot(state: Any, name: str, value: Any) -> Any:
-    """``state`` with ``name`` set like a slot, in pickle's state format.
-
-    The slot values of the ``(dict_state, slots_state)`` tuple are set with
-    ``setattr`` when loading, see ``_set_attrs``.
+def _default_factory_args(obj: Any) -> tuple[Any, ...]:
+    """The arguments a ``defaultdict`` created with ``__new__`` is initialized
+    with, see ``ObjectNode._construct``: its default factory, if it has one.
     """
-    if isinstance(state, tuple) and len(state) == 2:
-        dict_state, slots_state = state
-    else:
-        dict_state, slots_state = state, None
-    return (dict_state, {**(slots_state or {}), name: value})
+    if isinstance(obj, defaultdict) and obj.default_factory is not None:
+        return (obj.default_factory,)
+    return ()
 
 
 def _reduce_override(obj: Any) -> _Reduced | None:
@@ -282,28 +258,20 @@ def _reduce_override(obj: Any) -> _Reduced | None:
         # Like a list or a dict, it is created with ``__new__`` and filled in
         # place instead, which also lets an item refer back to it.
         return _Reduced(call="new", state=_default_state(obj), listitems=list(obj))
-    if cls is defaultdict:
-        return _Reduced(
-            call="type", args=(obj.default_factory,), dictitems=list(obj.items())
-        )
     if _has_inherited_dict_reduce(obj):
         # ``OrderedDict``, ``Counter`` and ``defaultdict`` reduce to a call of
         # the class with the arguments of the base class, which a subclass
         # whose constructor takes other arguments does not accept, and without
         # the attributes of a subclass. Like any other dict (subclass), it is
         # created with ``__new__`` and filled in place instead, and given its
-        # attributes; a ``defaultdict`` also gets its default factory back.
-        state = _default_state(obj)
-        if isinstance(obj, defaultdict):
-            state = _with_slot(state, "default_factory", obj.default_factory)
-        return _Reduced(call="new", state=state, dictitems=list(obj.items()))
-    if _has_inherited_reduce(obj, defaultdict):
-        # A subclass with a state of its own, whose ``__setstate__`` gets that
-        # state: ``defaultdict`` reduces to a call of the class with the
-        # default factory, and the attributes pickle drops are saved as its
-        # state by ``object_get_state``. A constructor which does not take the
-        # factory alone would fail when loading, as it does with pickle.
-        _check_constructor_takes(cls, obj.default_factory)
+        # attributes; a ``defaultdict`` gets its default factory as the
+        # argument of ``defaultdict.__init__``, see ``ObjectNode._construct``.
+        return _Reduced(
+            call="new",
+            args=_default_factory_args(obj),
+            state=_default_state(obj),
+            dictitems=list(obj.items()),
+        )
     if cls is operator.methodcaller:
         # With keyword arguments, ``methodcaller`` reduces to a call of
         # ``partial(methodcaller, name, **kwargs)``, not of its class.
@@ -372,6 +340,8 @@ def _reduce(obj: Any) -> _Reduced | None:
 
     if setter is None and isinstance(args, tuple):
         if func is cls:
+            # it would fail when loading, as it does with pickle
+            _check_constructor_takes(cls, *args)
             return _Reduced("type", args, {}, state, listitems, dictitems)
         if func is _NEWOBJ and args[:1] == (cls,):
             return _Reduced("new", args[1:], {}, state, listitems, dictitems)
@@ -434,7 +404,7 @@ def _fallback_reduce(obj: Any) -> _Reduced:
     dictitems = list(obj.items()) if isinstance(obj, dict) else None
     reduced = _Reduced(
         call="new",
-        args=_immutable_value(obj),
+        args=_immutable_value(obj) or _default_factory_args(obj),
         state=_default_state(obj),
         listitems=listitems,
         dictitems=dictitems,
@@ -588,7 +558,10 @@ class ObjectNode(Node):
     The state is written by ``object_get_state``, with these entries:
 
     - ``call``: ``"type"`` to call the class with ``args`` and ``kwargs``, and
-      ``"new"`` to call its ``__new__`` with them instead.
+      ``"new"`` to call its ``__new__`` with them instead. A ``defaultdict``
+      (subclass) is created with ``__new__`` alone and then given its default
+      factory, the one argument, with the built-in ``defaultdict.__init__``,
+      so that its own constructor is not called.
     - ``args`` and ``kwargs``, optional: the arguments of that call.
     - ``listitems``, optional: items added to the object with ``extend``, or
       ``append`` if it has no ``extend``; a set gets them with ``set.update``.
@@ -718,6 +691,16 @@ class ObjectNode(Node):
         kwargs = {key: value.construct() for key, value in self.kwargs.items()}
         if self.call == "type":
             instance = cls(*args, **kwargs)
+        elif isinstance(cls, type) and issubclass(cls, defaultdict):
+            if len(args) > 1 or kwargs:
+                # ``defaultdict.__init__`` would take more as items
+                raise ValueError(
+                    f"Expected at most the default factory as the argument of"
+                    f" {self.format()}. This is probably due to a corrupted or a"
+                    " malicious file."
+                )
+            instance = cls.__new__(cls)  # pyrefly: ignore[bad-argument-count, bad-specialization]
+            defaultdict.__init__(instance, *args)
         else:
             instance = cls.__new__(cls, *args, **kwargs)
         # Make the instance available to items and state which refer back to
@@ -734,7 +717,7 @@ class ObjectNode(Node):
                 instance.extend(items)
             else:
                 for item in items:
-                    instance.append(item)
+                    instance.append(item)  # pyrefly: ignore[missing-attribute]
         for key, value in self.dictitems:
             instance[key.construct()] = value.construct()
         _set_attrs(instance, self.state)

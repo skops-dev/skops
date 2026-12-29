@@ -2990,13 +2990,150 @@ class DefaultDictWithStateAndArgs(defaultdict):
         self.__dict__.update(state)
 
 
-def test_defaultdict_subclass_with_its_own_state_and_constructor_is_refused():
-    # Its state goes to its own ``__setstate__``, so the default factory can
-    # only be given to its constructor, which does not take it; pickle fails
-    # when loading such an object.
-    obj = DefaultDictWithStateAndArgs("n", 3)
+class DefaultDictNoArgs2(defaultdict):
+    tag: str
+
+    def __init__(self):
+        super().__init__(list)
+
+    def __getstate__(self):
+        return {"tag": self.tag}
+
+    def __setstate__(self, state):
+        self.tag = state["tag"]
+
+
+class DefaultDictNamed(defaultdict):
+    def __init__(self, name):
+        super().__init__(int)
+        self.name = name.upper()
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class DefaultDictNoFactory(defaultdict):
+    def __init__(self, factory):
+        super().__init__(factory)
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class DefaultDictOwnNew(defaultdict):
+    def __new__(cls):
+        return super().__new__(cls)
+
+    def __init__(self):
+        super().__init__(list)
+
+
+class DefaultDictTupleState(defaultdict):
+    def __getstate__(self):
+        return ("x", {"k": 1})
+
+    def __setstate__(self, state):
+        self.got = state
+
+
+def _defaultdicts_with_any_constructor():
+    with_args = DefaultDictWithStateAndArgs("n", 3)
+    no_args = DefaultDictNoArgs2()
+    no_args.tag = "t"
+    named = DefaultDictNamed("n")
+    no_factory = DefaultDictNoFactory(None)
+    setattr(no_factory, "x", 1)
+    own_new = DefaultDictOwnNew()
+    tuple_state = DefaultDictTupleState(list)
+    tuple_state.got = ("x", {"k": 1})
+    objs = [with_args, no_args, named, no_factory, own_new, tuple_state]
+    for obj in objs:
+        obj["a"] = [1]
+    return objs
+
+
+@pytest.mark.parametrize(
+    "obj", _defaultdicts_with_any_constructor(), ids=lambda obj: type(obj).__name__
+)
+def test_defaultdict_subclass_with_any_constructor_and_state(obj):
+    # A defaultdict subclass is created with ``__new__`` and gets its default
+    # factory from ``defaultdict.__init__``, so its own constructor, whatever
+    # it takes, is not called, and its own ``__setstate__`` gets its state.
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.default_factory is obj.default_factory
+    assert loaded_obj.__dict__ == obj.__dict__
+
+
+@pytest.mark.parametrize("args", [[JSON_ONE, JSON_ONE], [JSON_ONE]])
+def test_defaultdict_subclass_with_more_arguments_is_rejected(args):
+    # ``defaultdict.__init__`` would take more arguments as items
+    obj = DefaultDictNoArgs2()
+    obj.tag = "t"
+    schema = _schema_of(dumps(obj))
+    schema["args"] = args
+    data = _file_of(schema)
+    if len(args) == 1:
+        # one argument is the default factory, which must be callable
+        with pytest.raises(TypeError, match="callable"):
+            loads(data, trusted=[DefaultDictNoArgs2])
+        return
+    with pytest.raises(ValueError, match="at most the default factory"):
+        loads(data, trusted=[DefaultDictNoArgs2])
+
+
+def _rebuild_defaultdict(cls, items):
+    obj = cls()
+    obj.update(items)
+    return obj
+
+
+class DefaultDictReducingToFunction(defaultdict):
+    def __init__(self):
+        super().__init__(list)
+
+    def __reduce__(self):
+        return _rebuild_defaultdict, (type(self), dict(self))
+
+
+def test_defaultdict_subclass_reducing_to_another_callable_keeps_its_factory():
+    obj = DefaultDictReducingToFunction()
+    obj["a"].append(1)
+    loaded_obj = loads(dumps(obj), trusted=[DefaultDictReducingToFunction])
+    assert loaded_obj == obj
+    assert loaded_obj.default_factory is list
+
+
+class ReducingWithArgsItsConstructorRejects:
+    def __init__(self, a):
+        self.a = a
+
+    def __reduce__(self):
+        return type(self), (1, 2)
+
+
+def test_reduce_to_a_call_the_constructor_rejects_is_refused():
+    # It would fail when loading, as it does with pickle.
     with pytest.raises(UnsupportedTypeException, match="constructor does not accept"):
-        dumps(obj)
+        dumps(ReducingWithArgsItsConstructorRejects(1))
+
+
+def _consume_nodes(nodes, *args, **kwargs) -> None:
+    # ``visualize`` creates the nodes as they are consumed
+    list(nodes)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["{not json", "[" * 100_000 + "]" * 100_000],
+    ids=["invalid", "nested"],
+)
+def test_visualize_dict_key_which_is_not_json(content):
+    schema = _schema_of(dumps({"key": 1}))
+    schema["dictitems"][0][0]["content"] = content
+    # shown like a key of another type, not raised
+    visualize(_file_of(schema), sink=_consume_nodes)
 
 
 class DefaultDictSized(defaultdict):

@@ -205,6 +205,20 @@ def pretty_print_tree(
 _SHOWN_NAMES = {"listitems": "content", "state": "attrs"}
 
 
+def _json_key(node: Node) -> Any:
+    """The value of a dict key saved as JSON, or ``None`` for any other key.
+
+    A key which is not valid JSON, or nested too deeply to be read, is shown
+    like a key of another type.
+    """
+    if not isinstance(node, JsonNode):
+        return None
+    try:
+        return json.loads(node.content)
+    except (ValueError, RecursionError):
+        return None
+
+
 def _shown_children(node: Node) -> dict[str, Any]:
     """The children of ``node`` as they are shown.
 
@@ -247,10 +261,7 @@ def _shown_children(node: Node) -> dict[str, Any]:
     }
     if not node.dictitems:
         return children
-    loaded_keys = [
-        json.loads(key.content) if isinstance(key, JsonNode) else None
-        for key, _ in node.dictitems
-    ]
+    loaded_keys = [_json_key(key) for key, _ in node.dictitems]
     keys = [key for key in loaded_keys if isinstance(key, str)]
     if (
         len(keys) == len(loaded_keys)

@@ -866,3 +866,28 @@ def test_dict_key_types_aliased_to_enclosing_list_is_rejected(protocol):
         get_untrusted_types(data=data)
     with pytest.raises(ValueError, match=msg):
         loads(data)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["{not json", "[" * 100_000 + "]" * 100_000],
+    ids=["invalid", "nested"],
+)
+def test_random_generator_name_which_is_not_json_is_rejected(content):
+    # Like a missing name, not an error of the JSON parser.
+    data = dumps(np.random.default_rng(42))
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    for key, _ in schema["content"]["bit_generator"]["dictitems"]:
+        if key["content"] == '"bit_generator"':
+            key["content"] = content
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            else:
+                out.writestr(name, src.read(name))
+
+    with pytest.raises(ValueError, match="Could not find the bit generator name"):
+        get_untrusted_types(data=buffer.getvalue())

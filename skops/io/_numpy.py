@@ -272,11 +272,17 @@ def _get_bit_generator_name_from_node(node: ObjectNode) -> str | None:
     ):
         return None
     name = None
-    # As in the constructed dict, the last value of a key wins.
-    for key, value in node.dictitems:
-        # every key is a JsonNode, checked above
-        if json.loads(cast(JsonNode, key).content) == "bit_generator":
-            name = json.loads(value.content) if isinstance(value, JsonNode) else None
+    try:
+        # As in the constructed dict, the last value of a key wins.
+        for key, value in node.dictitems:
+            # every key is a JsonNode, checked above
+            if json.loads(cast(JsonNode, key).content) == "bit_generator":
+                name = (
+                    json.loads(value.content) if isinstance(value, JsonNode) else None
+                )
+    except (ValueError, RecursionError):
+        # not JSON, or nested too deeply: the caller reports a corrupted file
+        return None
     return name if isinstance(name, str) else None
 
 
