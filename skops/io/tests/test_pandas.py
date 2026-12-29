@@ -1450,7 +1450,7 @@ def test_multiindex_range_levels_are_saved_as_plain_indexes():
     def edit(schema):
         schema["content"]["levels"]["content"][0] = range_index
 
-    with pytest.raises(ValueError, match="must be indexes, not ranges"):
+    with pytest.raises(ValueError, match="got PandasRangeIndexNode"):
         _loads(_with_edited_schema(dumps(index), edit))
 
 
@@ -1487,7 +1487,7 @@ def test_multiindex_is_validated():
         level.update(level["content"]["values"])
         del level["content"]
 
-    with pytest.raises(ValueError, match="must be indexes"):
+    with pytest.raises(ValueError, match="Expected a node of type PandasIndexNode"):
         _loads(_with_edited_files(dumped, array_level))
 
     def short_codes(schema, files):
@@ -2188,7 +2188,6 @@ def test_ownership_does_not_depend_on_the_declared_class():
         second.update(json.loads(json.dumps(first)), __id__=-1)
         first["content"]["values"]["__class__"] = "str"
         second["content"]["values"] = first["content"]["values"]
-        second["content"]["values"] = first["content"]["values"]
 
     with pytest.raises(ValueError, match="also an array of another object"):
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
@@ -2217,7 +2216,8 @@ def test_columns_must_be_arrays():
     ids=["MultiIndex-names", "Series-names", "DataFrame-columns"],
 )
 def test_names_may_be_shared(make):
-    # numpy cannot copy its bools, so objects named by one share it
+    # names are not data an object owns: numpy cannot copy its bools, so
+    # objects named by one share it, and the loader allows that
     obj = make()
     _assert_vals_equal(obj, _loads(dumps(obj)))
 
@@ -2272,4 +2272,102 @@ def test_datetimes_in_another_byte_order_are_refused(dtype):
         files[schema["content"]["values"]["file"]] = _npy(np.zeros(2, dtype=dtype))
 
     with pytest.raises(ValueError, match="cannot be loaded as pandas values"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+def test_codes_of_a_multiindex_are_arrays():
+    # a masked array, trusted by default, could wrap one array for many
+    # MultiIndexes, each converting it
+    dumped = dumps(pd.MultiIndex.from_arrays([[1, 0], ["b", "a"]]))
+    with ZipFile(io.BytesIO(dumps(np.ma.array([0, 1])))) as zip_file:
+        masked = json.loads(zip_file.read("schema.json"))
+        files = {n: zip_file.read(n) for n in zip_file.namelist()}
+    del masked["protocol"], masked["_skops_version"]
+
+    def edit(schema, zip_files):
+        schema["content"]["codes"]["content"][0] = masked
+        zip_files.update({n: b for n, b in files.items() if n != "schema.json"})
+
+    with pytest.raises(ValueError, match="Expected a node of type NdArrayNode"):
+        get_untrusted_types(data=_with_edited_files(dumped, edit))
+
+
+def test_values_are_plain_numpy_arrays():
+    from skops.io._pandas import _array_values
+
+    with pytest.raises(ValueError, match="Expected a one-dimensional array"):
+        _array_values(np.ma.array([1.0, 2.0]))
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        pd.Series(np.arange(100_000.0)),
+        pd.DataFrame(
+            {"a": np.arange(100_000.0), "b": pd.array(range(100_000), "Int64")}
+        ),
+    ],
+    ids=["Series", "DataFrame"],
+)
+def test_an_object_saved_again_is_written_once(obj):
+    # its arrays are not copied for each time it is saved
+    assert len(dumps([obj] * 10)) < 1.5 * len(dumps([obj]))
+    _assert_vals_equal([obj] * 10, _loads(dumps([obj] * 10)))
+
+
+def test_attrs_may_hold_indexes_and_arrays():
+    frame = pd.DataFrame({"a": [1.0, 2.0]})
+    frame.attrs = {"index": pd.Index(["x", "y"]), "values": np.arange(2)}
+    loaded = _loads(dumps(frame))
+    _assert_vals_equal(loaded.attrs, frame.attrs)
+
+
+@pytest.mark.parametrize(
+    "inner", [pd.Series([1.0]), pd.DataFrame({"a": [1.0]})], ids=["Series", "DataFrame"]
+)
+def test_attrs_cannot_hold_series_or_frames(inner):
+    # pandas deep copies attrs on most operations, and a Series or DataFrame
+    # its own attrs afresh: shared ones would be copied once per path
+    outer = pd.Series([1.0, 2.0])
+    outer.attrs = {"inner": [inner]}
+    with pytest.raises(UnsupportedTypeException, match="cannot hold a Series"):
+        dumps(outer)
+
+
+def test_attrs_referring_to_series_are_refused():
+    # a Series saved first, then named in the attrs of another by its id
+    inner = pd.Series([1.0])
+    dumped = dumps([inner, pd.Series([2.0])])
+
+    def edit(schema):
+        first, second = schema["content"]
+        attrs = second["content"]["attrs"]
+        attrs["content"] = {"a": _reference(first), "b": _reference(first)}
+        attrs["key_types"] = {
+            "__class__": "list",
+            "__module__": "builtins",
+            "__loader__": "ListNode",
+            "content": [
+                {
+                    "__class__": "str",
+                    "__module__": "builtins",
+                    "__loader__": "TypeNode",
+                    "__id__": -2,
+                },
+            ]
+            * 2,
+            "__id__": -3,
+        }
+
+    with pytest.raises(ValueError, match="cannot hold a Series"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+def test_index_of_fixed_width_bytes_is_refused():
+    dumped = dumps(pd.Index([1.0, 2.0]))
+
+    def edit(schema, files):
+        files[schema["content"]["values"]["file"]] = _npy(np.array([b"a", b"b"]))
+
+    with pytest.raises(ValueError, match="cannot hold values of dtype"):
         _loads(_with_edited_files(dumped, edit))

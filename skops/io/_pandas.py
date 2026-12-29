@@ -210,14 +210,32 @@ def _pandas_state(
         )
 
     module, _, class_name = _supported_name(obj, loader, name).rpartition(".")
+    # The owned entries are prepared in order, after the entries before them
+    # are saved, which may hold the same arrays, e.g. an index made from a
+    # column. An object saved again, e.g. in ``[s, s]``, takes the arrays
+    # prepared the first time, which are then saved as references, rather
+    # than copies of its own arrays.
+    memo = cast(Any, save_context.memo)
+    if loader in _WITH_ATTRS and memo.get(_IN_ATTRS):
+        raise UnsupportedTypeException(_ATTRS_MESSAGE)
+    prepared = memo.setdefault(_PREPARED_DATA, {})
+    owned = prepared.setdefault(id(obj), {})
+    state_content = {}
+    for key, value in content.items():
+        if key in _OWNED_ENTRIES:
+            if key not in owned:
+                owned[key] = _own_arrays(value, save_context)
+            value = owned[key]
+        memo[_IN_ATTRS] = memo.get(_IN_ATTRS, 0) + (key == "attrs")
+        try:
+            state_content[key] = get_state(value, save_context)
+        finally:
+            memo[_IN_ATTRS] -= key == "attrs"
     return {
         "__class__": class_name,
         "__module__": module,
         "__loader__": loader,
-        "content": {
-            key: get_state(_own_arrays(value, save_context), save_context)
-            for key, value in content.items()
-        },
+        "content": state_content,
     }
 
 
@@ -316,8 +334,12 @@ def _array_values(values: Any) -> Any:
         array = np.empty(len(values), dtype=object)
         array[:] = values
         return array
-    arrays = (np.ndarray, pd.api.extensions.ExtensionArray)
-    if isinstance(values, arrays) and values.ndim == 1:
+    # numpy arrays exactly, the writer saving no subclass: a masked array, for
+    # instance, is trusted by default and would wrap an array of another object
+    is_array = type(values) is np.ndarray or isinstance(
+        values, pd.api.extensions.ExtensionArray
+    )
+    if is_array and values.ndim == 1:
         _check_item_size(values)
         return values
     raise ValueError(
@@ -348,7 +370,7 @@ def _check_item_size(values: Any) -> None:
 
 def _numpy_1d(values: Any, what: str) -> np.ndarray:
     # ``values`` if it is a one-dimensional numpy array, see _array_values
-    if not isinstance(values, np.ndarray) or values.ndim != 1:
+    if type(values) is not np.ndarray or values.ndim != 1:
         raise ValueError(
             f"The {what} must be a one-dimensional array, got"
             f" {type(values).__name__}. This is probably due to a corrupted or a"
@@ -695,6 +717,21 @@ def categorical_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str
 # nodes in the entries of _OWNED_ENTRIES: an object no file can name as an
 # ``__id__``, nodes being kept there for the whole load.
 _OWNED_ARRAYS = object()
+# the same for the writer, under which _pandas_state keeps the owned entries
+# it prepared for each object
+_PREPARED_DATA = object()
+# and under which it counts the ``attrs`` being saved, see _ATTRS_MESSAGE
+_IN_ATTRS = object()
+
+# The loaders of the objects with ``attrs``, which may not hold such objects:
+# pandas deep copies ``attrs`` on most operations, and a Series or DataFrame
+# deep copies its own ``attrs`` afresh, so objects a file shares between
+# them, a few bytes each, would be copied once per path to them, a number
+# doubling with each level.
+_WITH_ATTRS = ("PandasSeriesNode", "PandasDataFrameNode")
+_ATTRS_MESSAGE = (
+    "The attrs of a pandas Series or DataFrame cannot hold a Series or a DataFrame."
+)
 
 # The entries holding the data of a pandas object, each node of which, or of
 # the list it holds, belongs to that object alone: a file naming one array for
@@ -708,6 +745,28 @@ _OWNED_ENTRIES = ("values", "codes", "mask", "data")
 
 # the end of the messages of the loaders' errors
 _CORRUPTED = "This is probably due to a corrupted or a malicious file."
+
+
+def _check_attrs(attrs: Node) -> None:
+    # See _WITH_ATTRS. Every node is visited once, so that this costs what
+    # the file holds, whatever the objects it shares.
+    seen: set[int] = set()
+    stack: list[Any] = [attrs]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        if isinstance(node, dict):
+            stack.extend(node.values())
+            continue
+        if not isinstance(node, Node) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if type(node).__name__ in _WITH_ATTRS:
+            raise ValueError(f"{_ATTRS_MESSAGE} {_CORRUPTED}")
+        stack.extend(node.children.values())
+        stack.append(getattr(node, "cached", None))
 
 
 class _PandasNode(Node):
@@ -768,6 +827,11 @@ class _PandasNode(Node):
             for key, value in state["content"].items()
         }
         self.children = dict(self.content)
+        if "attrs" in self.content:
+            _check_attrs(self.content["attrs"])
+        for key, item_types in self._list_item_types().items():
+            for node in cast(ListNode, self.content[key]).content:
+                _check_node_type(type(node), item_types)
         self._check_own_arrays()
         zone = self.content.get("tz")
         if isinstance(zone, ConstructorFromReduceNode) and (
@@ -783,6 +847,11 @@ class _PandasNode(Node):
         # instance can be any hashable.
         raise NotImplementedError  # pragma: no cover
 
+    def _list_item_types(self) -> dict[str, tuple[type[Node], ...]]:
+        # The node types the items of each list entry may hold, checked as the
+        # file is read; a list entry not named here may hold anything.
+        return {}
+
     def _check_own_arrays(self) -> None:
         # See _OWNED_ENTRIES. A node named again by its ``__id__`` is the same
         # node, see get_tree.
@@ -796,8 +865,6 @@ class _PandasNode(Node):
             if isinstance(child, ListNode):
                 nodes += child.content
             for node in nodes:
-                if key == "data" and node is not child:
-                    _check_node_type(type(node), _VALUES_NODES)
                 if id(node) in owned:
                     raise ValueError(
                         f"An array of {self.module_name}.{self.class_name} is"
@@ -866,6 +933,12 @@ class PandasIndexNode(_PandasNode):
 
         content = self._construct_content()
         values = _array_values(content["values"])
+        if values.dtype.kind == "S":
+            # pandas makes an object per item of an index of bytes, and the
+            # writer saves none: pandas keeps bytes labels in object arrays
+            raise ValueError(
+                f"An index cannot hold values of dtype {values.dtype}. {_CORRUPTED}"
+            )
         # The dtype is passed to prevent inference, and ``tupleize_cols`` keeps
         # an object Index of tuples from becoming a MultiIndex.
         return pd.Index(
@@ -917,27 +990,21 @@ class PandasMultiIndexNode(_PandasNode):
             "names": (ListNode,),
         }
 
+    def _list_item_types(self) -> dict[str, tuple[type[Node], ...]]:
+        # Not a RangeIndex level, which holds any number of labels in a few
+        # bytes, all of which pandas materialises on first use, e.g. a repr;
+        # the writer saves one as a plain index.
+        return {"levels": (PandasIndexNode,), "codes": (NdArrayNode,)}
+
     def _build(self):
         import pandas as pd
 
         content = self._construct_content()
         levels, codes = content["levels"], content["codes"]
         sortorder = content["sortorder"]
-        # The checks of pandas' verify_integrity, done here so that they cost
-        # what the file holds: pandas computes isna over every level, so a
-        # RangeIndex level of 10**9 labels, which takes no space in a file,
-        # would take a gigabyte.
-        message = "This is probably due to a corrupted or a malicious file."
-        # Not a RangeIndex, which holds any number of labels in a few bytes,
-        # all of which pandas materialises on first use, e.g. a repr; the
-        # writer saves one as a plain index.
-        if not all(
-            isinstance(level, pd.Index) and not isinstance(level, pd.RangeIndex)
-            for level in levels
-        ):
-            raise ValueError(
-                f"The levels of a MultiIndex must be indexes, not ranges. {message}"
-            )
+        # The checks of pandas' verify_integrity, done here and over the
+        # codes, which cost what the file holds.
+        message = _CORRUPTED
         codes = [
             _numpy_1d(level_codes, "codes of a MultiIndex") for level_codes in codes
         ]
@@ -1017,6 +1084,9 @@ class PandasDataFrameNode(_PandasNode):
             "attrs": (DictNode,),
             "allows_duplicate_labels": (JsonNode,),
         }
+
+    def _list_item_types(self) -> dict[str, tuple[type[Node], ...]]:
+        return {"data": _VALUES_NODES}
 
     def _build(self):
         import pandas as pd
