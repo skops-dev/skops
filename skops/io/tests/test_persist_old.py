@@ -8,7 +8,9 @@ import operator
 from collections import defaultdict, namedtuple
 from datetime import timedelta, timezone
 from functools import partial
+from pathlib import Path
 from zipfile import ZipFile
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
@@ -381,7 +383,7 @@ def test_general_nodes_v2_not_in_current_protocol(obj, loader):
     trusted = get_untrusted_types(data=dumps(obj))
     if loader == "ObjectNode":
         # read by the current ObjectNode, which requires the "call" entry
-        with pytest.raises(KeyError, match="call"):
+        with pytest.raises(ValueError, match="Expected 'type' or 'new'"):
             loads(data, trusted=trusted)
         return
     with pytest.raises(TypeError, match=f"Can't find loader {loader}"):
@@ -544,3 +546,133 @@ def _file_of_v2(schema: dict) -> bytes:
     with ZipFile(buffer, "w") as zip_file:
         zip_file.writestr("schema.json", json.dumps(schema))
     return buffer.getvalue()
+
+
+# Schemas of files saved by skops v0.16.0, the last release with protocol 2,
+# written by running v0.16.0 itself, see the README next to them. They test the
+# old readers on what a release wrote, not on what ``dumps_v2`` writes with the
+# current code.
+V016_DATA = Path(__file__).parent / "data" / "v0.16.0"
+
+V016_EXPECTED = {
+    "dict": {1: "a", 2: [3.5, None], "s": (1, 2)},
+    "defaultdict": defaultdict(list, {"a": [1]}),
+    "timezone": timezone(timedelta(hours=2)),
+    "zoneinfo": ZoneInfo("UTC"),
+    "slice": slice(1, None, 2),
+    "set": {1, 2},
+}
+
+
+def _v016_schema(name):
+    return json.loads((V016_DATA / f"{name}.json").read_text())
+
+
+def _v016_file(schema):
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+    return buffer.getvalue()
+
+
+def _set_path(schema, path, value):
+    node = schema
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+
+
+@pytest.mark.parametrize(
+    "name", sorted(V016_EXPECTED) + ["itemgetter", "partial", "generator"]
+)
+def test_v016_files_load(name):
+    schema = _v016_schema(name)
+    assert (schema["protocol"], schema["_skops_version"]) == (2, "0.16.0")
+    data = _v016_file(schema)
+    # these types are not trusted by default, as in v0.16.0 itself
+    expected_untrusted = {
+        "itemgetter": ["operator.itemgetter"],
+        "partial": ["functools.partial"],
+        "timezone": ["datetime.timedelta", "datetime.timezone"],
+        "zoneinfo": ["zoneinfo.ZoneInfo"],
+    }.get(name, [])
+    assert get_untrusted_types(data=data) == expected_untrusted
+    loaded = loads(data, trusted=expected_untrusted)
+    if name == "itemgetter":
+        assert loaded([5, 6]) == 6
+    elif name == "partial":
+        assert loaded("101") == 5
+        assert loaded.name == "binary"
+    elif name == "generator":
+        assert loaded.random() == np.random.default_rng(42).random()
+    else:
+        expected = V016_EXPECTED[name]
+        assert type(loaded) is type(expected)
+        assert loaded == expected
+    if name == "defaultdict":
+        assert loaded.default_factory is list
+
+
+# a node of another type, put where an old reader expects one of a given type
+SLICE_V2 = {
+    "__class__": "slice",
+    "__module__": "builtins",
+    "__loader__": "SliceNode",
+    "content": {"start": None, "stop": None, "step": None},
+    "__id__": 1,
+}
+
+
+@pytest.mark.parametrize(
+    "name, path, msg",
+    [
+        ("dict", ["key_types"], "Expected a node of type list"),
+        ("dict", ["key_types", "content", 0], "Expected a list of TypeNode"),
+        ("defaultdict", ["content", "main"], "Expected a node of type dict"),
+        ("partial", ["content", "args"], "Expected a node of type tuple"),
+        ("partial", ["content", "kwds"], "Expected a node of type dict"),
+        ("partial", ["content", "namespace"], "Expected a node of type dict"),
+        ("itemgetter", ["attrs"], "Expected a node of type tuple"),
+        ("timezone", ["content"], "Expected a node of type tuple"),
+        ("zoneinfo", ["content"], "Expected a node of type tuple"),
+        ("generator", ["content", "bit_generator"], "Expected a node of type dict"),
+    ],
+)
+def test_v016_files_with_a_child_of_another_type_are_rejected(name, path, msg):
+    schema = _v016_schema(name)
+    _set_path(schema, path, SLICE_V2)
+    data = _v016_file(schema)
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=["builtins.slice"])
+
+
+GENERATOR_NAME = ["content", "bit_generator", "content", "bit_generator", "content"]
+
+
+def test_v016_generator_with_another_bit_generator_name_is_rejected():
+    schema = _v016_schema("generator")
+    _set_path(schema, GENERATOR_NAME, json.dumps("seed"))
+    data = _v016_file(schema)
+    # the name is reported as a type the file would load ...
+    assert get_untrusted_types(data=data) == ["numpy.random.seed"]
+    with pytest.raises(UntrustedTypesFoundException):
+        loads(data)
+    # ... and refused even when trusted, since it is no bit generator
+    with pytest.raises(ValueError, match="Expected a numpy.random bit generator"):
+        loads(data, trusted=["numpy.random.seed"])
+
+
+def test_v016_generator_without_a_bit_generator_name_is_rejected():
+    schema = _v016_schema("generator")
+    entry = schema["content"]["bit_generator"]
+    index = list(entry["content"]).index("bit_generator")
+    del entry["content"]["bit_generator"]
+    del entry["key_types"]["content"][index]
+    data = _v016_file(schema)
+    msg = "Could not find the bit generator name"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)

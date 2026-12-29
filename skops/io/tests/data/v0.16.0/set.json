@@ -1,0 +1,26 @@
+{
+ "__class__": "set",
+ "__id__": 140487185561664,
+ "__loader__": "SetNode",
+ "__module__": "builtins",
+ "_skops_version": "0.16.0",
+ "content": [
+  {
+   "__class__": "str",
+   "__id__": 94798202640656,
+   "__loader__": "JsonNode",
+   "__module__": "builtins",
+   "content": "1",
+   "is_json": true
+  },
+  {
+   "__class__": "str",
+   "__id__": 94798202640688,
+   "__loader__": "JsonNode",
+   "__module__": "builtins",
+   "content": "2",
+   "is_json": true
+  }
+ ],
+ "protocol": 2
+}

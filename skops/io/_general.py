@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import copyreg
+import inspect
 import io
 import json
 import operator
 import pickle
+import sys
 import uuid
 import zoneinfo
-from collections import defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from functools import partial
 from reprlib import Repr
@@ -194,6 +196,76 @@ def _default_state(obj: Any) -> Any:
     return getattr(obj, "__dict__", None) or None
 
 
+_DICT_REDUCE_BASES = (OrderedDict, Counter, defaultdict)
+
+
+def _has_inherited_dict_reduce(obj: Any) -> bool:
+    """Whether ``obj`` is a subclass instance reduced by one of
+    ``_DICT_REDUCE_BASES``, and not an exact ``OrderedDict``, which is saved as
+    its class reduces it.
+    """
+    cls = type(obj)
+    if cls is OrderedDict or not isinstance(obj, _DICT_REDUCE_BASES):
+        return False
+    if cls.__reduce_ex__ is not object.__reduce_ex__:
+        return False
+    if isinstance(obj, defaultdict) and not _has_default_state(cls):
+        # its default factory is set like a slot, which needs the default
+        # state format, see ``_with_slot``
+        return False
+    return any(
+        isinstance(obj, base) and cls.__reduce__ is base.__reduce__
+        for base in _DICT_REDUCE_BASES
+    )
+
+
+def _has_default_state(cls: type) -> bool:
+    """Whether ``cls`` gets and sets its state the way ``object`` does."""
+    return not hasattr(cls, "__setstate__") and getattr(
+        cls, "__getstate__", None
+    ) is getattr(object, "__getstate__", None)
+
+
+def _has_inherited_reduce(obj: Any, base: type) -> bool:
+    """Whether ``obj`` is reduced by the ``__reduce__`` of ``base``."""
+    cls = type(obj)
+    return (
+        isinstance(obj, base)
+        and cls.__reduce_ex__ is object.__reduce_ex__
+        and cls.__reduce__ is base.__reduce__
+    )
+
+
+def _check_constructor_takes(cls: type, *args: Any) -> None:
+    """Refuse ``cls`` if it cannot be called with ``args`` when loading."""
+    try:
+        signature = inspect.signature(cls)
+    except (TypeError, ValueError):
+        # no signature to check, e.g. of some extension types
+        return
+    try:
+        signature.bind(*args)
+    except TypeError as err:
+        raise UnsupportedTypeException(
+            f"Objects of type {cls.__name__} are not supported, since they are"
+            f" created by calling their class with {len(args)} argument(s),"
+            f" which its constructor does not accept: {err}"
+        ) from err
+
+
+def _with_slot(state: Any, name: str, value: Any) -> Any:
+    """``state`` with ``name`` set like a slot, in pickle's state format.
+
+    The slot values of the ``(dict_state, slots_state)`` tuple are set with
+    ``setattr`` when loading, see ``_set_attrs``.
+    """
+    if isinstance(state, tuple) and len(state) == 2:
+        dict_state, slots_state = state
+    else:
+        dict_state, slots_state = state, None
+    return (dict_state, {**(slots_state or {}), name: value})
+
+
 def _reduce_override(obj: Any) -> _Reduced | None:
     """The few types whose own reduce value does not fit ``ObjectNode``.
 
@@ -210,15 +282,28 @@ def _reduce_override(obj: Any) -> _Reduced | None:
         # Like a list or a dict, it is created with ``__new__`` and filled in
         # place instead, which also lets an item refer back to it.
         return _Reduced(call="new", state=_default_state(obj), listitems=list(obj))
-    if isinstance(obj, defaultdict):
-        # ``defaultdict.__reduce__`` leaves out the attributes of a subclass,
-        # which pickle then loses; save them as its state.
+    if cls is defaultdict:
         return _Reduced(
-            call="type",
-            args=(obj.default_factory,),
-            state=_default_state(obj),
-            dictitems=list(obj.items()),
+            call="type", args=(obj.default_factory,), dictitems=list(obj.items())
         )
+    if _has_inherited_dict_reduce(obj):
+        # ``OrderedDict``, ``Counter`` and ``defaultdict`` reduce to a call of
+        # the class with the arguments of the base class, which a subclass
+        # whose constructor takes other arguments does not accept, and without
+        # the attributes of a subclass. Like any other dict (subclass), it is
+        # created with ``__new__`` and filled in place instead, and given its
+        # attributes; a ``defaultdict`` also gets its default factory back.
+        state = _default_state(obj)
+        if isinstance(obj, defaultdict):
+            state = _with_slot(state, "default_factory", obj.default_factory)
+        return _Reduced(call="new", state=state, dictitems=list(obj.items()))
+    if _has_inherited_reduce(obj, defaultdict):
+        # A subclass with a state of its own, whose ``__setstate__`` gets that
+        # state: ``defaultdict`` reduces to a call of the class with the
+        # default factory, and the attributes pickle drops are saved as its
+        # state by ``object_get_state``. A constructor which does not take the
+        # factory alone would fail when loading, as it does with pickle.
+        _check_constructor_takes(cls, obj.default_factory)
     if cls is operator.methodcaller:
         # With keyword arguments, ``methodcaller`` reduces to a call of
         # ``partial(methodcaller, name, **kwargs)``, not of its class.
@@ -298,6 +383,9 @@ def _reduce(obj: Any) -> _Reduced | None:
             and isinstance(args[2], dict)
         ):
             return _Reduced("new", args[1], args[2], state, listitems, dictitems)
+    if (listitems or dictitems) and isinstance(obj, (dict, list)):
+        # A dict or list (subclass) keeps its items in ``_fallback_reduce``.
+        return None
     if listitems or dictitems:
         # ``object_get_state`` would save the ``__getstate__`` of the object
         # instead, which does not hold its items, and they would be lost.
@@ -344,13 +432,44 @@ def _fallback_reduce(obj: Any) -> _Reduced:
     """
     listitems = list(obj) if isinstance(obj, list) else None
     dictitems = list(obj.items()) if isinstance(obj, dict) else None
-    return _Reduced(
+    reduced = _Reduced(
         call="new",
         args=_immutable_value(obj),
         state=_default_state(obj),
         listitems=listitems,
         dictitems=dictitems,
     )
+    _check_fallback(obj, reduced)
+    return reduced
+
+
+def _check_fallback(obj: Any, reduced: _Reduced) -> None:
+    """Refuse an object the fallback would save but could not load.
+
+    A class which cannot be found by its module and name, such as the one of
+    ``...`` or ``NotImplemented``, cannot be loaded at all. An object which
+    reduces to some other callable, holds nothing ``_fallback_reduce`` saves,
+    and cannot be created by ``__new__`` alone, e.g. ``array.array`` or
+    ``re.Pattern``, would fail when it is loaded.
+    """
+    cls = type(obj)
+    module = sys.modules.get(get_module(cls))
+    if getattr(module, cls.__name__, None) is not cls:
+        raise UnsupportedTypeException(
+            f"Objects of type {cls.__name__} are not supported, since the type"
+            f" cannot be found as {get_module(cls)}.{cls.__name__} when loading."
+        )
+    if reduced.args or reduced.state is not None or reduced.listitems is not None:
+        return
+    if reduced.dictitems is not None:
+        return
+    try:
+        cls.__new__(cls)  # pyrefly: ignore[no-matching-overload]
+    except Exception as err:
+        raise UnsupportedTypeException(
+            f"Objects of type {cls.__name__} are not supported, since they reduce"
+            " to a call skops does not use, and cannot be created without it."
+        ) from err
 
 
 def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -381,9 +500,10 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         # their ``__getstate__`` or ``__dict__``, as before protocol 3.
         reduced = _fallback_reduce(obj)
     elif reduced.state is None and isinstance(obj, (dict, list)):
-        # Some containers, e.g. ``collections.Counter``, reduce without their
-        # attributes, which pickle then loses. Save them as their state, as
-        # for any other dict or list subclass.
+        # Some containers, e.g. a dict subclass whose ``__reduce__`` returns
+        # its class without a state, reduce without their attributes, which
+        # pickle then loses. Save them as their state, as for any other dict
+        # or list subclass.
         reduced.state = _default_state(obj)
 
     res["call"] = reduced.call
@@ -413,21 +533,33 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     return res
 
 
-# The types ``ObjectNode`` trusts by default, each only in the forms
+@dataclass(frozen=True)
+class _Form:
+    """A form in which ``object_get_state`` writes a built-in container."""
+
+    call: str
+    max_args: int = 0
+    listitems: bool = False
+    dictitems: bool = False
+    state: bool = False
+
+
+# The types ``ObjectNode`` trusts by default, each only in the form
 # ``object_get_state`` writes it: the items of a container are nodes of their
 # own, and its constructor gets no argument it would iterate. Otherwise e.g.
 # ``tuple`` called with a large NumPy array of a zero-sized dtype, which takes
-# no space in the file, would create one Python object per cell. Any other form
-# requires the type to be trusted explicitly. Each value is the largest number
-# of arguments allowed, besides the list a tuple is created from.
-OBJECT_TRUSTED_FORMS: dict[str, int] = {
-    "builtins.dict": 0,
-    "builtins.list": 0,
-    "builtins.set": 0,
-    "builtins.tuple": 0,
-    "builtins.slice": 3,
-    "collections.OrderedDict": 0,
-    "collections.defaultdict": 1,
+# no space in the file, would create one Python object per cell, and items or
+# state the type cannot take would fail when loading. Any other form requires
+# the type to be trusted explicitly. A tuple's one argument must be a list.
+OBJECT_TRUSTED_FORMS: dict[str, _Form] = {
+    "builtins.dict": _Form(call="new", dictitems=True),
+    "builtins.list": _Form(call="new", listitems=True),
+    "builtins.set": _Form(call="new", listitems=True),
+    "builtins.tuple": _Form(call="type", max_args=1),
+    "builtins.slice": _Form(call="type", max_args=3),
+    # an ``OrderedDict`` with attributes is given them as its state
+    "collections.OrderedDict": _Form(call="type", dictitems=True, state=True),
+    "collections.defaultdict": _Form(call="type", max_args=1, dictitems=True),
 }
 # The types ``ObjectNode`` trusts by default only when the file creates them
 # with ``__new__`` and no arguments, and then gives them their state; this is
@@ -478,7 +610,7 @@ class ObjectNode(Node):
         # The types trusted by default are checked with their form, see
         # ``is_self_safe``.
         self.trusted = self._get_trusted(trusted, [])
-        self.call = state["call"]
+        self.call = state.get("call")
         if self.call not in ("type", "new"):
             raise ValueError(
                 f"Expected 'type' or 'new' as the call of an object, got {self.call!r}."
@@ -551,20 +683,25 @@ class ObjectNode(Node):
         )
 
     def _is_trusted_form(self, name: str) -> bool:
-        if name not in OBJECT_TRUSTED_FORMS or self.kwargs:
+        form = OBJECT_TRUSTED_FORMS.get(name)
+        if (
+            form is None
+            or self.call != form.call
+            or self.kwargs
+            or len(self.args) > form.max_args
+            or (self.listitems and not form.listitems)
+            or (self.dictitems and not form.dictitems)
+            or (self.state is not None and not form.state)
+        ):
             return False
-        args = self.args
-        if name == "builtins.tuple" and len(args) == 1:
+        if name == "builtins.tuple" and self.args:
             # the tuple of the items of a list, which are nodes of their own
-            arg = args[0]
+            arg = self.args[0]
             return isinstance(arg, ObjectNode) and (
                 arg.module_name,
                 arg.class_name,
-            ) == (
-                "builtins",
-                "list",
-            )
-        return len(args) <= OBJECT_TRUSTED_FORMS[name]
+            ) == ("builtins", "list")
+        return True
 
     def is_self_safe(self) -> bool:
         if super().is_self_safe():
@@ -674,6 +811,12 @@ class JsonNode(Node):
     ) -> None:
         super().__init__(state, load_context, trusted)
         self.content = state["content"]
+        if not isinstance(self.content, str):
+            raise ValueError(
+                "Expected a str as the content of a JSON node, got"
+                f" {type(self.content).__name__}. This is probably due to a"
+                " corrupted or a malicious file."
+            )
         self.children = {}
         self.trusted = self._get_trusted(trusted, PRIMITIVE_TYPE_NAMES)
 
@@ -703,6 +846,13 @@ class JsonNode(Node):
 
 
 def bytes_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    if type(obj) is not bytes:
+        # a subclass, saved with its type and attributes
+        return object_get_state(obj, save_context)
+    return _write_bytes(obj, save_context)
+
+
+def _write_bytes(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     f_name = f"{uuid.uuid4()}.bin"
     save_context.zip_file.writestr(f_name, obj)
     res = {
@@ -715,7 +865,10 @@ def bytes_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 
 
 def bytearray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    res = bytes_get_state(obj, save_context)
+    if type(obj) is not bytearray:
+        # a subclass, saved with its type and attributes
+        return object_get_state(obj, save_context)
+    res = _write_bytes(obj, save_context)
     res["__loader__"] = "BytearrayNode"
     return res
 

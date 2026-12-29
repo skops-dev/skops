@@ -1,0 +1,54 @@
+{
+ "__class__": "defaultdict",
+ "__id__": 140487195463648,
+ "__loader__": "DefaultDictNode",
+ "__module__": "collections",
+ "_skops_version": "0.16.0",
+ "content": {
+  "default_factory": {
+   "__class__": "list",
+   "__id__": 94798202427584,
+   "__loader__": "TypeNode",
+   "__module__": "builtins"
+  },
+  "main": {
+   "__class__": "dict",
+   "__id__": 140487185333440,
+   "__loader__": "DictNode",
+   "__module__": "builtins",
+   "content": {
+    "a": {
+     "__class__": "list",
+     "__id__": 140488039020224,
+     "__loader__": "ListNode",
+     "__module__": "builtins",
+     "content": [
+      {
+       "__class__": "str",
+       "__id__": 94798202640656,
+       "__loader__": "JsonNode",
+       "__module__": "builtins",
+       "content": "1",
+       "is_json": true
+      }
+     ]
+    }
+   },
+   "key_types": {
+    "__class__": "list",
+    "__id__": 140487185766080,
+    "__loader__": "ListNode",
+    "__module__": "builtins",
+    "content": [
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     }
+    ]
+   }
+  }
+ },
+ "protocol": 2
+}

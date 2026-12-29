@@ -456,6 +456,9 @@ class DTypeNode(Node):
 # tuples of type and function that gets the state of that type
 GET_STATE_DISPATCH_FUNCTIONS = [
     (np.generic, ndarray_get_state),
+    # ``np.bytes_`` derives from ``bytes`` before ``np.generic``, so the writer
+    # of ``bytes`` would be used otherwise
+    (np.bytes_, ndarray_get_state),
     (np.ndarray, ndarray_get_state),
     (np.ma.MaskedArray, maskedarray_get_state),
     (np.ufunc, function_get_state),

@@ -20,17 +20,22 @@ v0.17
   objects, which were loaded empty and without their ``maxlen``, without an
   error. Dict keys of any type, e.g. tuples, ``bool`` or ``None``, are now
   saved like any other object and keep their type, so keys such as ``1`` and
-  ``"1"`` or two NaN keys are no longer refused. Subclasses of ``int``, such as
-  ``IntEnum`` members, used to be saved as JSON and loaded as a plain ``int``,
-  and now keep their type. An object which reduces to another callable
-  together with list or dict items, or with a state setter, is refused
-  instead of losing them, and so are a ``property`` and a 0-dimensional NumPy
-  array of dtype object. ``dict``, ``list``, ``set``, ``tuple``, ``slice``,
-  ``OrderedDict`` and ``defaultdict`` are trusted by default as before, but
-  only in the form skops saves them in, e.g. a tuple created from a list
-  whose items are in the file; a file passing them other constructor
-  arguments, such as a large NumPy array for a tuple to iterate, requires
-  them to be trusted explicitly. scikit-learn estimators are likewise trusted
+  ``"1"`` or two NaN keys are no longer refused. Subclasses of ``int``,
+  ``float`` and ``str``, such as ``IntEnum`` members, used to be saved as JSON
+  and loaded as the built-in type, and subclasses of ``bytes`` and
+  ``bytearray`` lost their type too; they now keep their type and attributes.
+  Loading an ``int``, ``float`` or ``str`` subclass now requires its class to
+  be trusted. An object which is not
+  a dict or list and reduces with list or dict items to another callable, or
+  to a state setter, is refused instead of losing its items; so are a
+  ``property``, a 0-dimensional NumPy array of dtype object, and objects which
+  used to be saved but failed to load, such as ``...``, ``NotImplemented``,
+  ``array.array`` and compiled regular expressions. ``dict``, ``list``,
+  ``set``, ``tuple``, ``slice``, ``OrderedDict`` and ``defaultdict`` are
+  trusted by default as before, but only in the form skops saves them in,
+  e.g. a tuple created from a list whose items are in the file; a file which
+  creates them another way, e.g. passes a large NumPy array for a tuple to
+  iterate, or gives a list a state, requires them to be trusted explicitly. scikit-learn estimators are likewise trusted
   by default only if the file creates them with ``__new__`` and gives them
   their state, which is how they are saved and all a file could do with them
   before. This changes
@@ -97,8 +102,10 @@ v0.17
     these, can now be saved and loaded. They used to fail with a
     ``RecursionError``; this affected for instance the discrete distributions
     of ``scipy.stats`` and fitted :class:`sklearn.cluster.Birch` models, which
-    is no longer listed as unsupported. Such a reference through any other
-    type, e.g. a tuple, raises an ``UnsupportedTypeException`` when saving.
+    is no longer listed as unsupported. Such a reference through the
+    constructor arguments of an object, e.g. in a tuple, raises an
+    ``UnsupportedTypeException`` when saving; one through the items of a
+    ``collections.deque`` is supported (:pr:`602`).
 
   - Container subclasses: subclasses of ``dict``, ``list`` and ``set`` are now
     saved and loaded the way pickle does it for dicts and lists. The instance
@@ -108,10 +115,13 @@ v0.17
     saved and restored. Subclasses of ``set`` are treated the same way,
     although pickle builds them through their constructor, so that items which
     refer back to the set can be loaded. Subclasses of
-    ``collections.defaultdict`` are built through their constructor with the
-    default factory, as pickle does, and then given their attributes, which
-    pickle drops (:pr:`602`). Files written with an earlier protocol load as
-    before.
+    ``collections.defaultdict``, ``OrderedDict`` and ``Counter`` are created
+    the same way, and keep their default factory, order and attributes; pickle
+    drops the attributes of ``Counter`` and ``defaultdict`` subclasses. A
+    ``defaultdict`` subclass with a ``__setstate__`` or ``__getstate__`` of its
+    own is built through its constructor with the default factory, as pickle
+    does, and refused when saving if its constructor does not accept that
+    (:pr:`602`). Files written with an earlier protocol load as before.
 
   - Loading: bound methods inherited from a class defined in another module
     can now be loaded, they used to be rejected as corrupted. A file in which

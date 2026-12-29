@@ -1,0 +1,24 @@
+{
+ "__class__": "ZoneInfo",
+ "__id__": 140487185560544,
+ "__loader__": "ConstructorFromReduceNode",
+ "__module__": "zoneinfo",
+ "_skops_version": "0.16.0",
+ "content": {
+  "__class__": "tuple",
+  "__id__": 140490379376768,
+  "__loader__": "TupleNode",
+  "__module__": "builtins",
+  "content": [
+   {
+    "__class__": "str",
+    "__id__": 140490379351056,
+    "__loader__": "JsonNode",
+    "__module__": "builtins",
+    "content": "\"UTC\"",
+    "is_json": true
+   }
+  ]
+ },
+ "protocol": 2
+}

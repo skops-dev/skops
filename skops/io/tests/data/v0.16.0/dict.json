@@ -1,0 +1,92 @@
+{
+ "__class__": "dict",
+ "__id__": 140488039126784,
+ "__loader__": "DictNode",
+ "__module__": "builtins",
+ "_skops_version": "0.16.0",
+ "content": {
+  "1": {
+   "__class__": "str",
+   "__id__": 94798202707344,
+   "__loader__": "JsonNode",
+   "__module__": "builtins",
+   "content": "\"a\"",
+   "is_json": true
+  },
+  "2": {
+   "__class__": "list",
+   "__id__": 140490380793792,
+   "__loader__": "ListNode",
+   "__module__": "builtins",
+   "content": [
+    {
+     "__class__": "str",
+     "__id__": 140490380000240,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "3.5",
+     "is_json": true
+    },
+    {
+     "__class__": "str",
+     "__id__": 94798202450464,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "null",
+     "is_json": true
+    }
+   ]
+  },
+  "s": {
+   "__class__": "tuple",
+   "__id__": 140490379377216,
+   "__loader__": "TupleNode",
+   "__module__": "builtins",
+   "content": [
+    {
+     "__class__": "str",
+     "__id__": 94798202640656,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "1",
+     "is_json": true
+    },
+    {
+     "__class__": "str",
+     "__id__": 94798202640688,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "2",
+     "is_json": true
+    }
+   ]
+  }
+ },
+ "key_types": {
+  "__class__": "list",
+  "__id__": 140487185736128,
+  "__loader__": "ListNode",
+  "__module__": "builtins",
+  "content": [
+   {
+    "__class__": "int",
+    "__id__": 94798202449632,
+    "__loader__": "TypeNode",
+    "__module__": "builtins"
+   },
+   {
+    "__class__": "int",
+    "__id__": 94798202449632,
+    "__loader__": "TypeNode",
+    "__module__": "builtins"
+   },
+   {
+    "__class__": "str",
+    "__id__": 94798202448800,
+    "__loader__": "TypeNode",
+    "__module__": "builtins"
+   }
+  ]
+ },
+ "protocol": 2
+}

@@ -1,8 +1,10 @@
+import array
 import importlib
 import inspect
 import io
 import json
 import operator
+import re
 import struct
 import sys
 import warnings
@@ -2353,9 +2355,18 @@ def _make_list_like():
     return ListLikeReducingToFunction()
 
 
-class ListLikeReducingToFunction(list):
+class ListLikeReducingToFunction:
+    # not a list: its items only exist in its reduce value
+    _items: list
+
+    def __init__(self, items=()):
+        self._items = list(items)
+
+    def append(self, item):
+        self._items.append(item)
+
     def __reduce__(self):
-        return _make_list_like, (), None, iter(self)
+        return _make_list_like, (), None, iter(self._items)
 
 
 def test_items_with_another_callable_are_refused():
@@ -2363,6 +2374,35 @@ def test_items_with_another_callable_are_refused():
     # without a reduce value of its own when its callable is not its class.
     with pytest.raises(UnsupportedTypeException, match="reduce to a call of"):
         dumps(ListLikeReducingToFunction([1, 2]))
+
+
+def _rebuild(cls):
+    return cls()
+
+
+class DictReducingToFunction(dict):
+    def __reduce__(self):
+        return _rebuild, (type(self),), None, None, iter(self.items())
+
+
+class ListReducingToFunction(list):
+    def __reduce__(self):
+        return _rebuild, (type(self),), None, iter(self)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [DictReducingToFunction({"a": 1, 2: "b"}), ListReducingToFunction([1, "a"])],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_container_reducing_to_another_callable_keeps_its_items(obj):
+    # A dict or list (subclass) is created with ``__new__`` and given its items
+    # and attributes, as for any container whose reduce value is not used.
+    obj.x = 1
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"x": 1}
 
 
 def _schema_of(data: bytes) -> dict:
@@ -2455,16 +2495,39 @@ def _set_state(obj, state):
     obj.__dict__.update(state)
 
 
-class ListWithStateSetter(list):
+class ListLikeWithStateSetter:
+    # not a list: its items only exist in its reduce value
+    def __init__(self, items=()):
+        self._items = list(items)
+
+    def append(self, item):
+        self._items.append(item)
+
     def __reduce_ex__(self, protocol):
-        return type(self), (), {"a": 1}, iter(self), None, _set_state
+        return type(self), (), {"a": 1}, iter(self._items), None, _set_state
 
 
 def test_items_with_a_state_setter_are_refused():
     # A state setter is a callable which is not used, so the object would be
     # created without it, and its items lost.
     with pytest.raises(UnsupportedTypeException, match="a state setter with items"):
-        dumps(ListWithStateSetter([1, 2]))
+        dumps(ListLikeWithStateSetter([1, 2]))
+
+
+class ListWithStateSetter(list):
+    b: int
+
+    def __reduce_ex__(self, protocol):
+        return type(self), (), {"a": 1}, iter(self), None, _set_state
+
+
+def test_list_with_a_state_setter_keeps_its_items():
+    # A list (subclass) keeps its items and ``__dict__``; the setter is not used.
+    obj = ListWithStateSetter([1, 2])
+    obj.b = 2
+    loaded_obj = loads(dumps(obj), trusted=[ListWithStateSetter])
+    assert loaded_obj == [1, 2]
+    assert loaded_obj.__dict__ == {"b": 2}
 
 
 class ListReduceRaises(list):
@@ -2676,3 +2739,287 @@ def test_immutable_subclass_without_usable_reduce_keeps_its_value(obj):
     assert type(loaded_obj) is type(obj)
     assert loaded_obj == obj
     assert loaded_obj.__dict__ == {"x": 1}
+
+
+@pytest.mark.parametrize(
+    "obj, change",
+    [
+        ({"a": 1}, {"state": JSON_ONE}),
+        ({"a": 1}, {"listitems": [JSON_ONE]}),
+        ({"a": 1}, {"call": "type"}),
+        ([1], {"state": JSON_ONE}),
+        ([1], {"dictitems": [[JSON_ONE, JSON_ONE]]}),
+        ({1}, {"dictitems": [[JSON_ONE, JSON_ONE]]}),
+        ((1,), {"listitems": [JSON_ONE]}),
+        ((1,), {"state": JSON_ONE}),
+        ((1,), {"call": "new"}),
+        (slice(1, 2), {"listitems": [JSON_ONE]}),
+        (OrderedDict(a=1), {"listitems": [JSON_ONE]}),
+        (defaultdict(list), {"call": "new"}),
+        (defaultdict(list), {"state": JSON_ONE}),
+    ],
+    ids=lambda x: json.dumps(x, default=str)[:40] if isinstance(x, dict) else None,
+)
+def test_containers_trusted_by_default_only_with_the_items_they_are_saved_with(
+    obj, change
+):
+    # Items or state a built-in container is never saved with, or another call,
+    # would fail with an error from the container itself when loading, or load
+    # something else; such a file needs the type to be trusted explicitly.
+    schema = _schema_of(dumps(obj))
+    schema.update(change)
+    name = f"{get_module(type(obj))}.{type(obj).__name__}"
+    assert get_untrusted_types(data=_file_of(schema)) == [name]
+
+
+def test_ordered_dict_with_attributes_trusted_by_default():
+    obj = OrderedDict(a=1)
+    setattr(obj, "x", 2)
+    data = dumps(obj)
+    assert get_untrusted_types(data=data) == []
+    loaded_obj = loads(data)
+    assert loaded_obj == obj
+    assert getattr(loaded_obj, "x") == 2
+
+
+class DefaultDictNoArgs(defaultdict):
+    def __init__(self):
+        super().__init__(list)
+
+
+class DefaultDictOtherArgs(defaultdict):
+    def __init__(self, name, size):
+        super().__init__(int)
+        self.name = name
+        self.size = size
+
+
+class OrderedDictWithDefaults(OrderedDict):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setdefault("default", 0)
+
+
+class OrderedDictWithName(OrderedDict):
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+
+
+class CounterWithName(Counter):
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+
+
+def _dict_subclasses():
+    dd0 = DefaultDictNoArgs()
+    dd0["a"].append(1)
+    dd2 = DefaultDictOtherArgs("n", 3)
+    dd2["b"] += 2
+    od = OrderedDictWithDefaults(x=1)
+    od.move_to_end("default")
+    odn = OrderedDictWithName("n")
+    odn["z"] = 1
+    odn["a"] = 2
+    counter = CounterWithName("n")
+    counter.update("aab")
+    return [dd0, dd2, od, odn, counter]
+
+
+@pytest.mark.parametrize("obj", _dict_subclasses(), ids=lambda obj: type(obj).__name__)
+def test_dict_subclass_with_its_own_constructor(obj):
+    # Subclasses of OrderedDict, Counter and defaultdict are created with
+    # ``__new__`` and filled in place, like any other dict subclass, so a
+    # constructor of their own is not called, and their order, attributes and
+    # default factory are kept.
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert list(loaded_obj.items()) == list(obj.items())
+    assert loaded_obj.__dict__ == obj.__dict__
+    if isinstance(obj, defaultdict):
+        assert loaded_obj.default_factory is obj.default_factory
+
+
+class DefaultDictWithSlots(defaultdict):
+    __slots__ = ("tag",)
+    tag: str
+
+
+def test_defaultdict_subclass_with_slots_keeps_its_factory():
+    obj = DefaultDictWithSlots(list)
+    obj.tag = "t"
+    obj["a"].append(1)
+    loaded_obj = loads(dumps(obj), trusted=[DefaultDictWithSlots])
+    assert loaded_obj.default_factory is list
+    assert loaded_obj == obj
+    if sys.version_info >= (3, 11):
+        # slot values are only saved from Python 3.11, as by pickle
+        assert loaded_obj.tag == "t"
+
+
+@pytest.mark.parametrize("content", [5, [1], None, {"a": 1}])
+def test_json_node_content_must_be_a_str(content):
+    schema = _schema_of(dumps({"key": 1}))
+    schema["dictitems"][0][0]["content"] = content
+    data = _file_of(schema)
+    msg = "Expected a str as the content of a JSON node"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+@pytest.mark.parametrize(
+    "obj, msg",
+    [
+        (..., "cannot be found as builtins.ellipsis"),
+        (NotImplemented, "cannot be found as builtins.NotImplementedType"),
+        (array.array("d", [1.0]), "cannot be created without it"),
+        (re.compile("a+"), "cannot be created without it"),
+    ],
+    ids=["Ellipsis", "NotImplemented", "array", "Pattern"],
+)
+def test_objects_which_cannot_be_loaded_are_refused(obj, msg):
+    # These used to be saved, and then failed to load.
+    with pytest.raises(UnsupportedTypeException, match=msg):
+        dumps(obj)
+
+
+class BytesSubclass(bytes):
+    pass
+
+
+class BytearraySubclass(bytearray):
+    pass
+
+
+@pytest.mark.parametrize(
+    "obj", [BytesSubclass(b"ab"), BytearraySubclass(b"ab")], ids=["bytes", "bytearray"]
+)
+def test_bytes_subclass_keeps_its_type_and_attributes(obj):
+    obj.x = 1
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"x": 1}
+
+
+class DefaultDictWithState(defaultdict):
+    tag: str
+
+    def __getstate__(self):
+        return {"tag": self.tag}
+
+    def __setstate__(self, state):
+        self.tag = state["tag"]
+
+
+class DefaultDictWithTupleState(defaultdict):
+    a: int
+    b: int
+
+    def __getstate__(self):
+        return (self.a, self.b)
+
+    def __setstate__(self, state):
+        self.a, self.b = state
+
+
+class DefaultDictWithSetState(defaultdict):
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+def _defaultdicts_with_their_own_state():
+    with_state = DefaultDictWithState(list)
+    with_state.tag = "t"
+    with_tuple_state = DefaultDictWithTupleState(list)
+    with_tuple_state.a, with_tuple_state.b = 1, 2
+    with_set_state = DefaultDictWithSetState(list)
+    setattr(with_set_state, "x", 1)
+    for obj in (with_state, with_tuple_state, with_set_state):
+        obj["a"].append(1)
+    return [with_state, with_tuple_state, with_set_state]
+
+
+@pytest.mark.parametrize(
+    "obj", _defaultdicts_with_their_own_state(), ids=lambda obj: type(obj).__name__
+)
+def test_defaultdict_subclass_with_its_own_state(obj):
+    # Its ``__setstate__`` gets the state its ``__getstate__`` gave, and the
+    # default factory is passed to its constructor, as pickle does.
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.default_factory is list
+    assert loaded_obj.__dict__ == obj.__dict__
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        np.bytes_(b"ab"),
+        {"key": np.array([b"k"])[0]},
+        {np.bytes_(b"k"): 1},
+    ],
+    ids=["scalar", "dict value", "dict key"],
+)
+def test_numpy_bytes_scalar(obj):
+    # ``np.bytes_`` derives from ``bytes``; it is saved as a NumPy scalar
+    data = dumps(obj)
+    assert get_untrusted_types(data=data) == []
+    loaded_obj = loads(data)
+    assert loaded_obj == obj
+    if isinstance(obj, dict):
+        assert [type(key) for key in loaded_obj] == [type(key) for key in obj]
+        loaded_obj = list(loaded_obj.values())[0]
+        obj = list(obj.values())[0]
+    assert type(loaded_obj) is type(obj)
+
+
+class DefaultDictWithStateAndArgs(defaultdict):
+    def __init__(self, name, size):
+        super().__init__(list)
+        self.name, self.size = name, size
+
+    def __getstate__(self):
+        return {"name": self.name, "size": self.size}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+def test_defaultdict_subclass_with_its_own_state_and_constructor_is_refused():
+    # Its state goes to its own ``__setstate__``, so the default factory can
+    # only be given to its constructor, which does not take it; pickle fails
+    # when loading such an object.
+    obj = DefaultDictWithStateAndArgs("n", 3)
+    with pytest.raises(UnsupportedTypeException, match="constructor does not accept"):
+        dumps(obj)
+
+
+class DefaultDictSized(defaultdict):
+    def __init__(self, size):
+        super().__init__(list)
+        self.size = size
+
+    def __reduce__(self):
+        return type(self), (self.size,), None, None, iter(self.items())
+
+
+class DefaultDictSizedEx(DefaultDictSized):
+    def __reduce_ex__(self, protocol):
+        return self.__reduce__()
+
+
+@pytest.mark.parametrize("cls", [DefaultDictSized, DefaultDictSizedEx])
+def test_defaultdict_subclass_with_its_own_reduce(cls):
+    # Its own reduce value is used, as for any other object.
+    obj = cls(3)
+    obj["a"].append(1)
+    loaded_obj = loads(dumps(obj), trusted=[cls])
+    assert type(loaded_obj) is cls
+    assert loaded_obj == obj
+    assert loaded_obj.size == 3
+    assert loaded_obj.default_factory is list

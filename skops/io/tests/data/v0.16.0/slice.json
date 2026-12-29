@@ -1,0 +1,13 @@
+{
+ "__class__": "slice",
+ "__id__": 140487185656960,
+ "__loader__": "SliceNode",
+ "__module__": "builtins",
+ "_skops_version": "0.16.0",
+ "content": {
+  "start": 1,
+  "step": 2,
+  "stop": null
+ },
+ "protocol": 2
+}

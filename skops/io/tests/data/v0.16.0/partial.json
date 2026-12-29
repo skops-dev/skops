@@ -1,0 +1,83 @@
+{
+ "__class__": "partial",
+ "__id__": 140490379300960,
+ "__loader__": "PartialNode",
+ "__module__": "functools",
+ "_skops_version": "0.16.0",
+ "content": {
+  "args": {
+   "__class__": "tuple",
+   "__id__": 94798202717040,
+   "__loader__": "TupleNode",
+   "__module__": "builtins",
+   "content": []
+  },
+  "func": {
+   "__class__": "int",
+   "__id__": 94798202449632,
+   "__loader__": "TypeNode",
+   "__module__": "builtins"
+  },
+  "kwds": {
+   "__class__": "dict",
+   "__id__": 140488042428864,
+   "__loader__": "DictNode",
+   "__module__": "builtins",
+   "content": {
+    "base": {
+     "__class__": "str",
+     "__id__": 94798202640688,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "2",
+     "is_json": true
+    }
+   },
+   "key_types": {
+    "__class__": "list",
+    "__id__": 140490378588864,
+    "__loader__": "ListNode",
+    "__module__": "builtins",
+    "content": [
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     }
+    ]
+   }
+  },
+  "namespace": {
+   "__class__": "dict",
+   "__id__": 140488040953920,
+   "__loader__": "DictNode",
+   "__module__": "builtins",
+   "content": {
+    "name": {
+     "__class__": "str",
+     "__id__": 140490379349136,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "\"binary\"",
+     "is_json": true
+    }
+   },
+   "key_types": {
+    "__class__": "list",
+    "__id__": 140487185767936,
+    "__loader__": "ListNode",
+    "__module__": "builtins",
+    "content": [
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     }
+    ]
+   }
+  }
+ },
+ "protocol": 2
+}
