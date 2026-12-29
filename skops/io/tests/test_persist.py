@@ -2585,7 +2585,9 @@ def test_containers_trusted_by_default_in_the_forms_they_are_saved():
         ({1}, {"args": [JSON_ONE]}, "builtins.set"),
         (slice(1, 2), {"args": [JSON_ONE] * 4}, "builtins.slice"),
         (OrderedDict(a=1), {"args": [JSON_ONE]}, "collections.OrderedDict"),
-        (defaultdict(list), {"args": [JSON_ONE] * 2}, "collections.defaultdict"),
+        # the form it used to be saved in, a call of the class with the
+        # default factory, which would come before the dict exists
+        (defaultdict(list), {"call": "type"}, "collections.defaultdict"),
     ],
 )
 def test_containers_trusted_by_default_only_in_the_forms_they_are_saved(
@@ -3089,6 +3091,51 @@ def test_defaultdict_subclass_with_a_factory_which_is_not_callable():
     schema["args"] = [JSON_ONE]
     with pytest.raises(TypeError, match="callable"):
         loads(_file_of(schema), trusted=[DefaultDictNoArgs2])
+
+
+class _DictOwner:
+    def __init__(self):
+        self.d = defaultdict(self.make)
+
+    def make(self):
+        return len(self.d)
+
+
+class DefaultDictWithItsOwnMethod(defaultdict):
+    def __init__(self):
+        super().__init__(self.make)
+
+    def make(self):
+        return len(self)
+
+
+def _defaultdicts_whose_factory_refers_back():
+    owned = _DictOwner().d
+    owned["a"]
+    with_partial = defaultdict()
+    with_partial.default_factory = partial(len, with_partial)
+    with_partial["a"]
+    own_method = DefaultDictWithItsOwnMethod()
+    own_method["a"]
+    return [owned, with_partial, own_method]
+
+
+@pytest.mark.parametrize(
+    "obj",
+    _defaultdicts_whose_factory_refers_back(),
+    ids=["owner-method", "partial", "own-method"],
+)
+def test_defaultdict_whose_factory_refers_back_to_it(obj):
+    # The defaultdict is created before its default factory, which can then
+    # refer back to it, as with pickle.
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    # the factory refers to the loaded dict, not to a copy, so each missing
+    # key sees the one added before it
+    assert loaded_obj["b"] == 1
+    assert loaded_obj["c"] == 2
 
 
 class DefaultDictHidingItsFactory(defaultdict):

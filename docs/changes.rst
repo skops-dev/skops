@@ -103,9 +103,10 @@ v0.17
     ``RecursionError``; this affected for instance the discrete distributions
     of ``scipy.stats`` and fitted :class:`sklearn.cluster.Birch` models, which
     is no longer listed as unsupported. Such a reference through the
-    constructor arguments of an object, e.g. in a tuple or in the default
-    factory of a ``defaultdict``, raises an ``UnsupportedTypeException`` when
-    saving; one through the items of a
+    constructor arguments of an object, e.g. in a tuple, raises an
+    ``UnsupportedTypeException`` when saving; one through the default factory
+    of a ``defaultdict`` (unless its class has a ``__reduce__`` of its own) or
+    the items of a
     ``collections.deque`` is supported (:pr:`602`).
 
   - Container subclasses: subclasses of ``dict``, ``list`` and ``set`` are now

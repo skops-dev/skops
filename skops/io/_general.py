@@ -175,7 +175,7 @@ class _Reduced:
 
     The object is ``cls(*args, **kwargs)`` if ``call`` is ``"type"``, and
     ``cls.__new__(cls, *args, **kwargs)`` if it is ``"new"``, where ``cls`` is
-    the type of the object. A ``defaultdict`` subclass uses ``"defaultdict"``:
+    the type of the object. A ``defaultdict`` (subclass) uses ``"defaultdict"``:
     ``cls.__new__(cls)``, initialized with ``defaultdict.__init__(obj, *args)``,
     where ``args`` is its default factory, if it has one. ``listitems`` are
     then added to it, ``dictitems`` set on it, and ``state`` given to it, in
@@ -202,13 +202,14 @@ _DICT_REDUCE_BASES = (OrderedDict, Counter, defaultdict)
 
 
 def _has_inherited_dict_reduce(obj: Any) -> bool:
-    """Whether ``obj`` is a subclass instance reduced by one of
-    ``_DICT_REDUCE_BASES``, and not an exact ``OrderedDict`` or ``defaultdict``,
-    which are saved as their class reduces them, the form they are trusted in
-    by default.
+    """Whether ``obj`` is reduced by ``__reduce__`` of one of
+    ``_DICT_REDUCE_BASES``, its own or inherited, and is not an exact
+    ``OrderedDict``, which is saved as its class reduces it, the form it
+    is trusted in by default. An exact ``defaultdict`` is saved like its
+    subclasses, so that its default factory can refer back to it.
     """
     cls = type(obj)
-    if cls in (OrderedDict, defaultdict) or not isinstance(obj, _DICT_REDUCE_BASES):
+    if cls is OrderedDict or not isinstance(obj, _DICT_REDUCE_BASES):
         return False
     if cls.__reduce_ex__ is not object.__reduce_ex__:
         return False
@@ -252,6 +253,8 @@ def _reduce_override(obj: Any) -> _Reduced | None:
         # the attributes of a subclass. Like any other dict (subclass), it is
         # created with ``__new__`` and filled in place instead, and given its
         # attributes; a ``defaultdict`` also gets its default factory back.
+        # An exact ``defaultdict`` is saved the same way, so that its default
+        # factory, given to it once it exists, can refer back to it.
         state = _default_state(obj)
         dictitems = list(obj.items())
         if isinstance(obj, defaultdict):
@@ -464,7 +467,9 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 
     res["call"] = reduced.call
     # Constructor arguments are needed before the object exists, so they
-    # cannot refer back to it, see ``Node.construct``.
+    # cannot refer back to it, see ``Node.construct``; the default factory of
+    # a ``defaultdict`` is given to it after it exists, see
+    # ``ObjectNode._construct``.
     __id__ = id(obj)
     if reduced.args:
         res["args"] = [get_state(arg, save_context) for arg in reduced.args]
@@ -472,7 +477,7 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         res["kwargs"] = {
             key: get_state(value, save_context) for key, value in reduced.kwargs.items()
         }
-    if save_context.in_progress.get(__id__):
+    if save_context.in_progress.get(__id__) and reduced.call != "defaultdict":
         raise UnsupportedTypeException(
             f"Objects of type {type(obj).__name__} which contain a reference to"
             " themselves in their constructor arguments are not supported yet."
@@ -515,7 +520,7 @@ OBJECT_TRUSTED_FORMS: dict[str, _Form] = {
     "builtins.slice": _Form(call="type", max_args=3),
     # an ``OrderedDict`` with attributes is given them as its state
     "collections.OrderedDict": _Form(call="type", dictitems=True, state=True),
-    "collections.defaultdict": _Form(call="type", max_args=1, dictitems=True),
+    "collections.defaultdict": _Form(call="defaultdict", max_args=1, dictitems=True),
 }
 # The types ``ObjectNode`` trusts by default only when the file creates them
 # with ``__new__`` and no arguments, and then gives them their state; this is
@@ -681,11 +686,7 @@ class ObjectNode(Node):
     def _construct(self):
         cls = gettype(self.module_name, self.class_name)
         _check_reduce_class(cls, self.format())
-        args = [arg.construct() for arg in self.args]
-        kwargs = {key: value.construct() for key, value in self.kwargs.items()}
-        if self.call == "type":
-            instance = cls(*args, **kwargs)
-        elif self.call == "defaultdict":
+        if self.call == "defaultdict":
             if not (isinstance(cls, type) and issubclass(cls, defaultdict)):
                 raise ValueError(
                     f"Expected a defaultdict for the call 'defaultdict', got"
@@ -693,12 +694,20 @@ class ObjectNode(Node):
                     " malicious file."
                 )
             instance = cls.__new__(cls)  # pyrefly: ignore[bad-argument-count, bad-specialization]
-            defaultdict.__init__(instance, *args)
+            # Make the instance available to its default factory, items and
+            # state, which can refer back to it, see ``Node.construct``.
+            self._constructed = instance
+            defaultdict.__init__(instance, *[arg.construct() for arg in self.args])
         else:
-            instance = cls.__new__(cls, *args, **kwargs)
-        # Make the instance available to items and state which refer back to
-        # it, see ``Node.construct``.
-        self._constructed = instance
+            args = [arg.construct() for arg in self.args]
+            kwargs = {key: value.construct() for key, value in self.kwargs.items()}
+            if self.call == "type":
+                instance = cls(*args, **kwargs)
+            else:
+                instance = cls.__new__(cls, *args, **kwargs)
+            # Make the instance available to items and state which refer back
+            # to it, see ``Node.construct``.
+            self._constructed = instance
 
         if self.listitems:
             items = [item.construct() for item in self.listitems]
