@@ -83,7 +83,11 @@ v0.17
   earlier versions of skops with pandas 3 that hold the pandas types above
   saved them through their state, and are refused as possibly malicious; those
   versions could not load most of them back either, so save the original
-  objects again.
+  objects again. A bare ``DatetimeTZDtype``, which earlier versions saved
+  through its state, is now refused when saving; so is an estimator fitted on
+  a time zone aware column that keeps its input dtypes, as the
+  ``category_encoders`` encoders do: convert such columns to naive UTC
+  values before fitting.
   :pr:`552` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to

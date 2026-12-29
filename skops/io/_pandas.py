@@ -78,7 +78,7 @@ from typing import Any, cast
 
 import numpy as np
 
-from ._audit import Node, _check_node_type, get_tree
+from ._audit import Node, _check_node_type, defer_tree_check, get_tree
 from ._general import (
     ConstructorFromReduceNode,
     DictNode,
@@ -345,18 +345,26 @@ def _array_values(values: Any) -> Any:
     )
 
 
+# the units of datetime and timedelta values pandas keeps as they are
+_UNITS = {(unit, 1) for unit in ("s", "ms", "us", "ns")}
+
+
 def _check_item_size(values: Any) -> None:
     # Numpy dtypes skops never writes for pandas values, which pandas turns
-    # into far more memory than the file holds: items of no bytes, e.g. "<U0",
-    # any number of which fit in a few hundred bytes; fixed width strings,
-    # which become a Python object per item, strings being saved as lists;
-    # void items; and dates and durations in another byte order, which pandas
-    # converts.
+    # into far more memory than the file holds, or refuses with an error of
+    # its own: items of no bytes, e.g. "<U0", any number of which fit in a few
+    # hundred bytes; fixed width strings, which become a Python object per
+    # item, strings being saved as lists; void items; and dates and durations
+    # in another byte order or unit, which pandas converts or cannot hold,
+    # e.g. "M8[10ns]".
     dtype = values.dtype
     if isinstance(dtype, np.dtype) and (
         dtype.kind in "VU"
         or (dtype.itemsize == 0 and len(values))
-        or (dtype.kind in "Mm" and not dtype.isnative)
+        or (
+            dtype.kind in "Mm"
+            and (not dtype.isnative or np.datetime_data(dtype) not in _UNITS)
+        )
     ):
         raise ValueError(
             f"Arrays of dtype {dtype} cannot be loaded as pandas values. This is"
@@ -432,8 +440,14 @@ def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 
 
 _TZ_UNSUPPORTED = (
-    "Time zone aware datetimes are not supported yet; save them as naive UTC"
-    " values, e.g. with tz_convert(None), and keep the zone's name separately."
+    "Time zone aware datetimes are not supported yet; convert them to naive UTC"
+    " values before saving, or before fitting an estimator that keeps the"
+    " dtypes of its input, e.g. with series.dt.tz_convert(None) for a column or"
+    " index.tz_convert(None) for an index, and keep the zone's name separately."
+)
+_MULTIINDEX_UNSUPPORTED = (
+    "A MultiIndex is not supported yet; turn its levels into columns before"
+    " saving, e.g. with reset_index()."
 )
 
 
@@ -444,6 +458,8 @@ def unsupported_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]
 
     if isinstance(obj, pd.DatetimeTZDtype):
         raise UnsupportedTypeException(_TZ_UNSUPPORTED)
+    if isinstance(obj, pd.MultiIndex):
+        raise UnsupportedTypeException(_MULTIINDEX_UNSUPPORTED)
     cls = type(obj)
     raise UnsupportedTypeException(
         f"Objects of type {get_module(cls)}.{cls.__name__} are not supported yet."
@@ -606,6 +622,8 @@ _OWNED_ARRAYS = object()
 _PREPARED_DATA = object()
 # and under which it counts the ``attrs`` being saved, see _ATTRS_MESSAGE
 _IN_ATTRS = object()
+# the ``attrs`` nodes read so far, checked together once the tree is read
+_ATTRS_NODES = object()
 
 # The loaders of the objects with ``attrs``, which may not hold such objects:
 # pandas deep copies ``attrs`` on most operations, and a Series or DataFrame
@@ -620,22 +638,25 @@ _ATTRS_MESSAGE = (
 # The entries holding the data of a pandas object, each node of which, or of
 # the list it holds, belongs to that object alone: a file naming one array for
 # many objects through its ``__id__`` costs nothing, while pandas may copy it
-# for each, e.g. to convert strings, codes or byte orders, or to consolidate
-# the columns of a DataFrame. Whatever the node claims to be, since a JSON node
-# declared as a ``str`` may hold a list. The writer writes them so, see
-# _own_arrays. Other entries, e.g. an index or the dtype, may be shared: they
-# are built once, and pandas does not change them.
-_OWNED_ENTRIES = ("values", "codes", "mask", "data")
+# for each, e.g. to convert strings or codes, or to consolidate the columns of
+# a DataFrame, and copies the ``attrs`` dict into each object. Whatever the
+# node claims to be, since a JSON node declared as a ``str`` may hold a list.
+# The writer writes them so, see _own_arrays, and writes a new ``attrs`` dict
+# for each object. Other entries, e.g. an index or the dtype, may be shared:
+# they are built once, and pandas does not change them.
+_OWNED_ENTRIES = ("values", "codes", "mask", "data", "attrs")
 
 # the end of the messages of the loaders' errors
 _CORRUPTED = "This is probably due to a corrupted or a malicious file."
 
 
-def _check_attrs(attrs: Node) -> None:
-    # See _WITH_ATTRS. Every node is visited once, so that this costs what
-    # the file holds, whatever the objects it shares.
+def _check_attrs(attrs: list[Node]) -> None:
+    # See _WITH_ATTRS. Run once the tree is read, when every node is complete,
+    # for all the ``attrs`` of the file together, so that every node is
+    # visited once, and this costs what the file holds, whatever the objects
+    # it shares.
     seen: set[int] = set()
-    stack: list[Any] = [attrs]
+    stack: list[Any] = list(attrs)
     while stack:
         node = stack.pop()
         if isinstance(node, list):
@@ -712,7 +733,11 @@ class _PandasNode(Node):
         }
         self.children = dict(self.content)
         if "attrs" in self.content:
-            _check_attrs(self.content["attrs"])
+            memo = cast(Any, load_context.memo)
+            if _ATTRS_NODES not in memo:
+                memo[_ATTRS_NODES] = attrs = []
+                defer_tree_check(load_context, lambda: _check_attrs(attrs))
+            memo[_ATTRS_NODES].append(self.content["attrs"])
         for key, item_types in self._list_item_types().items():
             for node in cast(ListNode, self.content[key]).content:
                 _check_node_type(type(node), item_types)
@@ -743,9 +768,9 @@ class _PandasNode(Node):
             for node in nodes:
                 if id(node) in owned:
                     raise ValueError(
-                        f"An array of {self.module_name}.{self.class_name} is"
-                        " also an array of another object. This is probably due"
-                        " to a corrupted or a malicious file."
+                        f"The {key} of {self.module_name}.{self.class_name} are"
+                        " also those of another object. This is probably due to"
+                        " a corrupted or a malicious file."
                     )
                 owned.add(id(node))
 
@@ -932,10 +957,6 @@ class PandasDataFrameNode(_PandasNode):
         return _with_frame_content(frame, content)
 
 
-# the units of datetime and timedelta values pandas keeps as they are
-_UNITS = {(unit, 1) for unit in ("s", "ms", "us", "ns")}
-
-
 class PandasNumpyBackedArrayNode(_PandasNode):
     _module = "pandas.arrays"
     _classes = ("DatetimeArray", "TimedeltaArray")
@@ -956,15 +977,7 @@ class PandasNumpyBackedArrayNode(_PandasNode):
                 f"The values of a {self.class_name} must have a {np.dtype(kind)}"
                 " dtype. This is probably due to a corrupted or a malicious file."
             )
-        unit = np.datetime_data(values.dtype)
-        if unit not in _UNITS or not values.dtype.isnative:
-            # pandas converts other units and byte orders, a copy per array,
-            # or refuses them, and skops writes none of them
-            raise ValueError(
-                f"The values of a {self.class_name} have an unsupported unit,"
-                f" {values.dtype}. This is probably due to a corrupted or a"
-                " malicious file."
-            )
+        # their unit and byte order are checked by _array_values
         return pd.array(values, copy=False)
 
 
@@ -1108,7 +1121,7 @@ class PandasExtensionArrayNode(_PandasNode):
         # environment, and some pandas versions have private subclasses of
         # the public ones, e.g. for the strings with ``NaN`` as missing value.
         # Versions without the string dtype of the file keep the strings in an
-        # object array, see PandasExtensionDtypeNode.
+        # object array, see _string_dtype.
         built = _nearest_public_name(type(obj))
         string_arrays = ["pandas.arrays." + name for name in _STRING_ARRAYS]
         if built in string_arrays or (
@@ -1200,8 +1213,7 @@ class PandasCategoricalDtypeNode(_PandasNode):
         return pd.CategoricalDtype(categories, ordered=ordered)
 
 
-# The node types the values, the index and the dtype of a pandas object may be
-# stored as.
+# The node types the values of a pandas object may be stored as.
 _ARRAY_NODES = (
     NdArrayNode,
     # a list of strings, see _Strings

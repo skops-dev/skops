@@ -140,9 +140,6 @@ def _assert_pandas_equal(val1, val2, path=""):
             val1, val2, check_freq=False, obj=path or "Series"
         )
         _assert_pandas_equal(val1.index, val2.index, path=f"{path}.index")
-    elif isinstance(val1, pd.MultiIndex):
-        assert val1.sortorder == val2.sortorder, f"Path: {path}.sortorder"
-        pd.testing.assert_index_equal(val1, val2, exact=True, obj=path or "Index")
     elif isinstance(val1, pd.Index):
         if isinstance(val1, (pd.DatetimeIndex, pd.TimedeltaIndex)):
             # assert_index_equal checks the freq from pandas 3.1 on

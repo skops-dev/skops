@@ -1089,6 +1089,8 @@ def cross_version_objects():
         ),
         "hourly_index": pd.date_range("2024-01-01", periods=3, freq=pd.offsets.Hour()),
         "timedelta_index": pd.timedelta_range("1D", periods=2),
+        "datetime_array": pd.array(pd.to_datetime(["2024-01-01", None])),
+        "timedelta_array": pd.array(pd.to_timedelta([1, None], unit="s")),
         "categorical_index": pd.CategoricalIndex(
             ["a", "b", "a"], categories=["b", "a"], ordered=True
         ),
@@ -1186,6 +1188,10 @@ def assert_same_data(expected, actual):
     elif isinstance(expected, pd.Index):
         assert expected.name == actual.name
         np.testing.assert_array_equal(_as_objects(expected), _as_objects(actual))
+    elif isinstance(expected, pd.api.extensions.ExtensionArray):
+        # the unit of datetimes and durations follows the writing version
+        assert type(expected) is type(actual)
+        assert list(map(str, expected)) == list(map(str, actual))
     elif isinstance(expected, pd.CategoricalDtype):
         # the categories keep the string dtype of the version that wrote them
         assert expected.ordered == actual.ordered
@@ -1232,6 +1238,29 @@ def assert_same_strings(key, actual):
 @pytest.mark.parametrize(
     "path", sorted(FIXTURE_DIR.glob("pandas-*.skops")), ids=lambda path: path.stem
 )
+def test_fixture_files_hold_every_pandas_node(path):
+    # what makes them a check of every loader across pandas versions
+    from skops.io._pandas import NODE_TYPE_MAPPING
+
+    schema = json.loads(ZipFile(path).read("schema.json"))
+    loaders = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            loaders.add(node.get("__loader__"))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(schema)
+    assert {name for name, _ in NODE_TYPE_MAPPING} <= loaders
+
+
+@pytest.mark.parametrize(
+    "path", sorted(FIXTURE_DIR.glob("pandas-*.skops")), ids=lambda path: path.stem
+)
 def test_load_file_of_other_pandas_version(path):
     # the names in the file are the public ones, which every version resolves
     assert set(get_untrusted_types(file=path)) <= set(TRUSTED)
@@ -1266,7 +1295,7 @@ def test_columns_referring_to_one_array_are_refused(values):
         data = schema["content"]["data"]["content"]
         data[1] = data[2] = _reference(data[0])
 
-    with pytest.raises(ValueError, match="also an array of another object"):
+    with pytest.raises(ValueError, match="also those of another object"):
         _loads(_with_edited_schema(dumped, edit))
 
 
@@ -1618,16 +1647,38 @@ def test_range_categories_are_refused():
         _loads(_with_edited_schema(dumped, edit))
 
 
-@pytest.mark.parametrize("dtype", ["M8[D]", "M8[h]", "M8[Y]", "M8[2ns]", ">M8[ns]"])
-def test_datetime_values_of_other_units_are_refused(dtype):
-    # pandas converts them, a copy per array, or refuses them
-    dumped = dumps(pd.array(pd.to_datetime(["2024-01-01"])))
+@pytest.mark.parametrize(
+    "dtype",
+    ["M8[D]", "M8[h]", "M8[Y]", "M8[2ns]", "M8[10ns]", ">M8[ns]", "m8[10ns]"],
+)
+@pytest.mark.parametrize(
+    "make, path",
+    [
+        (lambda kind: pd.array(np.array([1], dtype=f"{kind}8[ns]")), ["values"]),
+        (lambda kind: pd.Index(np.array([1], dtype=f"{kind}8[ns]")), ["values"]),
+        (
+            lambda kind: pd.Series(np.array([1], dtype=f"{kind}8[ns]")),
+            ["values"],
+        ),
+        (
+            lambda kind: pd.DataFrame({"a": np.array([1], dtype=f"{kind}8[ns]")}),
+            ["data", 0],
+        ),
+    ],
+    ids=["array", "Index", "Series", "DataFrame"],
+)
+def test_datetime_values_of_other_units_are_refused(dtype, make, path):
+    # pandas converts them, a copy per array, or cannot hold them, e.g. a
+    # bare assertion error for "M8[10ns]" before pandas 3.1
+    dumped = dumps(make(dtype.lstrip("<>")[0]))
 
     def edit(schema, files):
-        node = schema["content"]["values"]
-        files[node["file"]] = _npy(np.array(["2024-01-01"], dtype=dtype))
+        node = schema
+        for key in path:
+            node = node["content"][key]
+        files[node["file"]] = _npy(np.array([1], dtype=dtype))
 
-    with pytest.raises(ValueError, match="unsupported unit|cannot be loaded as"):
+    with pytest.raises(ValueError, match="cannot be loaded as pandas values"):
         _loads(_with_edited_files(dumped, edit))
 
 
@@ -1740,7 +1791,7 @@ def test_shared_values_of_string_arrays_are_refused_in_a_frame():
             column["content"]["values"]
         )
 
-    with pytest.raises(ValueError, match="also an array of another object"):
+    with pytest.raises(ValueError, match="also those of another object"):
         _loads(_with_edited_schema(dumped, edit))
 
 
@@ -1782,7 +1833,7 @@ def test_arrays_of_pandas_objects_are_their_own(make, key):
         first, second = schema["content"]
         second["content"][key] = first["content"][key]
 
-    with pytest.raises(ValueError, match="also an array of another object"):
+    with pytest.raises(ValueError, match="also those of another object"):
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
@@ -1877,7 +1928,7 @@ def test_ownership_does_not_depend_on_the_declared_class():
         first["content"]["values"]["__class__"] = "str"
         second["content"]["values"] = first["content"]["values"]
 
-    with pytest.raises(ValueError, match="also an array of another object"):
+    with pytest.raises(ValueError, match="also those of another object"):
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
@@ -2004,15 +2055,26 @@ def test_attrs_cannot_hold_series_or_frames(inner):
         dumps(outer)
 
 
-def test_attrs_referring_to_series_are_refused():
-    # a Series saved first, then named in the attrs of another by its id
+@pytest.mark.parametrize("in_list", [False, True], ids=["dict", "list"])
+def test_attrs_referring_to_series_are_refused(in_list):
+    # a Series saved first, then named in the attrs of another by its id,
+    # directly or inside a list
     inner = pd.Series([1.0])
     dumped = dumps([inner, pd.Series([2.0])])
 
     def edit(schema):
         first, second = schema["content"]
         attrs = second["content"]["attrs"]
-        attrs["content"] = {"a": _reference(first), "b": _reference(first)}
+        ref = _reference(first)
+        if in_list:
+            ref = {
+                "__class__": "list",
+                "__module__": "builtins",
+                "__loader__": "ListNode",
+                "content": [ref],
+                "__id__": -4,
+            }
+        attrs["content"] = {"a": ref, "b": _reference(first)}
         attrs["key_types"] = {
             "__class__": "list",
             "__module__": "builtins",
@@ -2054,7 +2116,7 @@ def test_index_of_fixed_width_bytes_is_refused():
     ids=["MultiIndex", "Series", "DataFrame-columns", "groupby"],
 )
 def test_multiindex_is_not_supported(obj):
-    with pytest.raises(UnsupportedTypeException, match="MultiIndex are not supported"):
+    with pytest.raises(UnsupportedTypeException, match="reset_index"):
         dumps(obj)
 
 
@@ -2082,3 +2144,82 @@ def test_multiindex_is_not_supported(obj):
 def test_time_zone_aware_datetimes_are_not_supported(obj):
     with pytest.raises(UnsupportedTypeException, match="Time zone aware datetimes"):
         dumps(obj)
+
+
+def test_time_zone_advice_works_for_columns():
+    # the conversion the message gives for a column makes it savable
+    series = pd.Series(pd.date_range("2024-01-01", periods=2, tz="Europe/Berlin"))
+    with pytest.raises(UnsupportedTypeException, match=r"series\.dt\.tz_convert"):
+        dumps(series)
+    naive = series.dt.tz_convert(None)
+    pd.testing.assert_series_equal(_loads(dumps(naive)), naive)
+
+
+@pytest.mark.parametrize(
+    "key", [pd.Timestamp("2024-01-01"), pd.Timedelta(1), pd.NaT, pd.NA]
+)
+def test_pandas_scalars_as_dict_keys_are_refused(key):
+    # as by json, which cannot write them, not as a pandas class saved itself
+    with pytest.raises(TypeError, match="keys must be str, int, float, bool or None"):
+        dumps({key: 1})
+
+
+def test_attrs_dict_named_by_many_objects_is_refused():
+    # pandas copies the attrs dict into each object, so one dict named by many
+    # Series would take objects times entries of memory
+    dumped = dumps([pd.Series([1.0]), pd.Series([2.0])])
+
+    def edit(schema):
+        first, second = schema["content"]
+        second["content"]["attrs"] = _reference(first["content"]["attrs"])
+
+    with pytest.raises(ValueError, match="attrs of pandas.Series are also those"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+
+
+def test_attrs_are_checked_once_for_the_whole_file(monkeypatch):
+    # every attrs node of the file in one walk, so that attrs sharing a
+    # subtree do not cost objects times its size
+    from skops.io import _pandas
+
+    calls = []
+    check = _pandas._check_attrs
+
+    def spy(attrs):
+        calls.append(len(attrs))
+        check(attrs)
+
+    monkeypatch.setattr(_pandas, "_check_attrs", spy)
+    shared = list(range(10))
+    objects = []
+    for i in range(5):
+        series = pd.Series([float(i)])
+        series.attrs = {"shared": shared}
+        objects.append(series)
+    dumped = dumps(objects)
+    get_untrusted_types(data=dumped)
+    assert calls == [5]
+    loaded = loads(dumped, trusted=TRUSTED)
+    assert calls == [5, 5]
+    assert [s.attrs["shared"] for s in loaded] == [shared] * 5
+
+
+def test_attrs_referring_to_an_enclosing_object_are_refused():
+    # the attrs of a Series naming the dict that holds the Series, which is
+    # still being read when the Series is: checked once the tree is read
+    dumped = dumps({"s": pd.Series([1.0])})
+
+    def edit(schema):
+        series = schema["content"]["s"]
+        series["content"]["attrs"]["content"] = {"y": _reference(schema)}
+        series["content"]["attrs"]["key_types"]["content"] = [
+            {
+                "__class__": "str",
+                "__module__": "builtins",
+                "__loader__": "TypeNode",
+                "__id__": -2,
+            }
+        ]
+
+    with pytest.raises(ValueError, match="cannot hold a Series"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))

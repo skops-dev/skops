@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 from contextlib import contextmanager
-from typing import Any, Generator, Type, Union
+from typing import Any, Callable, Generator, Type, Union, cast
 
 from ._protocol import PROTOCOL
 from ._utils import (
@@ -357,6 +357,22 @@ def _check_node_type(
     )
 
 
+# The key under which ``get_tree`` keeps, in the memo of the load context,
+# the checks of the whole tree, see ``defer_tree_check``: an object no file can
+# name as an ``__id__``.
+_TREE_CHECKS = object()
+
+
+def defer_tree_check(load_context: LoadContext, check: Callable[[], None]) -> None:
+    """Run ``check`` once the whole tree is read, before it is returned.
+
+    For checks of a node's descendants that need every node complete, which
+    they are not while the file is read: a node may refer to an ancestor still
+    being read, through its ``__id__``.
+    """
+    cast(Any, load_context.memo)[_TREE_CHECKS].append(check)
+
+
 def get_tree(
     state: dict[str, Any],
     load_context: LoadContext,
@@ -402,6 +418,26 @@ def get_tree(
     loaded_tree : Node
         The tree containing all its (non-instantiated) child nodes.
     """
+    memo = cast(Any, load_context.memo)
+    if _TREE_CHECKS in memo:
+        return _get_tree(state, load_context, trusted, allowed_types)
+    # the root of the tree
+    memo[_TREE_CHECKS] = checks = []
+    try:
+        tree = _get_tree(state, load_context, trusted, allowed_types)
+        for check in checks:
+            check()
+    finally:
+        del memo[_TREE_CHECKS]
+    return tree
+
+
+def _get_tree(
+    state: dict[str, Any],
+    load_context: LoadContext,
+    trusted: TrustedTypes | None,
+    allowed_types: tuple[type[Node], ...] | None,
+) -> Node:
     saved_id = state.get("__id__")
     if saved_id in load_context.memo:
         # This means the node is already loaded, so we return it. Note that the
@@ -458,14 +494,17 @@ def get_tree(
     type_name = f"{state.get('__module__')}.{state.get('__class__')}"
     if not is_allowed_loader(type_name, loader):
         allowed = " or ".join(sorted(RESERVED_TYPE_LOADERS[type_name]))
-        reason = (
-            f"can only be loaded by {allowed}, not by {loader}"
-            if allowed
-            else f"is not supported by this version, and not loaded by {loader}"
-        )
+        if not allowed:
+            raise ValueError(
+                f"{type_name} is not supported by this version of skops, and not"
+                f" loaded by {loader}. This is probably due to a corrupted or a"
+                " malicious file, or to a file written by skops before 0.17 with"
+                " pandas 3, which this version cannot load."
+            )
         raise ValueError(
-            f"{type_name} {reason}. This is probably due to a"
-            " corrupted or a malicious file, or to a file written by skops before"
+            f"{type_name} can only be loaded by {allowed}, not by {loader}. This is"
+            " probably due to a corrupted or a malicious file, or to a file written"
+            " by skops before"
             " 0.17 with pandas 3, which saved pandas objects this way and could"
             " not load most of them back. Save the original objects again with"
             " this version; pandas classes themselves, e.g. a dtype given to a"

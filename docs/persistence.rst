@@ -290,9 +290,12 @@ To keep this first version within what fitted estimators hold, a
 ``MultiIndex``, as made by grouping on several columns, and time zone aware
 datetimes, with their ``DatetimeTZDtype`` and aware ``Timestamp`` objects, are
 not supported yet: saving them raises an ``UnsupportedTypeException``. Convert
-aware datetimes to naive UTC values, e.g. with ``tz_convert(None)``, and keep
-the zone's name separately, and a ``MultiIndex`` to columns, e.g. with
-``reset_index()``.
+aware datetimes to naive UTC values, e.g. with ``series.dt.tz_convert(None)``
+for a column or ``index.tz_convert(None)`` for an index, and keep the zone's
+name separately, and a ``MultiIndex`` to columns, e.g. with ``reset_index()``.
+Do so before fitting too: some estimators, such as those of
+``category_encoders``, keep the dtypes of every input column, and cannot be
+saved if one of them is time zone aware.
 
 The dtypes are kept, including the missing value of a string dtype,
 ``pandas.NA`` or ``NaN``, where the loading pandas version has them: strings
@@ -318,7 +321,8 @@ lists them, and trusting one lets the file call its constructor with arguments
 of its own, which pandas parses, e.g. as dates or frequencies. Files written by
 skops before 0.17 with pandas 3 that saved one of the types above through its
 state are refused as possibly malicious; skops 0.16 could not load most of them
-back either, so save the original objects again with this version. A pandas
+back either, so save the original objects again with this version, after
+converting a ``MultiIndex`` or time zone aware datetimes as above. A pandas
 class used as a parameter, e.g. ``make_column_selector(
 dtype_include=pd.CategoricalDtype)``, is one of these: give the dtype by name,
 such as ``"category"``, instead. The extension arrays and dtypes of other libraries
