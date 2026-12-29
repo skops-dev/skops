@@ -11,6 +11,9 @@ skops Changelog
 
 v0.17
 -----
+- :func:`skops.io.visualize` no longer fails with a ``TypeError`` on a file
+  containing a bound method; the name of the method is shown under it.
+  :pr:`XXX` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
