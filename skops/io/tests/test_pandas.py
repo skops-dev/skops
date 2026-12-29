@@ -1919,13 +1919,14 @@ def test_naive_datetime_values_are_not_copied():
     assert np.shares_memory(first._ndarray, second._ndarray)
 
 
-@pytest.mark.parametrize("unit", ["D", "h", "Y"])
-def test_datetime_values_of_other_units_are_refused(unit):
+@pytest.mark.parametrize("dtype", ["M8[D]", "M8[h]", "M8[Y]", "M8[2ns]", ">M8[ns]"])
+def test_datetime_values_of_other_units_are_refused(dtype):
+    # pandas converts them, a copy per array, or refuses them
     dumped = dumps(pd.array(pd.to_datetime(["2024-01-01"])))
 
     def edit(schema, files):
         node = schema["content"]["values"]
-        files[node["file"]] = _npy(np.array(["2024-01-01"], dtype=f"M8[{unit}]"))
+        files[node["file"]] = _npy(np.array(["2024-01-01"], dtype=dtype))
 
     with pytest.raises(ValueError, match="unsupported unit"):
         _loads(_with_edited_files(dumped, edit))
@@ -1950,21 +1951,6 @@ def test_values_shared_without_copy_load(make):
 
     first, second = _loads(_with_edited_schema(dumped, edit))
     assert np.shares_memory(first.array._ndarray, second.array._ndarray)
-
-
-def test_values_copied_by_pandas_are_not_shared():
-    # pandas copies values it converts, e.g. strings to the string dtype of
-    # pandas 3, or the columns of a DataFrame into blocks
-    frame = pd.DataFrame({"a": [1, 2]})
-    dumped = dumps([frame, frame.copy()])
-
-    def edit(schema):
-        first, second = schema["content"]
-        column = first["content"]["data"]["content"][0]
-        second["content"]["data"]["content"][0] = _reference(column)
-
-    with pytest.raises(ValueError, match="values of another pandas array"):
-        _loads(_with_edited_schema(dumped, edit))
 
 
 def test_converted_codes_are_not_shared():
@@ -2013,3 +1999,66 @@ def test_errors_of_children_are_not_reported_as_pandas_errors():
     trusted = [*TRUSTED, *get_untrusted_types(data=dumped)]
     with pytest.raises(TypeError, match="my own error"):
         loads(dumped, trusted=trusted)
+
+
+def _frame():
+    return pd.DataFrame(
+        {
+            "i": pd.array([1, None, 3, 4], dtype="Int64"),
+            "c": pd.Categorical(["a", "b", "a", "b"]),
+            "s": ["w", "x", "y", "z"],
+            "t": pd.date_range("2024", periods=4, tz="UTC"),
+            "f": [1.0, 2.0, 3.0, 4.0],
+        },
+        index=pd.Index(["p", "q", "r", "s"]),
+    )
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: [_frame(), _frame()["i"], _frame()["c"], _frame()["s"]],
+        lambda: (lambda df: [df, df["i"], df["c"], df["s"], df["t"]])(_frame()),
+        lambda: (lambda df: [df, df.copy(deep=False)])(_frame()),
+        lambda: (lambda df: [df, df.copy()])(_frame()),
+        lambda: (lambda df: [df.iloc[:2], df.iloc[2:]])(_frame()),
+        lambda: (lambda df: [df, df.head(2)])(_frame()),
+        lambda: (lambda df: [df, df.set_index("i", drop=False)])(_frame()),
+        lambda: (lambda df: [df, df.set_index("c", drop=False)])(_frame()),
+        lambda: (lambda s: [s, s.to_frame()])(_frame()["i"]),
+        lambda: (lambda s: [s, s.to_frame()])(_frame()["c"]),
+        lambda: (lambda s: [s, s.copy(deep=False)])(_frame()["c"]),
+        lambda: (lambda s: [s, s.copy(deep=False)])(_frame()["t"]),
+        lambda: (lambda idx: [idx, idx.rename("n")])(_frame().index),
+        lambda: (lambda a: [pd.Series(a), pd.Index(a)])(pd.array([1, 2], "Int64")),
+    ],
+)
+def test_objects_sharing_values_round_trip(make):
+    # The values skops shares between the objects it writes, e.g. a DataFrame
+    # and one of its columns, a frame and its slices or copies, load back. Run
+    # with and without pyarrow, which backs the strings of pandas 3.
+    objs = make()
+    loaded = _loads(dumps(objs))
+    for obj, back in zip(objs, loaded):
+        _assert_vals_equal(obj, back)
+
+
+def test_shared_values_of_string_arrays_are_refused_in_a_frame():
+    # a string array is copied once per array; sharing its values between two
+    # arrays, here two columns of different frames, is refused
+    dumped = dumps(
+        [
+            pd.DataFrame({"a": pd.array(["x", "y"], dtype="string")}),
+            pd.DataFrame({"a": pd.array(["x", "y"], dtype="string")}),
+        ]
+    )
+
+    def edit(schema):
+        first, second = schema["content"]
+        column = first["content"]["data"]["content"][0]
+        second["content"]["data"]["content"][0]["content"]["values"] = _reference(
+            column["content"]["values"]
+        )
+
+    with pytest.raises(ValueError, match="values of another pandas array"):
+        _loads(_with_edited_schema(dumped, edit))

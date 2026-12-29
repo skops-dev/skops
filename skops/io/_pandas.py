@@ -758,23 +758,13 @@ class _PandasNode(Node):
         return made[id(values)][1]
 
     def _claim_values(self, key: str = "values") -> None:
-        # The loaders that copy their values, e.g. the string arrays, the time
-        # zone aware datetime arrays and the columns of a DataFrame, which
-        # pandas consolidates, each need values of their own: one array named
-        # by many of them through its ``__id__`` costs nothing in the file and
-        # a full copy per loader. skops never writes such sharing; values it
-        # does share, e.g. between an Index and a Series, are not copied.
-        self._claim(self.content[key])
-
-    def _claim_if_copied(self, source: Any, built: Any) -> None:
-        # Claims the values of ``built``, an Index or a Series, if pandas
-        # copied ``source`` to make them, e.g. strings converted to the string
-        # dtype of pandas 3.
-        data = getattr(getattr(built, "array", None), "_ndarray", None)
-        if data is None or not np.may_share_memory(data, source):
-            self._claim_values()
-
-    def _claim(self, node: Node) -> None:
+        # The loaders that always copy their values, the string arrays, the
+        # time zone aware datetime arrays, and categoricals whose codes pandas
+        # converts, each need values of their own: one array named by many of
+        # them through its ``__id__`` costs nothing in the file and a full copy
+        # per loader. skops never writes such sharing. Values skops does share,
+        # e.g. between a DataFrame and one of its columns, are not claimed.
+        node = self.content[key]
         if isinstance(node, CachedNode):
             node = node.cached
         memo = cast(Any, self._load_context.memo)
@@ -853,7 +843,6 @@ class PandasIndexNode(_PandasNode):
             tupleize_cols=False,
             copy=False,
         )
-        self._claim_if_copied(values, index)
         return index
 
 
@@ -980,7 +969,6 @@ class PandasSeriesNode(_PandasNode):
         series = pd.Series(
             values, index=index, dtype=values.dtype, name=name, copy=False
         )
-        self._claim_if_copied(values, series)
         return _with_frame_content(series, content)
 
 
@@ -1001,7 +989,7 @@ class PandasDataFrameNode(_PandasNode):
 
         content = self._construct_content()
         index, column_labels = content["index"], content["columns"]
-        # before _array_values, which makes a new array of each list of strings
+        # before _values, which makes an array of each list of strings
         _check_distinct(content["data"], "columns of a DataFrame")
         data = [self._values(values) for values in content["data"]]
         # Checked before building anything: pd.concat pads columns of
@@ -1016,9 +1004,6 @@ class PandasDataFrameNode(_PandasNode):
                 " a malicious file."
             )
         if data:
-            # pandas copies the columns into blocks of their dtype
-            for node in cast(ListNode, self.content["data"]).content:
-                self._claim(node)
             # Series with the dtypes of the values, so that nothing is inferred,
             # and without copying the arrays just read from the file
             columns = {
@@ -1031,6 +1016,10 @@ class PandasDataFrameNode(_PandasNode):
             frame = pd.DataFrame(index=index)
         frame.columns = column_labels
         return _with_frame_content(frame, content)
+
+
+# the units of datetime and timedelta values pandas keeps as they are
+_UNITS = {(unit, 1) for unit in ("s", "ms", "us", "ns")}
 
 
 class PandasNumpyBackedArrayNode(_PandasNode):
@@ -1058,8 +1047,10 @@ class PandasNumpyBackedArrayNode(_PandasNode):
                 "A TimedeltaArray has no time zone. This is probably due to a"
                 " corrupted or a malicious file."
             )
-        if np.datetime_data(values.dtype)[0] not in ("s", "ms", "us", "ns"):
-            # pandas converts other units, and skops writes none of them
+        unit = np.datetime_data(values.dtype)
+        if unit not in _UNITS or not values.dtype.isnative:
+            # pandas converts other units and byte orders, a copy per array,
+            # or refuses them, and skops writes none of them
             raise ValueError(
                 f"The values of a {self.class_name} have an unsupported unit,"
                 f" {values.dtype}. This is probably due to a corrupted or a"
@@ -1171,7 +1162,7 @@ class PandasCategoricalNode(_PandasNode):
         content = self._construct_content()
         codes = _numpy_1d(content["codes"], "codes of a Categorical")
         categorical = pd.Categorical.from_codes(codes, dtype=content["dtype"])
-        if not np.shares_memory(categorical.codes, codes):
+        if not np.may_share_memory(categorical.codes, codes):
             # pandas converted the codes, which skops writes in the type pandas
             # keeps them in: at most one such copy per array
             self._claim_values("codes")
