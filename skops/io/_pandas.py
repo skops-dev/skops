@@ -12,10 +12,10 @@ dtype, so that no type inference happens on load:
 - a :class:`~pandas.DataFrame` as its columns, index and one array per column,
 - extension arrays as the numpy arrays or scalars they are made of, plus their
   dtype; the numeric and boolean extension dtypes by their class alone, and the
-  string, categorical and time zone aware datetime dtypes as their parts,
+  string and categorical dtypes as their parts,
 - a :class:`~pandas.Timestamp` or :class:`~pandas.Timedelta` as the numpy
-  scalar of its value, plus the zone of an aware Timestamp, and ``pandas.NA``
-  and ``pandas.NaT`` by their names alone.
+  scalar of its value, and ``pandas.NA`` and ``pandas.NaT`` by their names
+  alone.
 
 Values with a numpy dtype are stored as numpy arrays, everything else as lists
 of scalars, and strings with their missing values as a single JSON list, see
@@ -34,14 +34,16 @@ they construct an object.
 
 Not preserved: the ``freq`` of datetime-like indexes and arrays, since
 restoring it would call pandas' offset constructors with arguments from the
-file. Time zones are kept, see :func:`_zone`. A string dtype keeps its
+file. A string dtype keeps its
 missing value, ``pandas.NA`` or ``NaN``, and its storage, python or pyarrow,
 when the loading environment has them, see :func:`_string_dtype`.
 
 Not supported: the pyarrow backed arrays and dtypes, those with an
 ``ArrowDtype``, whose names pyarrow parses; the string dtype with pyarrow
 storage is a string dtype, and supported as one. Not supported yet, to keep
-the first version small: the period, interval and sparse arrays, dtypes and
+the first version small and within what fitted estimators hold: the
+``MultiIndex``, time zone aware datetimes, their ``DatetimeTZDtype`` and aware
+``Timestamp`` objects, the period, interval and sparse arrays, dtypes and
 indexes, and the plain ``NumpyExtensionArray`` around a numpy array. They are
 refused when saving, and can be added as their own nodes when needed.
 
@@ -61,23 +63,17 @@ names, so a file cannot make the loader import any other part of pandas, such
 as its test suite, which ships with it. In
 particular, no name from the file is looked up in pandas' registry of extension
 dtypes, where any imported library can register a dtype whose parser would
-then run, and no time zone name reaches pandas, whose parser can open any
-file on disk: a zone is UTC or a fixed offset, built here, or a zoneinfo zone,
-which the user trusts as such. The pandas classes themselves cannot be saved,
+then run. The pandas classes themselves cannot be saved,
 only their instances: trusting them would let other trusted objects, e.g. a
 function transformer, call them later with arguments from the file.
 """
 
 from __future__ import annotations
 
-import datetime
 import functools
 import json
-import pickle
-import re
 import sys
 import warnings
-import zoneinfo
 from typing import Any, cast
 
 import numpy as np
@@ -246,8 +242,8 @@ def _own_arrays(value: Any, save_context: SaveContext) -> Any:
     it alone, see ``_OWNED_ENTRIES``. pandas shares them between objects, e.g.
     a Series built over a numpy array without a copy before pandas 3, or the
     columns of ``df.assign(b=df["a"])`` holding one extension array. A list,
-    the columns of a DataFrame or the codes of a MultiIndex, is checked item
-    by item, including for an array repeated in it.
+    the columns of a DataFrame, is checked item by item, including for an
+    array repeated in it.
     """
     import pandas as pd
 
@@ -380,20 +376,6 @@ def _numpy_1d(values: Any, what: str) -> np.ndarray:
     return values
 
 
-def _is_lexsorted(codes: list[np.ndarray]) -> bool:
-    # Whether the rows of ``codes``, one array per level, are in lexicographic
-    # order, which a MultiIndex's sortorder claims for its first levels.
-    if not codes or len(codes[0]) < 2:
-        return True
-    undecided = np.ones(len(codes[0]) - 1, dtype=bool)
-    for level_codes in codes:
-        previous, following = level_codes[:-1], level_codes[1:]
-        if np.any(undecided & (following < previous)):
-            return False
-        undecided &= following == previous
-    return True
-
-
 def index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     content = {"values": _values(obj), "name": obj.name}
     return _pandas_state(obj, "PandasIndexNode", content, save_context)
@@ -402,23 +384,6 @@ def index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 def range_index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     content = {"start": obj.start, "stop": obj.stop, "step": obj.step, "name": obj.name}
     return _pandas_state(obj, "PandasRangeIndexNode", content, save_context)
-
-
-def multi_index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    import pandas as pd
-
-    # A RangeIndex level is saved as a plain index, see PandasMultiIndexNode.
-    levels = [
-        pd.Index(np.asarray(level)) if isinstance(level, pd.RangeIndex) else level
-        for level in obj.levels
-    ]
-    content = {
-        "levels": levels,
-        "codes": list(obj.codes),
-        "sortorder": obj.sortorder,
-        "names": list(obj.names),
-    }
-    return _pandas_state(obj, "PandasMultiIndexNode", content, save_context)
 
 
 def _frame_content(obj: Any) -> dict[str, Any]:
@@ -466,115 +431,39 @@ def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     return _pandas_state(obj, "PandasDataFrameNode", content, save_context)
 
 
-_FIXED_OFFSET = re.compile(r"^UTC([+-])(\d{2}):(\d{2})(?::(\d{2}))?$")
+_TZ_UNSUPPORTED = (
+    "Time zone aware datetimes are not supported yet; save them as naive UTC"
+    " values, e.g. with tz_convert(None), and keep the zone's name separately."
+)
 
 
-def _zone(tz: Any) -> str | zoneinfo.ZoneInfo:
-    """The time zone of a pandas object, as it is saved.
+def unsupported_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    # pandas types left out of this version, which would otherwise take a
+    # handler of their base class, e.g. a MultiIndex that of an Index
+    import pandas as pd
 
-    "UTC" and fixed offsets, as "UTC+01:00" or "UTC+00:19:32" with seconds,
-    are stored by that name and built by skops when loading, without looking
-    anything up. A named zone is saved as a ``zoneinfo.ZoneInfo``, which the
-    user trusts explicitly, since loading it reads the zone's data from the
-    system's time zone database: ``get_untrusted_types`` lists it. A pytz
-    zone, the default of pandas before 3.0, is saved as the zoneinfo zone of
-    its name. Other zones, e.g. those of dateutil, cannot be saved.
-    """
-    if isinstance(tz, zoneinfo.ZoneInfo):
-        try:
-            tz.__reduce__()
-        except pickle.PicklingError as err:
-            # Created with ``ZoneInfo.from_file``: its key, if it has one,
-            # need not describe its data, and the key is all the file holds.
-            # Refused like ``skops.io`` refuses such objects on their own.
-            raise UnsupportedTypeException(
-                "ZoneInfo objects created with ZoneInfo.from_file are not"
-                " supported, since their time zone data cannot be loaded from a"
-                " key; create the zone with ZoneInfo(key) instead."
-            ) from err
-        # a subclass, e.g. pendulum's, as the zone of its key
-        return tz if type(tz) is zoneinfo.ZoneInfo else zoneinfo.ZoneInfo(tz.key)
-    if type(tz).__module__.partition(".")[0] == "dateutil" and type(tz).__name__ in (
-        "tzlocal",
-        "tzwinlocal",
-    ):
-        # the zone of the machine, which a fixed offset would misrepresent
-        raise UnsupportedTypeException(
-            f"The time zone {tz!r} is the local zone of the machine and cannot be"
-            " saved; use zoneinfo.ZoneInfo with the name of the zone instead."
-        )
-    name = getattr(tz, "zone", None)
-    if name is not None and name != "UTC":
-        return zoneinfo.ZoneInfo(name)
-    offset = tz.utcoffset(None)
-    if offset is None or offset.microseconds:
-        raise UnsupportedTypeException(
-            f"The time zone {tz!r} cannot be saved: only UTC, fixed offsets of"
-            " whole seconds and zoneinfo zones can. Zones of dateutil are not"
-            " supported; use zoneinfo.ZoneInfo with the name of the zone instead."
-        )
-    seconds = int(offset.total_seconds())
-    if seconds == 0:
-        return "UTC"
-    sign, seconds = ("-", -seconds) if seconds < 0 else ("+", seconds)
-    name = f"UTC{sign}{seconds // 3600:02d}:{seconds % 3600 // 60:02d}"
-    if seconds % 60:
-        name += f":{seconds % 60:02d}"
-    return name
-
-
-def _timezone(value: Any) -> datetime.tzinfo:
-    # The time zone of a loaded pandas object, see _zone: a zoneinfo zone,
-    # which its own node built and the user trusted, or "UTC" or a fixed
-    # offset, built here. No name from the file reaches pandas, whose parser
-    # would also accept "tzlocal()" and "dateutil/<path>", the latter opening
-    # any file on disk.
-    message = "This is probably due to a corrupted or a malicious file."
-    if isinstance(value, zoneinfo.ZoneInfo):
-        return value
-    if not isinstance(value, str):
-        raise ValueError(f"{value!r} is not a time zone. {message}")
-    if value == "UTC":
-        return datetime.timezone.utc
-    match = _FIXED_OFFSET.match(value)
-    if not match:
-        raise ValueError(
-            f"{value!r} is neither UTC nor a fixed offset, the only time zones"
-            f" stored by name. {message}"
-        )
-    sign, hours, minutes, seconds = match.groups()
-    offset = datetime.timedelta(
-        hours=int(hours), minutes=int(minutes), seconds=int(seconds or 0)
+    if isinstance(obj, pd.DatetimeTZDtype):
+        raise UnsupportedTypeException(_TZ_UNSUPPORTED)
+    cls = type(obj)
+    raise UnsupportedTypeException(
+        f"Objects of type {get_module(cls)}.{cls.__name__} are not supported yet."
     )
-    try:
-        return datetime.timezone(-offset if sign == "-" else offset)
-    except ValueError as err:
-        # beyond the 24 hours datetime.timezone accepts
-        raise ValueError(f"{value!r} is not a valid fixed offset. {message}") from err
 
 
 def numpy_backed_array_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     # DatetimeArray and TimedeltaArray wrap a numpy array.
-    # Time zone aware datetimes are stored as naive UTC values plus the zone,
-    # since ``to_numpy`` would otherwise give an array of Timestamp objects.
-    tz = getattr(obj, "tz", None)
-    values = obj if tz is None else obj.tz_convert("UTC").tz_localize(None)
-    content = {
-        "values": values.to_numpy(),
-        "tz": None if tz is None else _zone(tz),
-    }
+    if getattr(obj, "tz", None) is not None:
+        raise UnsupportedTypeException(_TZ_UNSUPPORTED)
+    content = {"values": obj.to_numpy()}
     return _pandas_state(obj, "PandasNumpyBackedArrayNode", content, save_context)
 
 
 def timestamp_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     # A Timestamp as the numpy datetime64 of its value, which keeps its unit
-    # and its nanoseconds, in UTC when it is aware, plus the name of its zone.
-    tz = obj.tz
-    value = obj if tz is None else obj.tz_convert("UTC").tz_localize(None)
-    content = {
-        "value": value.to_datetime64(),
-        "tz": None if tz is None else _zone(tz),
-    }
+    # and its nanoseconds.
+    if obj.tz is not None:
+        raise UnsupportedTypeException(_TZ_UNSUPPORTED)
+    content = {"value": obj.to_datetime64()}
     return _pandas_state(obj, "PandasTimestampNode", content, save_context)
 
 
@@ -691,11 +580,6 @@ def _string_dtype(storage: str, nan: bool) -> Any:
         return pd.StringDtype("pyarrow_numpy")
     except (ImportError, ValueError):
         return np.dtype(object)
-
-
-def datetime_tz_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    content = {"unit": obj.unit, "tz": _zone(obj.tz)}
-    return _pandas_state(obj, "PandasDatetimeTZDtypeNode", content, save_context)
 
 
 def categorical_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -833,14 +717,6 @@ class _PandasNode(Node):
             for node in cast(ListNode, self.content[key]).content:
                 _check_node_type(type(node), item_types)
         self._check_own_arrays()
-        zone = self.content.get("tz")
-        if isinstance(zone, ConstructorFromReduceNode) and (
-            f"{zone.module_name}.{zone.class_name}" != "zoneinfo.ZoneInfo"
-        ):
-            raise ValueError(
-                "A time zone must be UTC, a fixed offset or a zoneinfo.ZoneInfo."
-                " This is probably due to a corrupted or a malicious file."
-            )
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
         # The node types each entry may hold, ``None`` for any: names for
@@ -979,70 +855,6 @@ class PandasRangeIndexNode(_PandasNode):
         return pd.RangeIndex(start, stop, step, name=content["name"])
 
 
-class PandasMultiIndexNode(_PandasNode):
-    _classes = ("MultiIndex",)
-
-    def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {
-            "levels": (ListNode,),
-            "codes": (ListNode,),
-            "sortorder": (JsonNode,),
-            "names": (ListNode,),
-        }
-
-    def _list_item_types(self) -> dict[str, tuple[type[Node], ...]]:
-        # Not a RangeIndex level, which holds any number of labels in a few
-        # bytes, all of which pandas materialises on first use, e.g. a repr;
-        # the writer saves one as a plain index.
-        return {"levels": (PandasIndexNode,), "codes": (NdArrayNode,)}
-
-    def _build(self):
-        import pandas as pd
-
-        content = self._construct_content()
-        levels, codes = content["levels"], content["codes"]
-        sortorder = content["sortorder"]
-        # The checks of pandas' verify_integrity, done here and over the
-        # codes, which cost what the file holds.
-        message = _CORRUPTED
-        codes = [
-            _numpy_1d(level_codes, "codes of a MultiIndex") for level_codes in codes
-        ]
-        if len(levels) != len(codes) or len({len(c) for c in codes}) > 1:
-            raise ValueError(
-                f"A MultiIndex needs codes of one length for each level. {message}"
-            )
-        # A level may hold a missing value, once since levels are unique, with
-        # codes pointing at it, e.g. after groupby(..., dropna=False).
-        for level, level_codes in zip(levels, codes):
-            if level_codes.dtype.kind not in "iu" or not level.is_unique:
-                raise ValueError(
-                    "The codes of a MultiIndex must be integers into levels of"
-                    f" unique values. {message}"
-                )
-            if len(level_codes) and (
-                level_codes.min() < -1 or level_codes.max() >= len(level)
-            ):
-                raise ValueError(
-                    f"The codes of a MultiIndex are out of range. {message}"
-                )
-        if sortorder is not None and (
-            type(sortorder) is not int
-            or not 0 <= sortorder <= len(levels)
-            or not _is_lexsorted(codes[:sortorder])
-        ):
-            raise ValueError(
-                f"The sortorder {sortorder!r} does not hold for the codes. {message}"
-            )
-        return pd.MultiIndex(
-            levels=levels,
-            codes=codes,
-            sortorder=sortorder,
-            names=content["names"],
-            verify_integrity=False,
-        )
-
-
 class PandasSeriesNode(_PandasNode):
     _classes = ("Series",)
 
@@ -1129,13 +941,13 @@ class PandasNumpyBackedArrayNode(_PandasNode):
     _classes = ("DatetimeArray", "TimedeltaArray")
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"values": (NdArrayNode,), "tz": _TZ_NODES}
+        return {"values": (NdArrayNode,)}
 
     def _build(self):
         import pandas as pd
 
         content = self._construct_content()
-        values, tz = _array_values(content["values"]), content["tz"]
+        values = _array_values(content["values"])
         # A DatetimeArray or TimedeltaArray, which ``pd.array`` infers from the
         # dtype of the values on every pandas version.
         kind = "M" if self.class_name == "DatetimeArray" else "m"
@@ -1143,11 +955,6 @@ class PandasNumpyBackedArrayNode(_PandasNode):
             raise ValueError(
                 f"The values of a {self.class_name} must have a {np.dtype(kind)}"
                 " dtype. This is probably due to a corrupted or a malicious file."
-            )
-        if tz is not None and kind == "m":
-            raise ValueError(
-                "A TimedeltaArray has no time zone. This is probably due to a"
-                " corrupted or a malicious file."
             )
         unit = np.datetime_data(values.dtype)
         if unit not in _UNITS or not values.dtype.isnative:
@@ -1158,17 +965,14 @@ class PandasNumpyBackedArrayNode(_PandasNode):
                 f" {values.dtype}. This is probably due to a corrupted or a"
                 " malicious file."
             )
-        array = pd.array(values, copy=False)
-        if tz is not None:
-            array = array.tz_localize("UTC").tz_convert(_timezone(tz))
-        return array
+        return pd.array(values, copy=False)
 
 
 class PandasTimestampNode(_PandasNode):
     _classes = ("Timestamp",)
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"value": (NdArrayNode,), "tz": _TZ_NODES}
+        return {"value": (NdArrayNode,)}
 
     def _build(self):
         import pandas as pd
@@ -1179,10 +983,7 @@ class PandasTimestampNode(_PandasNode):
                 "The value of a Timestamp must be a numpy datetime64. This is"
                 " probably due to a corrupted or a malicious file."
             )
-        stamp = pd.Timestamp(content["value"])
-        if content["tz"] is not None:
-            stamp = stamp.tz_localize("UTC").tz_convert(_timezone(content["tz"]))
-        return stamp
+        return pd.Timestamp(content["value"])
 
 
 class PandasTimedeltaNode(_PandasNode):
@@ -1378,7 +1179,7 @@ class PandasCategoricalDtypeNode(_PandasNode):
         # bytes, all of which pandas materialises on first use, e.g. a repr;
         # the writer saves one as a plain index.
         return {
-            "categories": (PandasIndexNode, PandasMultiIndexNode, JsonNode),
+            "categories": (PandasIndexNode, JsonNode),
             "ordered": (JsonNode,),
         }
 
@@ -1399,19 +1200,6 @@ class PandasCategoricalDtypeNode(_PandasNode):
         return pd.CategoricalDtype(categories, ordered=ordered)
 
 
-class PandasDatetimeTZDtypeNode(_PandasNode):
-    _classes = ("DatetimeTZDtype",)
-
-    def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"unit": (JsonNode,), "tz": _TZ_NODES}
-
-    def _build(self):
-        import pandas as pd
-
-        content = self._construct_content()
-        return pd.DatetimeTZDtype(unit=content["unit"], tz=_timezone(content["tz"]))
-
-
 # The node types the values, the index and the dtype of a pandas object may be
 # stored as.
 _ARRAY_NODES = (
@@ -1429,9 +1217,7 @@ _ARRAY_NODES = (
 # loaders cannot build a pandas class, see RESERVED_TYPE_LOADERS, and the
 # values must be an array, see _array_values.
 _VALUES_NODES = (*_ARRAY_NODES, ObjectNode, ConstructorFromReduceNode)
-_INDEX_NODES = (PandasIndexNode, PandasRangeIndexNode, PandasMultiIndexNode)
-# a time zone: UTC or a fixed offset by name, or a zoneinfo zone, see _zone
-_TZ_NODES = (JsonNode, ConstructorFromReduceNode)
+_INDEX_NODES = (PandasIndexNode, PandasRangeIndexNode)
 
 
 _registered = False
@@ -1474,7 +1260,7 @@ def register_if_imported() -> None:
         (_Strings, strings_get_state),
         (pd.Index, index_get_state),
         (pd.RangeIndex, range_index_get_state),
-        (pd.MultiIndex, multi_index_get_state),
+        (pd.MultiIndex, unsupported_get_state),
         (pd.Series, series_get_state),
         (pd.DataFrame, dataframe_get_state),
         (pd.api.extensions.ExtensionArray, extension_array_get_state),
@@ -1491,7 +1277,7 @@ def register_if_imported() -> None:
         (pd.api.extensions.ExtensionDtype, extension_dtype_get_state),
         (pd.StringDtype, string_dtype_get_state),
         (pd.CategoricalDtype, categorical_dtype_get_state),
-        (pd.DatetimeTZDtype, datetime_tz_dtype_get_state),
+        (pd.DatetimeTZDtype, unsupported_get_state),
     ]
     # StringArray subclasses NumpyExtensionArray, but its numpy form is an
     # object array which loses the string dtype, so it takes the generic path.
@@ -1509,7 +1295,6 @@ def register_if_imported() -> None:
 NODE_TYPE_MAPPING = {
     ("PandasIndexNode", PROTOCOL): PandasIndexNode,
     ("PandasRangeIndexNode", PROTOCOL): PandasRangeIndexNode,
-    ("PandasMultiIndexNode", PROTOCOL): PandasMultiIndexNode,
     ("PandasSeriesNode", PROTOCOL): PandasSeriesNode,
     ("PandasDataFrameNode", PROTOCOL): PandasDataFrameNode,
     ("PandasNumpyBackedArrayNode", PROTOCOL): PandasNumpyBackedArrayNode,
@@ -1523,7 +1308,6 @@ NODE_TYPE_MAPPING = {
     ("PandasExtensionDtypeNode", PROTOCOL): PandasExtensionDtypeNode,
     ("PandasStringDtypeNode", PROTOCOL): PandasStringDtypeNode,
     ("PandasCategoricalDtypeNode", PROTOCOL): PandasCategoricalDtypeNode,
-    ("PandasDatetimeTZDtypeNode", PROTOCOL): PandasDatetimeTZDtypeNode,
 }
 
 
@@ -1542,7 +1326,7 @@ PANDAS_TYPES: tuple[str, ...] = tuple(
 
 # The pandas types are only loaded by these loaders, see RESERVED_TYPE_LOADERS:
 # trusting PANDAS_TYPES must not let a generic loader build them, e.g. a
-# DatetimeTZDtype whose time zone pandas would read from any file on disk.
+# StringDtype whose storage name pandas would parse.
 for (_loader, _), _node in NODE_TYPE_MAPPING.items():
     for _class_name in _node._classes:
         RESERVED_TYPE_LOADERS.setdefault(f"{_node._module}.{_class_name}", set()).add(
@@ -1551,3 +1335,8 @@ for (_loader, _), _node in NODE_TYPE_MAPPING.items():
 # pandas also names Categorical by the pandas namespace, where pandas 3 defines
 # it; a file must not declare that name with a generic loader either.
 RESERVED_TYPE_LOADERS["pandas.Categorical"] = {"PandasCategoricalNode"}
+# Left out of this version, see the module docstring, and loaded by no loader:
+# trusting them by name must not let a generic loader call their constructors,
+# e.g. a DatetimeTZDtype whose time zone pandas would read from any file.
+RESERVED_TYPE_LOADERS["pandas.MultiIndex"] = set()
+RESERVED_TYPE_LOADERS["pandas.DatetimeTZDtype"] = set()

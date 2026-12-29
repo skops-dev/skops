@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import io
 import json
-import struct
 import subprocess
 import sys
 import warnings
-import zoneinfo
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -28,7 +25,7 @@ from skops.io import (
 )
 from skops.io._pandas import _RENAMED_CLASSES
 from skops.io._protocol import PROTOCOL
-from skops.io._utils import get_type_name
+from skops.io._utils import RESERVED_TYPE_LOADERS, get_type_name
 from skops.io.exceptions import (
     UnsupportedTypeException,
     UntrustedTypesFoundException,
@@ -50,15 +47,9 @@ INDEXES = [
     pd.RangeIndex(5),
     pd.RangeIndex(2, 20, 3, name="range"),
     pd.date_range("2024-01-01", periods=3, name="dates"),
-    pd.date_range("2024-01-01", periods=3, tz=zoneinfo.ZoneInfo("Europe/Berlin")),
-    pd.date_range("2024-01-01", periods=2, tz="UTC"),
-    # a fixed offset parsed from the strings
-    pd.to_datetime(["2024-01-01T00:00:00+01:00", "2024-01-02T00:00:00+01:00"]),
     pd.DatetimeIndex(["2024-01-01", None]),
     pd.timedelta_range("1D", periods=2),
     pd.CategoricalIndex(["a", "b", "a"], categories=["b", "a"], ordered=True),
-    pd.MultiIndex.from_tuples([("a", 1), ("b", 2)], names=["letters", None]),
-    pd.MultiIndex.from_tuples([("a", 1), ("b", 2)], sortorder=0),
 ]
 
 SERIES = [
@@ -73,9 +64,7 @@ SERIES = [
     pd.Series(["a", "b", "a"], dtype="category"),
     pd.Series(pd.Categorical(["a", "b"], categories=["b", "a", "c"], ordered=True)),
     pd.Series(pd.to_datetime(["2024-01-01", None])),
-    pd.Series(pd.date_range("2024-01-01", periods=2, tz="UTC")),
     pd.Series(pd.to_timedelta([1, 2], unit="D")),
-    pd.Series([1, 2], index=pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])),
     pd.Series([1, 2, 3], index=[1, 1, 2]),
     pd.Series([1], name=("a", "b")),
     pd.Series([], dtype=float),
@@ -84,9 +73,7 @@ SERIES = [
     # pandas scalars in an object column
     pd.Series(
         [
-            pd.Timestamp(
-                "2024-01-01 00:00:00.000000001", tz=zoneinfo.ZoneInfo("Europe/Berlin")
-            ),
+            pd.Timestamp("2024-01-01 00:00:00.000000001"),
             pd.Timedelta(1, unit="ns"),
             pd.NA,
             pd.NaT,
@@ -104,9 +91,7 @@ FRAMES = [
             "o": pd.Series(["a", "b"], dtype=object),
             "n": pd.array([1, None], dtype="Int64"),
             "c": pd.Categorical(["x", "y"]),
-            "t": pd.date_range(
-                "2024-01-01", periods=2, tz=zoneinfo.ZoneInfo("Europe/Berlin")
-            ),
+            "t": pd.date_range("2024-01-01", periods=2),
         }
     ),
     pd.DataFrame([[1, 2], [3, 4]], columns=["a", "a"]),
@@ -114,13 +99,6 @@ FRAMES = [
     pd.DataFrame(index=pd.RangeIndex(3)),
     pd.DataFrame(columns=["a", "b"]),
     pd.DataFrame(),
-    pd.DataFrame(
-        np.arange(6).reshape(2, 3),
-        columns=pd.MultiIndex.from_tuples([("x", 1), ("x", 2), ("y", 1)]),
-    ),
-    pd.DataFrame(
-        {"a": [1]}, index=pd.MultiIndex.from_tuples([("k", 0)], names=["l", "n"])
-    ),
 ]
 
 # the plain wrapper of a numpy array, under its old name on pandas 2.0
@@ -135,20 +113,6 @@ ARRAYS = [
     pd.array(["a", None], dtype="string"),
     pd.Categorical(["a", "b"], categories=["b", "a"], ordered=True),
     pd.array(pd.to_datetime(["2024-01-01", None])),
-    pd.array(
-        pd.to_datetime(["2024-01-01"]).tz_localize(dt.timezone(dt.timedelta(hours=1)))
-    ),
-    # fixed offsets with seconds, as in the local mean time of old data
-    pd.array(
-        pd.to_datetime(["1850-01-01"]).tz_localize(
-            dt.timezone(dt.timedelta(minutes=19, seconds=32))
-        )
-    ),
-    pd.array(
-        pd.to_datetime(["2024-01-01"]).tz_localize(
-            dt.timezone(-dt.timedelta(hours=3, minutes=30, seconds=45))
-        )
-    ),
     pd.array(pd.to_timedelta([1], unit="s")),
 ]
 
@@ -158,16 +122,11 @@ DTYPES = [
     pd.StringDtype(),
     pd.CategoricalDtype(["b", "a"], ordered=True),
     pd.CategoricalDtype(),
-    pd.DatetimeTZDtype("ns", "UTC"),
-    pd.DatetimeTZDtype("us", zoneinfo.ZoneInfo("Europe/Berlin")),
-    pd.DatetimeTZDtype("ns", dt.timezone(dt.timedelta(seconds=30))),
 ]
 
 
 SCALARS = [
     pd.Timestamp("2024-01-01 00:00:00.000000001"),
-    pd.Timestamp("2024-01-01", tz=zoneinfo.ZoneInfo("Europe/Berlin")),
-    pd.Timestamp("2024-01-01", tz=dt.timezone(dt.timedelta(hours=1))),
     pd.Timestamp("2024-01-01").as_unit("s"),
     pd.Timedelta(1, unit="ns"),
     pd.Timedelta(days=1).as_unit("ms"),
@@ -180,9 +139,8 @@ def _id(obj):
     return f"{type(obj).__name__}-{getattr(obj, 'dtype', '')}"
 
 
-# what a file of pandas objects may need trusted: the pandas names, and the
-# zoneinfo zones of time zone aware objects, see test_named_zones_need_trust
-TRUSTED = [*PANDAS_TYPES, "zoneinfo.ZoneInfo"]
+# what a file of pandas objects needs trusted
+TRUSTED = list(PANDAS_TYPES)
 
 
 def _loads(dumped):
@@ -338,7 +296,7 @@ def _with_edited_schema(dumped, edit):
         # a pandas class that is not a dtype
         ("pandas", "Series"),
         # dtypes whose parsers consult pandas' registry of extension dtypes or
-        # the file system, which have loaders of their own
+        # the file system, refused by this loader or by every loader
         ("pandas", "DatetimeTZDtype"),
         ("pandas", "IntervalDtype"),
         # its names would be parsed by pyarrow
@@ -360,7 +318,8 @@ def test_dtype_node_refuses_other_classes(module, class_name):
 
     imported = set(sys.modules)
     with pytest.raises(
-        ValueError, match="not a class PandasExtensionDtypeNode|only be loaded by"
+        ValueError,
+        match="not a class PandasExtensionDtypeNode|only be loaded by|not supported",
     ):
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
     assert module == "pandas" or module in imported or module not in sys.modules
@@ -381,8 +340,7 @@ GENERIC_LOADERS = [
 @pytest.mark.parametrize("loader", GENERIC_LOADERS)
 def test_pandas_names_only_on_pandas_loaders(loader):
     # Trusting PANDAS_TYPES must not let a generic loader build those classes:
-    # it would call their constructors with arguments from the file, e.g. a
-    # DatetimeTZDtype whose time zone pandas reads from any file on disk.
+    # it would call their constructors with arguments from the file.
     for name in PANDAS_TYPES:
         module, _, class_name = name.rpartition(".")
         state = {
@@ -435,23 +393,25 @@ def _constructor_call_file(module, class_name, *args, protocol=None):
     return buffer.getvalue()
 
 
-def test_datetime_dtype_through_a_generic_loader_is_refused():
+@pytest.mark.parametrize("name", ["DatetimeTZDtype", "MultiIndex"])
+def test_left_out_classes_are_loaded_by_no_loader(name):
     # the case of the review: pandas.DatetimeTZDtype("ns", "dateutil/<path>")
     # through ConstructorFromReduceNode, whose time zone would be read from a
-    # file outside the zoneinfo directories
-    crafted = _constructor_call_file(
-        "pandas", "DatetimeTZDtype", "ns", "dateutil//etc/localtime"
-    )
-    with pytest.raises(ValueError, match="not by ConstructorFromReduceNode"):
-        loads(crafted, trusted=PANDAS_TYPES)
+    # file outside the zoneinfo directories, even when trusted by name
+    crafted = _constructor_call_file("pandas", name, "ns", "dateutil//etc/localtime")
+    with pytest.raises(ValueError, match="not supported by this version"):
+        loads(crafted, trusted=[*PANDAS_TYPES, f"pandas.{name}"])
 
 
-@pytest.mark.parametrize("cls", [pd.DataFrame, pd.Series, pd.DatetimeTZDtype])
+@pytest.mark.parametrize(
+    "cls", [pd.DataFrame, pd.Series, pd.DatetimeTZDtype, pd.MultiIndex]
+)
 def test_pandas_class_itself_cannot_be_saved(cls):
     # Only instances: a trusted class object could be called later by another
     # trusted object, with arguments from the file. The class is named by its
-    # public name on every pandas version, which only the pandas loaders take.
-    assert get_type_name(cls) in PANDAS_TYPES
+    # public name on every pandas version, which only the pandas loaders take,
+    # or none for the classes left out.
+    assert get_type_name(cls) in RESERVED_TYPE_LOADERS
     with pytest.raises(UnsupportedTypeException, match="not the class itself"):
         dumps({"cls": cls})
 
@@ -599,73 +559,6 @@ def test_string_dtype_node_refuses_unknown_parts(storage, na_value):
         loads(_with_edited_schema(dumped, edit), trusted=["pandas.StringDtype"])
 
 
-@pytest.mark.parametrize(
-    "name",
-    ["dateutil//etc/localtime", "tzlocal()", "../../etc/localtime", "Europe/Berlin"],
-)
-def test_time_zone_names_are_not_looked_up(name):
-    # pandas' own parser would open any file on disk for "dateutil/<path>";
-    # only "UTC" and fixed offsets are stored by name, named zones are
-    # zoneinfo.ZoneInfo objects the user trusts
-    dumped = dumps(pd.date_range("2024-01-01", periods=2, tz="UTC"))
-
-    def edit(schema):
-        schema["content"]["values"]["content"]["tz"]["content"] = json.dumps(name)
-
-    with pytest.raises(ValueError, match="neither UTC nor a fixed offset"):
-        loads(_with_edited_schema(dumped, edit), trusted=TRUSTED)
-
-
-def test_zone_node_must_be_a_zoneinfo():
-    # the node of a named zone is checked to be a ZoneInfo while the file is
-    # read, whatever else the user trusts
-    zone = zoneinfo.ZoneInfo("Europe/Berlin")
-    dumped = dumps(pd.DatetimeTZDtype("ns", zone))
-
-    def edit(schema):
-        schema["content"]["tz"]["__module__"] = "pathlib"
-        schema["content"]["tz"]["__class__"] = "Path"
-
-    with pytest.raises(ValueError, match="UTC, a fixed offset or a zoneinfo"):
-        get_untrusted_types(data=_with_edited_schema(dumped, edit))
-
-
-def test_named_zones_need_trust():
-    # a named zone is a zoneinfo zone, whose data loading reads from the time
-    # zone database: the user trusts it explicitly, while UTC and fixed
-    # offsets need nothing beyond the pandas names
-    named = dumps(
-        pd.date_range("2024-01-01", periods=2, tz=zoneinfo.ZoneInfo("Asia/Tokyo"))
-    )
-    assert "zoneinfo.ZoneInfo" in get_untrusted_types(data=named)
-    with pytest.raises(UntrustedTypesFoundException, match="zoneinfo.ZoneInfo"):
-        loads(named, trusted=PANDAS_TYPES)
-    for tz in ["UTC", dt.timezone(dt.timedelta(hours=-3))]:
-        fixed = dumps(pd.date_range("2024-01-01", periods=2, tz=tz))
-        assert set(get_untrusted_types(data=fixed)) <= set(PANDAS_TYPES)
-
-
-def test_file_backed_zone_is_unsupported():
-    # a zone created with ZoneInfo.from_file may carry a key that does not
-    # describe its data, and the key is all the file holds, so it is refused
-    # like skops.io refuses such zones on their own. This one is a minimal
-    # version 1 TZif file with a single offset of one hour, under the key UTC.
-    tzif = (
-        b"TZif\x00"
-        + bytes(15)
-        # number of isut, isstd, leap, transition, type and abbreviation entries
-        + struct.pack(">6l", 0, 0, 0, 0, 1, 4)
-        # the single type entry: utoff, isdst, abbreviation index
-        + struct.pack(">lbb", 3600, 0, 0)
-        + b"UTC\x00"
-    )
-    tz = zoneinfo.ZoneInfo.from_file(io.BytesIO(tzif), key="UTC")
-    with pytest.raises(UnsupportedTypeException, match="ZoneInfo.from_file"):
-        dumps(pd.DatetimeTZDtype("ns", tz))
-    with pytest.raises(UnsupportedTypeException, match="ZoneInfo.from_file"):
-        dumps(pd.array(pd.to_datetime(["2024-01-01"]).tz_localize(tz)))
-
-
 def test_declared_class_must_be_one_the_loader_builds():
     # the audit trusts the class a file declares, so a loader only accepts the
     # classes it builds: a trusted name cannot make it build another class
@@ -703,7 +596,6 @@ def test_numpy_backed_array_follows_the_declared_class():
     # the declared class, not the dtype of the values, decides between the
     # plain wrapper and the datetime-like arrays, and must fit the values
     timedeltas = dumps(pd.array(pd.to_timedelta([1], unit="s")))
-    aware = dumps(pd.array(pd.to_datetime(["2024-01-01"]).tz_localize("UTC")))
 
     def to_datetime_array(schema):
         schema["__class__"] = "DatetimeArray"
@@ -719,16 +611,7 @@ def test_numpy_backed_array_follows_the_declared_class():
 
     # the plain wrapper is not supported yet
     with pytest.raises(ValueError, match="not a class PandasNumpyBackedArrayNode"):
-        get_untrusted_types(data=_with_edited_schema(aware, to_wrapper))
-
-    def with_zone(schema):
-        schema["content"]["tz"]["content"] = json.dumps("UTC")
-
-    with pytest.raises(ValueError, match="TimedeltaArray has no time zone"):
-        loads(
-            _with_edited_schema(timedeltas, with_zone),
-            trusted=["pandas.arrays.TimedeltaArray"],
-        )
+        get_untrusted_types(data=_with_edited_schema(timedeltas, to_wrapper))
 
 
 def test_pandas_classes_as_trusted_entries():
@@ -736,14 +619,6 @@ def test_pandas_classes_as_trusted_entries():
     # holds, which on pandas 2.x differs from its defining module
     loads(dumps(pd.Int64Dtype()), trusted=[pd.Int64Dtype])
     loads(dumps(pd.Series([1], index=pd.Index([1]))), trusted=[pd.Series, pd.Index])
-
-
-def test_sub_second_offset_is_unsupported():
-    # the name of a fixed offset holds whole seconds; a finer offset cannot be
-    # written, and must not be rounded silently
-    tz = dt.timezone(dt.timedelta(microseconds=1))
-    with pytest.raises(UnsupportedTypeException, match="whole seconds"):
-        dumps(pd.DatetimeTZDtype("ns", tz))
 
 
 def test_child_of_wrong_kind_is_refused():
@@ -1056,8 +931,7 @@ def test_renamed_classes_match_pandas_version():
 TAMPER_OBJECTS = [
     pd.Series(["a", None], index=pd.RangeIndex(2), name="s"),
     pd.DataFrame({"i": [1, 2]}, index=pd.Index(["x", "y"])),
-    pd.MultiIndex.from_tuples([("a", 1)]),
-    pd.date_range("2024-01-01", periods=2, freq="D", tz="UTC"),
+    pd.date_range("2024-01-01", periods=2, freq="D"),
     pd.array([1, None], dtype="Int64"),
     pd.array(["a", None], dtype="string"),
     pd.Categorical(["a"]),
@@ -1198,7 +1072,7 @@ def cross_version_objects():
             "s": ["a", None],
             "o": pd.Series(["a", 1], dtype=object),
             "c": pd.Categorical(["x", "y"], categories=["y", "x"], ordered=True),
-            "t": pd.date_range("2024-01-01", periods=2, tz="Europe/Berlin"),
+            "t": pd.date_range("2024-01-01", periods=2),
         }
     )
     frame.attrs = {"unit": "m"}
@@ -1210,18 +1084,13 @@ def cross_version_objects():
             allows_duplicate_labels=False
         ),
         "datetime_index": pd.date_range("2024-01-01", periods=3, name="dates"),
-        "datetime_index_tz": pd.date_range("2024-01-01", periods=3, tz="UTC"),
         "month_end_index": pd.date_range(
             "2024-01-31", periods=3, freq=pd.offsets.MonthEnd()
         ),
         "hourly_index": pd.date_range("2024-01-01", periods=3, freq=pd.offsets.Hour()),
-        "datetime_fixed_offset": pd.to_datetime(["2024-01-01T00:00:00+01:00"]),
         "timedelta_index": pd.timedelta_range("1D", periods=2),
         "categorical_index": pd.CategoricalIndex(
             ["a", "b", "a"], categories=["b", "a"], ordered=True
-        ),
-        "multi_index": pd.MultiIndex.from_tuples(
-            [("a", 1), ("b", 2)], names=["letters", None]
         ),
         "range_index": pd.RangeIndex(2, 20, 3, name="range"),
         "nullable_frame": pd.DataFrame(
@@ -1237,12 +1106,11 @@ def cross_version_objects():
         "dtypes": [
             pd.Int64Dtype(),
             pd.CategoricalDtype(["b", "a"], ordered=True),
-            pd.DatetimeTZDtype("ns", "Europe/Berlin"),
         ],
         "scalars": [
             pd.NA,
             pd.NaT,
-            pd.Timestamp("2024-01-01 00:00:00.000000001", tz="Europe/Berlin"),
+            pd.Timestamp("2024-01-01 00:00:00.000000001"),
             pd.Timedelta(1, unit="ns"),
         ],
     }
@@ -1315,17 +1183,9 @@ def assert_same_data(expected, actual):
         assert expected.name == actual.name
         assert_same_data(expected.index, actual.index)
         np.testing.assert_array_equal(_as_objects(expected), _as_objects(actual))
-    elif isinstance(expected, pd.MultiIndex):
-        assert list(expected.names) == list(actual.names)
-        assert_same_data(expected.to_frame(index=False), actual.to_frame(index=False))
     elif isinstance(expected, pd.Index):
         assert expected.name == actual.name
         np.testing.assert_array_equal(_as_objects(expected), _as_objects(actual))
-    elif isinstance(expected, pd.DatetimeTZDtype):
-        # Named zones load as zoneinfo zones, which pandas 2 does not consider
-        # equal to the pytz zone it makes from a name: the same zone, by name.
-        assert expected.unit == actual.unit
-        assert str(expected.tz) == str(actual.tz)
     elif isinstance(expected, pd.CategoricalDtype):
         # the categories keep the string dtype of the version that wrote them
         assert expected.ordered == actual.ordered
@@ -1422,86 +1282,6 @@ def test_frame_with_columns_sharing_an_array_round_trips(series):
     _assert_vals_equal(frame, _loads(dumps(frame)))
 
 
-def test_multiindex_codes_referring_to_one_array_are_refused():
-    dumped = dumps(pd.MultiIndex.from_arrays([[0, 1], [0, 1]]))
-
-    def edit(schema):
-        codes = schema["content"]["codes"]["content"]
-        codes[1] = _reference(codes[0])
-
-    with pytest.raises(ValueError, match="also an array of another object"):
-        _loads(_with_edited_schema(dumped, edit))
-
-
-def test_multiindex_range_levels_are_saved_as_plain_indexes():
-    # A RangeIndex holds any number of labels in a few bytes, all of which
-    # pandas materialises on first use, e.g. a repr. A genuine one is saved as
-    # a plain index of the same labels, and one in a file is refused.
-    index = pd.MultiIndex.from_product([pd.RangeIndex(10), ["a"]])[:2]
-    assert isinstance(index.levels[0], pd.RangeIndex)
-    loaded = _loads(dumps(index))
-    pd.testing.assert_index_equal(loaded, index, exact="equiv")
-    assert not isinstance(loaded.levels[0], pd.RangeIndex)
-
-    with ZipFile(io.BytesIO(dumps(pd.RangeIndex(10**12)))) as zip_file:
-        range_index = json.loads(zip_file.read("schema.json"))
-    del range_index["protocol"], range_index["_skops_version"]
-
-    def edit(schema):
-        schema["content"]["levels"]["content"][0] = range_index
-
-    with pytest.raises(ValueError, match="got PandasRangeIndexNode"):
-        _loads(_with_edited_schema(dumps(index), edit))
-
-
-def test_multiindex_is_validated():
-    dumped = dumps(pd.MultiIndex.from_arrays([[1, 0], ["b", "a"]]))
-
-    def out_of_range(schema, files):
-        files[schema["content"]["codes"]["content"][0]["file"]] = _npy(
-            np.array([5, 0], dtype=np.int8)
-        )
-
-    with pytest.raises(ValueError, match="out of range"):
-        _loads(_with_edited_files(dumped, out_of_range))
-
-    def false_sortorder(schema, files):
-        sortorder = schema["content"]["sortorder"]
-        sortorder["content"] = json.dumps(1)
-        # None is one object, whose node the file shares with the names
-        sortorder["__id__"] = -1
-
-    with pytest.raises(ValueError, match="sortorder 1 does not hold"):
-        _loads(_with_edited_files(dumped, false_sortorder))
-
-    def float_codes(schema, files):
-        node = schema["content"]["codes"]["content"][0]
-        node["__class__"] = "ndarray"
-        files[node["file"]] = _npy(np.array([1.0, 0.0]))
-
-    with pytest.raises(ValueError, match="must be integers"):
-        _loads(_with_edited_files(dumped, float_codes))
-
-    def array_level(schema, files):
-        level = schema["content"]["levels"]["content"][0]
-        level.update(level["content"]["values"])
-        del level["content"]
-
-    with pytest.raises(ValueError, match="Expected a node of type PandasIndexNode"):
-        _loads(_with_edited_files(dumped, array_level))
-
-    def short_codes(schema, files):
-        files[schema["content"]["codes"]["content"][0]["file"]] = _npy(
-            np.array([0], dtype=np.int8)
-        )
-
-    with pytest.raises(ValueError, match="codes of one length"):
-        _loads(_with_edited_files(dumped, short_codes))
-    # a sortorder that holds is kept
-    index = pd.MultiIndex(levels=[[0, 1]], codes=[[0, 1]], sortorder=1)
-    assert _loads(dumps(index)).sortorder == 1
-
-
 def test_string_array_only_takes_a_string_dtype():
     # with a categorical dtype, pd.array would materialise the categories, a
     # RangeIndex of any length, before the built class is checked
@@ -1534,21 +1314,6 @@ def test_scalar_values_must_be_numpy_scalars(obj, kind):
 
     with pytest.raises(ValueError, match=f"must be a numpy {kind}"):
         _loads(_with_edited_files(dumped, edit))
-
-
-@pytest.mark.parametrize(
-    "tz, match",
-    [(5, "not a time zone"), (None, "not a time zone")]
-    + [("UTC+99:00", "not a valid fixed offset")],
-)
-def test_timezone_names_are_validated(tz, match):
-    dumped = dumps(pd.DatetimeTZDtype("ns", "UTC"))
-
-    def edit(schema):
-        schema["content"]["tz"]["content"] = json.dumps(tz)
-
-    with pytest.raises(ValueError, match=match):
-        loads(_with_edited_schema(dumped, edit), trusted=["pandas.DatetimeTZDtype"])
 
 
 @pytest.mark.parametrize("content", [["values", "name", "freq"], None])
@@ -1631,7 +1396,7 @@ def test_trusted_class_does_not_open_generic_loaders():
         with pytest.raises(UntrustedTypesFoundException, match="DatetimeTZDtype"):
             loads(crafted, trusted=[pd.DatetimeTZDtype])
     else:
-        with pytest.raises(ValueError, match="can only be loaded"):
+        with pytest.raises(ValueError, match="not supported by this version"):
             loads(crafted, trusted=[pd.DatetimeTZDtype])
 
 
@@ -1686,43 +1451,6 @@ print(schema["content"]["content"]["s"]["__loader__"])
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "PandasSeriesNode"
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda tz: pd.Series(pd.date_range("2024-01-01", periods=2, tz=tz)),
-        lambda tz: pd.date_range("2024-03-30", periods=3, freq="D", tz=tz),
-        lambda tz: pd.DatetimeTZDtype("ns", tz),
-        lambda tz: pd.Timestamp("2024-01-01", tz=tz),
-    ],
-    ids=["Series", "DatetimeIndex", "DatetimeTZDtype", "Timestamp"],
-)
-def test_zoneinfo_zones_stay_zoneinfo(make):
-    # pandas before 3.0 builds a pytz zone from a zone name, which it does
-    # not consider equal to the zoneinfo zone the object was made with
-    obj = make(zoneinfo.ZoneInfo("Europe/Berlin"))
-    loaded = _loads(dumps(obj))
-    if isinstance(obj, pd.Timestamp):
-        assert loaded == obj and type(loaded.tz) is zoneinfo.ZoneInfo
-    else:
-        _assert_vals_equal(obj, loaded)
-
-
-def test_pytz_zones_load_as_zoneinfo_zones():
-    # pandas before 3.0 makes pytz zones from names: they are saved as the
-    # zoneinfo zone of the same name, with the same values
-    index = pd.date_range("2024-03-30", periods=3, freq="D", tz="Europe/Berlin")
-    loaded = _loads(dumps(index))
-    assert type(loaded.tz) is zoneinfo.ZoneInfo and str(loaded.tz) == "Europe/Berlin"
-    assert loaded.asi8.tolist() == index.asi8.tolist()
-
-
-def test_dateutil_zones_are_unsupported():
-    dateutil_tz = pytest.importorskip("dateutil.tz")
-    zone = dateutil_tz.gettz("Europe/Berlin")
-    with pytest.raises(UnsupportedTypeException, match="dateutil"):
-        dumps(pd.DatetimeTZDtype("ns", zone))
 
 
 def test_dtype_without_state_holds_no_entries():
@@ -1836,12 +1564,6 @@ def test_values_pandas_refuses_raise_the_corrupted_file_error():
         _loads(_with_edited_files(dumped, edit))
 
 
-def test_local_dateutil_zone_is_unsupported():
-    dateutil_tz = pytest.importorskip("dateutil.tz")
-    with pytest.raises(UnsupportedTypeException, match="local zone"):
-        dumps(pd.DatetimeTZDtype("ns", dateutil_tz.tzlocal()))
-
-
 @pytest.mark.parametrize(
     "obj",
     [
@@ -1949,7 +1671,7 @@ def _frame():
             "i": pd.array([1, None, 3, 4], dtype="Int64"),
             "c": pd.Categorical(["a", "b", "a", "b"]),
             "s": ["w", "x", "y", "z"],
-            "t": pd.date_range("2024", periods=4, tz="UTC"),
+            "t": pd.date_range("2024", periods=4),
             "f": [1.0, 2.0, 3.0, 4.0],
         },
         index=pd.Index(["p", "q", "r", "s"]),
@@ -2030,13 +1752,11 @@ def test_shared_values_of_string_arrays_are_refused_in_a_frame():
         (lambda: pd.Series(pd.array([1, None], dtype="Int64")), "values"),
         (lambda: pd.Index(pd.to_datetime(["2024-01-01", "2024-01-02"])), "values"),
         (lambda: pd.array(pd.to_datetime(["2024-01-01", "2024-01-02"])), "values"),
-        (lambda: pd.array(pd.to_datetime(["2024-01-01"]).tz_localize("UTC")), "values"),
         (lambda: pd.array([1, None], dtype="Int64"), "values"),
         (lambda: pd.array([1, None], dtype="Int64"), "mask"),
         (lambda: pd.array(["a", "b"], dtype="string"), "values"),
         (lambda: pd.Categorical(["a", "b"]), "codes"),
         (lambda: pd.DataFrame({"a": [1.0], "b": [2.0]}), "data"),
-        (lambda: pd.MultiIndex.from_arrays([[1, 0], ["b", "a"]]), "codes"),
     ],
     ids=[
         "Index",
@@ -2044,13 +1764,11 @@ def test_shared_values_of_string_arrays_are_refused_in_a_frame():
         "Series-of-IntegerArray",
         "DatetimeIndex",
         "DatetimeArray",
-        "DatetimeArray-tz",
         "IntegerArray",
         "IntegerArray-mask",
         "StringArray",
         "Categorical",
         "DataFrame",
-        "MultiIndex",
     ],
 )
 def test_arrays_of_pandas_objects_are_their_own(make, key):
@@ -2075,26 +1793,6 @@ def test_shared_arrays_are_written_for_each_object():
     objs = [pd.Series(values, copy=False), pd.Index(values, copy=False), values]
     loaded = _loads(dumps(objs))
     _assert_vals_equal(objs, loaded)
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: (
-            pd.DataFrame({"a": [1, 1, None], "b": [1, 2, 3]})
-            .groupby(["a", "b"], dropna=False)
-            .size()
-        ),
-        lambda: pd.DataFrame({"a": [1.0, None], "b": ["x", "y"]}).value_counts(
-            dropna=False
-        ),
-    ],
-    ids=["groupby", "value_counts"],
-)
-def test_multiindex_levels_with_missing_values_round_trip(make):
-    # pandas puts a missing value in a level, with codes pointing at it
-    obj = make()
-    _assert_vals_equal(obj, _loads(dumps(obj)))
 
 
 def test_string_array_class_follows_its_storage():
@@ -2169,16 +1867,6 @@ def test_saving_does_not_need_pandas_importable(monkeypatch):
     assert loads(dumps({"a": 1})) == {"a": 1}
 
 
-def test_zoneinfo_subclasses_are_saved_as_zoneinfo():
-    class Zone(zoneinfo.ZoneInfo):
-        pass
-
-    dtype = pd.DatetimeTZDtype("ns", Zone("Europe/Berlin"))
-    loaded = _loads(dumps(dtype))
-    assert type(loaded.tz) is zoneinfo.ZoneInfo
-    assert loaded.tz.key == "Europe/Berlin"
-
-
 def test_ownership_does_not_depend_on_the_declared_class():
     # a JSON node holds whatever its content says, whatever class it claims
     dumped = dumps([pd.Index(["a", "b"], dtype=object)] * 2)
@@ -2209,11 +1897,10 @@ def test_columns_must_be_arrays():
 @pytest.mark.parametrize(
     "make",
     [
-        lambda: pd.MultiIndex.from_arrays([[1, 2], [3, 4]], names=[np.True_, "b"]),
         lambda: (lambda s: [s, s * 2])(pd.Series([1.0, 2.0], name=np.True_)),
         lambda: pd.DataFrame({np.True_: [1.0], np.False_: [2.0]}),
     ],
-    ids=["MultiIndex-names", "Series-names", "DataFrame-columns"],
+    ids=["Series-names", "DataFrame-columns"],
 )
 def test_names_may_be_shared(make):
     # names are not data an object owns: numpy cannot copy its bools, so
@@ -2273,23 +1960,6 @@ def test_datetimes_in_another_byte_order_are_refused(dtype):
 
     with pytest.raises(ValueError, match="cannot be loaded as pandas values"):
         _loads(_with_edited_files(dumped, edit))
-
-
-def test_codes_of_a_multiindex_are_arrays():
-    # a masked array, trusted by default, could wrap one array for many
-    # MultiIndexes, each converting it
-    dumped = dumps(pd.MultiIndex.from_arrays([[1, 0], ["b", "a"]]))
-    with ZipFile(io.BytesIO(dumps(np.ma.array([0, 1])))) as zip_file:
-        masked = json.loads(zip_file.read("schema.json"))
-        files = {n: zip_file.read(n) for n in zip_file.namelist()}
-    del masked["protocol"], masked["_skops_version"]
-
-    def edit(schema, zip_files):
-        schema["content"]["codes"]["content"][0] = masked
-        zip_files.update({n: b for n, b in files.items() if n != "schema.json"})
-
-    with pytest.raises(ValueError, match="Expected a node of type NdArrayNode"):
-        get_untrusted_types(data=_with_edited_files(dumped, edit))
 
 
 def test_values_are_plain_numpy_arrays():
@@ -2371,3 +2041,44 @@ def test_index_of_fixed_width_bytes_is_refused():
 
     with pytest.raises(ValueError, match="cannot hold values of dtype"):
         _loads(_with_edited_files(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        pd.MultiIndex.from_tuples([("a", 1), ("b", 2)]),
+        pd.Series([1, 2], index=pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])),
+        pd.DataFrame([[1, 2]], columns=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)])),
+        pd.DataFrame({"a": [1, 2], "b": [3, 4]}).groupby(["a", "b"]).size(),
+    ],
+    ids=["MultiIndex", "Series", "DataFrame-columns", "groupby"],
+)
+def test_multiindex_is_not_supported(obj):
+    with pytest.raises(UnsupportedTypeException, match="MultiIndex are not supported"):
+        dumps(obj)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        pd.DatetimeTZDtype("ns", "UTC"),
+        pd.date_range("2024-01-01", periods=2, tz="UTC"),
+        pd.Series(pd.date_range("2024-01-01", periods=2, tz="Europe/Berlin")),
+        pd.DataFrame({"t": pd.date_range("2024-01-01", periods=2, tz="UTC")}),
+        pd.array(pd.to_datetime(["2024-01-01"]).tz_localize("UTC")),
+        pd.Timestamp("2024-01-01", tz="UTC"),
+        pd.CategoricalIndex(pd.date_range("2024-01-01", periods=2, tz="UTC")),
+    ],
+    ids=[
+        "DatetimeTZDtype",
+        "DatetimeIndex",
+        "Series",
+        "DataFrame",
+        "DatetimeArray",
+        "Timestamp",
+        "categories",
+    ],
+)
+def test_time_zone_aware_datetimes_are_not_supported(obj):
+    with pytest.raises(UnsupportedTypeException, match="Time zone aware datetimes"):
+        dumps(obj)

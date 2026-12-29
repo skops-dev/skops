@@ -458,9 +458,13 @@ def get_tree(
     type_name = f"{state.get('__module__')}.{state.get('__class__')}"
     if not is_allowed_loader(type_name, loader):
         allowed = " or ".join(sorted(RESERVED_TYPE_LOADERS[type_name]))
+        reason = (
+            f"can only be loaded by {allowed}, not by {loader}"
+            if allowed
+            else f"is not supported by this version, and not loaded by {loader}"
+        )
         raise ValueError(
-            f"{type_name} can only be loaded by {allowed}, not by {loader}. This"
-            " is probably due to a"
+            f"{type_name} {reason}. This is probably due to a"
             " corrupted or a malicious file, or to a file written by skops before"
             " 0.17 with pandas 3, which saved pandas objects this way and could"
             " not load most of them back. Save the original objects again with"

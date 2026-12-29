@@ -252,13 +252,13 @@ estimators, but also other classes like cross validation splitters. Furthermore,
 most types from **numpy** and **scipy** should be supported, such as (sparse)
 arrays, dtypes, random generators, and ufuncs. **pandas** objects, that is
 ``DataFrame``, ``Series``, the indexes ``Index``, ``RangeIndex``,
-``MultiIndex``, ``DatetimeIndex``, ``TimedeltaIndex`` and
-``CategoricalIndex``, the extension arrays and extension dtypes of pandas
-itself, and the scalars ``Timestamp``,
+``DatetimeIndex``, ``TimedeltaIndex`` and ``CategoricalIndex``, the extension
+arrays and extension dtypes of pandas itself, and the scalars ``Timestamp``,
 ``Timedelta``, ``NA`` and ``NaT``, are supported as well with pandas 2.0 or
-later. They are stored as the arrays they are made of and rebuilt through the
-public pandas constructors, so that no pandas internals end up in the file,
-and a file written with one pandas version loads with any other.
+later, without time zones. They are stored as the arrays they are made of and
+rebuilt through the public pandas constructors, so that no pandas internals end
+up in the file, and a file written with one pandas version loads with any
+other.
 
 The pandas types are not trusted by default. ``skops.io.PANDAS_TYPES`` holds
 the public names of every pandas class skops builds, and is what to pass to
@@ -286,15 +286,13 @@ themselves, rather than their instances, cannot be saved: a trusted class
 object could be called later by another trusted object, with arguments from
 the file.
 
-Time zone aware objects with UTC or a fixed offset need no more than the
-pandas names. A named zone, such as ``Europe/Berlin``, is saved as a
-``zoneinfo.ZoneInfo``, which :func:`skops.io.get_untrusted_types` lists and
-which you trust explicitly, since loading it reads the zone's data from the
-time zone database. pytz zones, which pandas before 3.0 makes from names, load
-as the zoneinfo zone of the same name, and named zones of dateutil, as well as
-the local zone of the machine, cannot be saved. Other fixed offsets are saved
-by their offset alone, so a ``datetime.timezone`` given a name loads without
-it.
+To keep this first version within what fitted estimators hold, a
+``MultiIndex``, as made by grouping on several columns, and time zone aware
+datetimes, with their ``DatetimeTZDtype`` and aware ``Timestamp`` objects, are
+not supported yet: saving them raises an ``UnsupportedTypeException``. Convert
+aware datetimes to naive UTC values, e.g. with ``tz_convert(None)``, and keep
+the zone's name separately, and a ``MultiIndex`` to columns, e.g. with
+``reset_index()``.
 
 The dtypes are kept, including the missing value of a string dtype,
 ``pandas.NA`` or ``NaN``, where the loading pandas version has them: strings
@@ -305,8 +303,9 @@ with ``NaN`` as missing value only with pyarrow storage. The ``attrs`` and
 ``flags`` of a ``Series`` or ``DataFrame`` are kept too, though ``attrs`` cannot
 hold a ``Series`` or a ``DataFrame``, which pandas would copy on most
 operations. The ``freq`` of an index is not kept, since restoring it would call
-pandas' offset constructors with arguments from the file. Arrays pandas shares between objects, e.g. a
-``Series`` built over a numpy array without a copy, or two columns of a
+pandas' offset constructors with arguments from the file. Arrays pandas shares
+between objects, e.g. a ``Series`` built over a numpy array without a copy, or
+two columns of a
 ``DataFrame`` holding one extension array, are saved for each pandas object, so
 the loaded pandas objects do not share memory with each other, and a file
 naming one array for two pandas objects is refused. The pyarrow backed

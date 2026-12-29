@@ -58,30 +58,27 @@ v0.17
   refused when they are loaded. :pr:`547` and :pr:`570` by `Adrin Jalali`_.
 - Add support for pandas objects: :class:`~pandas.DataFrame`,
   :class:`~pandas.Series`, the indexes ``Index``, ``RangeIndex``,
-  ``MultiIndex``, ``DatetimeIndex``, ``TimedeltaIndex`` and
-  ``CategoricalIndex``, the extension arrays and extension dtypes of pandas
-  itself, and the scalars
+  ``DatetimeIndex``, ``TimedeltaIndex`` and ``CategoricalIndex``, the
+  extension arrays and extension dtypes of pandas itself, and the scalars
   :class:`~pandas.Timestamp`, :class:`~pandas.Timedelta`, ``pandas.NA`` and
-  ``pandas.NaT`` can now be saved and loaded with pandas 2.0 or later. They are
-  stored as the numpy arrays and scalars they are made of and rebuilt through
-  the public pandas constructors, so no pandas internals end up in the file,
+  ``pandas.NaT`` can now be saved and loaded with pandas 2.0 or later, without
+  time zones. They are stored as the numpy arrays and scalars they are made of
+  and rebuilt through the public pandas constructors, so no pandas internals end up in the file,
   and a file written with one pandas version loads with any other. Estimators
   from other libraries that keep pandas objects in their fitted attributes,
   such as ``category_encoders``, can now be persisted. The pandas types are not
   trusted by default: pass ``skops.io.PANDAS_TYPES``, the names of every pandas
-  class skops builds, along with the other types you trust. A named time zone
-  is saved as a ``zoneinfo.ZoneInfo``, which has to be trusted explicitly as
-  well, since loading it reads the zone's data; UTC and fixed offsets need no
-  more than the pandas names. The dtypes are kept, including the missing value
+  class skops builds, along with the other types you trust. The dtypes are
+  kept, including the missing value
   and, with pyarrow installed, the storage of a string dtype, and so are the
   ``attrs``, without a Series or DataFrame in them, and ``flags`` of a Series
   or DataFrame; the ``freq`` of an index
   is not. Arrays shared between pandas objects are saved for each of them. The
   pandas classes themselves, rather than their instances, cannot be
-  saved. The pyarrow backed arrays and dtypes, those with an ``ArrowDtype``,
-  the period, interval and sparse arrays, dtypes and indexes, the plain
-  ``NumpyExtensionArray``, the named and local time zones of dateutil are
-  not supported yet. Other pandas objects, such as ``Period``, ``Interval``
+  saved. The ``MultiIndex``, time zone aware datetimes and their dtype, the
+  pyarrow backed arrays and dtypes, those with an ``ArrowDtype``, the period,
+  interval and sparse arrays, dtypes and indexes, and the plain
+  ``NumpyExtensionArray`` are not supported yet. Other pandas objects, such as ``Period``, ``Interval``
   and date offsets, are saved through their state as before. Files written by
   earlier versions of skops with pandas 3 that hold the pandas types above
   saved them through their state, and are refused as possibly malicious; those
