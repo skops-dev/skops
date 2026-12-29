@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import enum
 import io
 import json
 import subprocess
@@ -202,15 +204,36 @@ def _state_of(obj):
     return state
 
 
-def test_attrs_and_flags_are_kept():
+def test_flags_are_kept():
     frame = pd.DataFrame({"a": [1, 2]}).set_flags(allows_duplicate_labels=False)
-    frame.attrs = {"unit": "m", "source": [1, 2]}
     loaded = _loads(dumps(frame))
-    assert loaded.attrs == frame.attrs
     assert loaded.flags.allows_duplicate_labels is False
-    series = pd.Series([1], name="s")
-    series.attrs = {"unit": "s"}
-    assert _loads(dumps(series)).attrs == {"unit": "s"}
+
+
+@pytest.mark.parametrize(
+    "obj", [pd.Series([1.0]), pd.DataFrame({"a": [1.0]})], ids=["Series", "DataFrame"]
+)
+def test_attrs_are_not_supported(obj):
+    # pandas deep copies them on most operations, into every column, row or
+    # group it hands out
+    obj.attrs = {"unit": "m"}
+    with pytest.raises(UnsupportedTypeException, match="obj.attrs = {}"):
+        dumps(obj)
+    obj.attrs = {}
+    assert _loads(dumps(obj)).attrs == {}
+
+
+@pytest.mark.parametrize(
+    "obj", [pd.Series([1.0]), pd.DataFrame({"a": [1.0]})], ids=["Series", "DataFrame"]
+)
+def test_attrs_in_a_file_are_refused(obj):
+    dumped = dumps({"attrs": {"unit": "m"}, "obj": obj})
+
+    def edit(schema):
+        schema["content"]["obj"]["content"]["attrs"] = schema["content"]["attrs"]
+
+    with pytest.raises(ValueError, match="Expected the entries"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
 def test_json_entries_of_the_wrong_type_are_refused():
@@ -1075,7 +1098,6 @@ def cross_version_objects():
             "t": pd.date_range("2024-01-01", periods=2),
         }
     )
-    frame.attrs = {"unit": "m"}
     return {
         "str_index": pd.Index(["a", None, "c"], name="strings"),
         "str_series": pd.Series(["x", "y", None], index=["a", "b", "c"]),
@@ -1708,8 +1730,7 @@ class _RaisesOnLoad:
 
 def test_errors_of_children_are_not_reported_as_pandas_errors():
     # only pandas' own build is reported as a corrupted file
-    series = pd.Series([1, 2])
-    series.attrs["obj"] = _RaisesOnLoad()
+    series = pd.Series([_RaisesOnLoad()], dtype=object)
     dumped = dumps(series)
     trusted = [*TRUSTED, *get_untrusted_types(data=dumped)]
     with pytest.raises(TypeError, match="my own error"):
@@ -2036,78 +2057,6 @@ def test_an_object_saved_again_is_written_once(obj):
     _assert_vals_equal([obj] * 10, _loads(dumps([obj] * 10)))
 
 
-def test_attrs_may_hold_indexes_and_arrays():
-    frame = pd.DataFrame({"a": [1.0, 2.0]})
-    frame.attrs = {"index": pd.Index(["x", "y"]), "values": np.arange(2)}
-    loaded = _loads(dumps(frame))
-    _assert_vals_equal(loaded.attrs, frame.attrs)
-
-
-@pytest.mark.parametrize(
-    "inner", [pd.Series([1.0]), pd.DataFrame({"a": [1.0]})], ids=["Series", "DataFrame"]
-)
-def test_attrs_cannot_hold_series_or_frames(inner):
-    # pandas deep copies attrs on most operations, and a Series or DataFrame
-    # its own attrs afresh: shared ones would be copied once per path
-    outer = pd.Series([1.0, 2.0])
-    outer.attrs = {"inner": [inner]}
-    with pytest.raises(UnsupportedTypeException, match="cannot hold a Series"):
-        dumps(outer)
-
-
-@pytest.mark.parametrize(
-    "inner, outer",
-    [
-        (pd.Series([1.0]), pd.Series([2.0])),
-        (pd.DataFrame({"a": [1.0]}), pd.Series([2.0])),
-        (pd.Series([1.0]), pd.DataFrame({"a": [2.0]})),
-        (pd.DataFrame({"a": [1.0]}), pd.DataFrame({"a": [2.0]})),
-    ],
-    ids=[
-        "Series-Series",
-        "DataFrame-Series",
-        "Series-DataFrame",
-        "DataFrame-DataFrame",
-    ],
-)
-@pytest.mark.parametrize("in_list", [False, True], ids=["dict", "list"])
-def test_attrs_referring_to_series_are_refused(in_list, inner, outer):
-    # a Series or DataFrame saved first, then named in the attrs of another by
-    # its id, directly or inside a list
-    dumped = dumps([inner, outer])
-
-    def edit(schema):
-        first, second = schema["content"]
-        attrs = second["content"]["attrs"]
-        ref = _reference(first)
-        if in_list:
-            ref = {
-                "__class__": "list",
-                "__module__": "builtins",
-                "__loader__": "ListNode",
-                "content": [ref],
-                "__id__": -4,
-            }
-        attrs["content"] = {"a": ref}
-        attrs["key_types"] = {
-            "__class__": "list",
-            "__module__": "builtins",
-            "__loader__": "ListNode",
-            "content": [
-                {
-                    "__class__": "str",
-                    "__module__": "builtins",
-                    "__loader__": "TypeNode",
-                    "__id__": -2,
-                },
-            ],
-            "__id__": -3,
-        }
-
-    with pytest.raises(ValueError, match="cannot hold a Series"):
-        _loads(_with_edited_schema(dumped, edit))
-
-
 def test_index_of_fixed_width_bytes_is_refused():
     dumped = dumps(pd.Index([1.0, 2.0]))
 
@@ -2177,79 +2126,6 @@ def test_pandas_scalars_as_dict_keys_are_refused(key):
         dumps({key: 1})
 
 
-def test_attrs_dict_named_by_many_objects_is_refused():
-    # pandas copies the attrs dict into each object, so one dict named by many
-    # Series would take objects times entries of memory
-    dumped = dumps([pd.Series([1.0]), pd.Series([2.0])])
-
-    def edit(schema):
-        first, second = schema["content"]
-        second["content"]["attrs"] = _reference(first["content"]["attrs"])
-
-    with pytest.raises(ValueError, match="attrs of pandas.Series are also those"):
-        get_untrusted_types(data=_with_edited_schema(dumped, edit))
-
-
-def test_attrs_nodes_are_visited_once_per_load(monkeypatch):
-    # attrs sharing a subtree do not cost objects times its size: the nodes
-    # visited are kept for the whole load
-    from skops.io import _pandas
-
-    added = []
-    check = _pandas._check_holds_none
-
-    def spy(entry, key, seen):
-        before = len(seen)
-        check(entry, key, seen)
-        if key == "attrs":
-            added.append(len(seen) - before)
-
-    monkeypatch.setattr(_pandas, "_check_holds_none", spy)
-    shared = [float(i) for i in range(50)]
-    objects = []
-    for i in range(5):
-        series = pd.Series([float(i)])
-        series.attrs = {"shared": shared}
-        objects.append(series)
-    loaded = _loads(dumps(objects))
-    assert added[0] > 50
-    assert all(n < 10 for n in added[1:]), added
-    assert [s.attrs["shared"] for s in loaded] == [shared] * 5
-
-
-def test_attrs_referring_to_themselves_round_trip():
-    # a cycle within the attrs, which hold no Series
-    cyclic: list = [1.0]
-    cyclic.append(cyclic)
-    series = pd.Series([1.0])
-    series.attrs = {"cyclic": cyclic}
-    loaded = _loads(dumps(series))
-    assert loaded.attrs["cyclic"][1] is loaded.attrs["cyclic"]
-
-
-@pytest.mark.parametrize("holder", ["dict", "list", "tuple", "attrs"])
-def test_attrs_referring_to_an_object_holding_them_cannot_be_saved(holder):
-    # the attrs would hold the Series, which the loaders refuse
-    series = pd.Series([1.0])
-    if holder == "dict":
-        outer: dict | list | pd.Series = {}
-        series.attrs = {"parent": outer}
-        outer["s"] = series
-    elif holder == "list":
-        outer = []
-        series.attrs = {"parent": outer}
-        outer.append(series)
-    elif holder == "tuple":
-        outer = {}
-        series.attrs = {"parent": (outer,)}
-        outer["s"] = series
-    else:
-        outer = series
-        series.attrs = {"self": [series]}
-    with pytest.raises(UnsupportedTypeException, match="cannot hold a Series"):
-        dumps(outer)
-
-
 @pytest.mark.parametrize(
     "value",
     [
@@ -2284,45 +2160,6 @@ def test_frame_data_naming_a_list_being_read_is_refused():
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
-def test_attrs_referring_to_an_enclosing_object_are_refused():
-    # the attrs of a Series naming the dict that holds the Series, which is
-    # still being read when the Series is: checked when the Series is built
-    dumped = dumps({"s": pd.Series([1.0])})
-
-    def edit(schema):
-        series = schema["content"]["s"]
-        series["content"]["attrs"]["content"] = {"y": _reference(schema)}
-        series["content"]["attrs"]["key_types"]["content"] = [
-            {
-                "__class__": "str",
-                "__module__": "builtins",
-                "__loader__": "TypeNode",
-                "__id__": -2,
-            }
-        ]
-
-    with pytest.raises(ValueError, match="cannot hold a Series"):
-        _loads(_with_edited_schema(dumped, edit))
-
-
-class _CountsDeepCopies:
-    copies = 0
-
-    def __deepcopy__(self, memo):
-        type(self).copies += 1
-        return self
-
-
-def test_frame_attrs_are_not_copied_per_column():
-    # pandas copies the attrs into each column taken from a frame, which would
-    # make saving cost columns times the attrs
-    frame = pd.DataFrame({f"c{i}": [1.0] for i in range(20)})
-    frame.attrs = {"meta": _CountsDeepCopies()}
-    _CountsDeepCopies.copies = 0
-    dumps(frame)
-    assert _CountsDeepCopies.copies < 5
-
-
 @pytest.mark.parametrize("kind", ["Index", "Series"])
 def test_names_holding_pandas_objects_cannot_be_saved(kind):
     # pandas deep copies the names of an Index afresh when copying it: an
@@ -2354,7 +2191,7 @@ def test_names_referring_to_pandas_objects_are_refused(kind):
         first, second = schema["content"]
         second["content"]["name"] = _reference(first)
 
-    with pytest.raises(ValueError, match="name of a pandas"):
+    with pytest.raises(ValueError, match="Expected a node of type"):
         _loads(_with_edited_schema(dumped, edit))
 
 
@@ -2365,3 +2202,45 @@ def test_plain_names_round_trip(name):
     for obj in [pd.Index([1], name=name), pd.Series([1.0], name=name)]:
         loaded = _loads(dumps(obj))
         assert loaded.name == name
+
+
+class _Color(str, enum.Enum):
+    RED = "red"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [_Color.RED, dt.date(2024, 1, 1), frozenset({1}), ("a", dt.date(2024, 1, 1))],
+    ids=["str-enum", "date", "frozenset", "tuple-of-date"],
+)
+def test_names_other_than_plain_labels_cannot_be_saved(name):
+    for obj in [pd.Index([1], name=name), pd.Series([1.0], name=name)]:
+        with pytest.raises(UnsupportedTypeException, match="must be a str"):
+            dumps(obj)
+
+
+def test_names_holding_objects_in_a_tuple_are_refused():
+    # the tuple node passes the node type check, its items are checked built
+    from sklearn.preprocessing import StandardScaler
+
+    dumped = dumps([StandardScaler(), pd.Index([1], name=("a", 1))])
+
+    def edit(schema):
+        estimator, index = schema["content"]
+        index["content"]["name"]["content"][1] = _reference(estimator)
+
+    with pytest.raises(ValueError, match="must be a str"):
+        _loads(_with_edited_schema(dumped, edit))
+
+
+@pytest.mark.parametrize(
+    "items", [list(np.array(["a", "b"])), [_Color.RED, "b"]], ids=["numpy", "enum"]
+)
+def test_string_arrays_of_str_subclasses_round_trip(items):
+    # saved as the plain strings they are, e.g. column labels taken from a
+    # numpy array on pandas 3
+    array = pd.array(items, dtype=pd.StringDtype("python"))
+    loaded = _loads(dumps(array))
+    assert loaded.tolist() == ["red" if x is _Color.RED else str(x) for x in items]
+    frame = pd.DataFrame([[1, 2]], columns=pd.Index(items, dtype="string"))
+    assert _loads(dumps(frame)).columns.tolist() == loaded.tolist()

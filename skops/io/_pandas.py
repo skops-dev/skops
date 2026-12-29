@@ -21,12 +21,14 @@ Values with a numpy dtype are stored as numpy arrays, everything else as lists
 of scalars, and strings with their missing values as a single JSON list, see
 :class:`_Strings`.
 
-The data of a pandas object, its values, codes, mask, columns or attrs, is
-its own: the writer saves arrays pandas shares between objects once for each,
-see :func:`_own_arrays`, and the loader refuses a file naming one for two
-objects, see ``_OWNED_ENTRIES``. Indexes and dtypes, which pandas does not
-change, may be shared. The attrs and names, which pandas deep copies, cannot
-hold the pandas objects whose copies start afresh, see ``_MAY_NOT_HOLD``.
+The data of a pandas object, its values, codes, mask or columns, is its own:
+the writer saves arrays pandas shares between objects once for each, see
+:func:`_own_arrays`, and the loader refuses a file naming one for two objects,
+see ``_OWNED_ENTRIES``. Indexes and dtypes, which pandas does not change, may
+be shared. pandas deep copies the ``attrs`` of a Series or DataFrame on most
+operations, and the names of an Index whenever it copies it: ``attrs`` are not
+supported, see ``_ATTRS_UNSUPPORTED``, and names are plain labels, see
+:func:`_is_label`.
 
 pandas is optional and slow to import, so ``skops.io`` does not import it. The
 ``get_state`` handlers are registered when the first pandas object is
@@ -82,10 +84,10 @@ import numpy as np
 from ._audit import Node, _check_node_type, get_tree
 from ._general import (
     ConstructorFromReduceNode,
-    DictNode,
     JsonNode,
     ListNode,
     ObjectNode,
+    TupleNode,
     object_get_state,
 )
 from ._numpy import NdArrayNode
@@ -222,43 +224,12 @@ def _pandas_state(
                 owned[key] = _own_arrays(value, save_context)
             value = owned[key]
         state_content[key] = get_state(value, save_context)
-        if key in _MAY_NOT_HOLD and _state_holds(
-            state_content[key], _MAY_NOT_HOLD[key][0], save_context
-        ):
-            raise UnsupportedTypeException(_MAY_NOT_HOLD[key][1])
     return {
         "__class__": class_name,
         "__module__": module,
         "__loader__": loader,
         "content": state_content,
     }
-
-
-def _state_holds(
-    state: Any, loaders: tuple[str, ...], save_context: SaveContext
-) -> bool:
-    """Whether ``state``, as written, holds an object of one of ``loaders``.
-
-    For the entries of _MAY_NOT_HOLD of an object, once saved. A reference to
-    an object still being saved counts too: those are the object and the
-    objects holding it, see ``get_state``, so the entry holds the object
-    itself, which the loaders refuse, see _check_holds_none. Objects of the
-    entry referring to themselves are saved by then. The state is a tree,
-    written once per occurrence, so this costs what is written.
-    """
-    stack = [state]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (list, tuple)):
-            stack.extend(node)
-        elif isinstance(node, dict):
-            if node.get("__loader__") in loaders or (
-                node.get("__loader__") == "CachedNode"
-                and node.get("__id__") in save_context.in_progress
-            ):
-                return True
-            stack.extend(node.values())
-    return False
 
 
 def _own_arrays(value: Any, save_context: SaveContext) -> Any:
@@ -410,23 +381,66 @@ def _numpy_1d(values: Any, what: str) -> np.ndarray:
     return values
 
 
+def _is_label(value: Any) -> bool:
+    # Whether ``value`` may be the name of an Index or Series: an immutable
+    # scalar, or a tuple of them, which pandas' deep copies return as they
+    # are. pandas deep copies the names of an Index afresh whenever it copies
+    # it, so a name holding other objects, e.g. an estimator, would be copied
+    # once per Index naming it, and once per level if it held Indexes itself.
+    import pandas as pd
+
+    if type(value) is tuple:
+        return all(_is_label(item) for item in value)
+    return (
+        value is None
+        or value is pd.NA
+        or value is pd.NaT
+        or type(value) in (str, int, float, bool, pd.Timestamp, pd.Timedelta)
+        or (isinstance(value, np.generic) and value.dtype.kind in "biufcUSMm")
+    )
+
+
+_LABEL_MESSAGE = (
+    "The name of a pandas Index or Series must be a str, a number, a bool,"
+    " None, a numpy scalar, a Timestamp, a Timedelta, NA or NaT, or a tuple of"
+    " these"
+)
+
+
+def _check_name(obj: Any) -> None:
+    if not _is_label(obj.name):
+        raise UnsupportedTypeException(
+            f"{_LABEL_MESSAGE}, got {get_module(type(obj.name))}."
+            f"{type(obj.name).__name__}."
+        )
+
+
 def index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    _check_name(obj)
     content = {"values": _values(obj), "name": obj.name}
     return _pandas_state(obj, "PandasIndexNode", content, save_context)
 
 
 def range_index_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    _check_name(obj)
     content = {"start": obj.start, "stop": obj.stop, "step": obj.step, "name": obj.name}
     return _pandas_state(obj, "PandasRangeIndexNode", content, save_context)
 
 
+_ATTRS_UNSUPPORTED = (
+    "The attrs of a pandas Series or DataFrame are not supported: pandas deep"
+    " copies them on most operations, into every column, row or group it hands"
+    " out, so that what they hold would be copied over and over. Clear them"
+    " before saving, e.g. with obj.attrs = {}."
+)
+
+
 def _frame_content(obj: Any) -> dict[str, Any]:
-    # The metadata of a Series or DataFrame: ``attrs``, a dict of anything,
-    # and the one flag pandas has.
-    return {
-        "attrs": dict(obj.attrs),
-        "allows_duplicate_labels": obj.flags.allows_duplicate_labels,
-    }
+    # The metadata of a Series or DataFrame: the one flag pandas has. Their
+    # ``attrs`` are not supported, see _ATTRS_UNSUPPORTED.
+    if obj.attrs:
+        raise UnsupportedTypeException(_ATTRS_UNSUPPORTED)
+    return {"allows_duplicate_labels": obj.flags.allows_duplicate_labels}
 
 
 def _with_frame_content(obj: Any, content: dict[str, Any]) -> Any:
@@ -439,11 +453,11 @@ def _with_frame_content(obj: Any, content: dict[str, Any]) -> Any:
     if not allows_duplicate_labels:
         # raises if the labels are not unique
         obj = obj.set_flags(allows_duplicate_labels=False)
-    obj.attrs = content["attrs"]
     return obj
 
 
 def series_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    _check_name(obj)
     content = {
         "values": _values(obj),
         "index": obj.index,
@@ -454,15 +468,8 @@ def series_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
 
 
 def dataframe_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    import pandas as pd
-
     # Columns sharing one array are each written on their own, see _own_arrays.
-    # They are taken from a frame without the attrs, which pandas from 2.2 on
-    # deep copies into each column taken from the frame itself. The
-    # constructor leaves them out on every version so far; cleared anyway.
-    bare = pd.DataFrame(obj, copy=False)
-    bare.attrs = {}
-    data = [_values(bare.iloc[:, i]) for i in range(bare.shape[1])]
+    data = [_values(obj.iloc[:, i]) for i in range(obj.shape[1])]
     content = {
         "columns": obj.columns,
         "index": obj.index,
@@ -568,7 +575,15 @@ def extension_array_get_state(obj: Any, save_context: SaveContext) -> dict[str, 
     # refused before the conversion below, which costs a Python object per item
     _supported_name(obj, "PandasStringArrayNode", name)
     values = obj.to_numpy(dtype=object, na_value=None)
-    content = {"values": _strings_or_array(values), "dtype": obj.dtype}
+    # A string array may hold subclasses of str, e.g. numpy strings or the
+    # members of a str enum, saved as the plain strings they are.
+    items = [
+        str.__str__(item) if isinstance(item, str) and type(item) is not str else item
+        for item in values.tolist()
+    ]
+    if all(_is_string_item(item) for item in items):
+        values = _Strings(items)
+    content = {"values": values, "dtype": obj.dtype}
     return _pandas_state(obj, "PandasStringArrayNode", content, save_context, name=name)
 
 
@@ -651,75 +666,19 @@ _OWNED_ARRAYS = object()
 # the same for the writer, under which _pandas_state keeps the owned entries
 # it prepared for each object
 _PREPARED_DATA = object()
-# and under which the loaders keep the nodes _check_holds_none visited, for
-# each entry of _MAY_NOT_HOLD
-_CHECKED = object()
-
-# The entries which may not hold some pandas objects, with the loaders of
-# these objects and the message of the refusal. pandas deep copies the
-# ``attrs`` of a Series or DataFrame on most operations, and the names of an
-# Index when it is copied, each with a deep copy of its own, which a Series
-# or DataFrame in the attrs, or an Index in the names, starts afresh: objects
-# a file shares between them, a few bytes each, would be copied once per path
-# to them, a number doubling with each level. A Series' name, which pandas
-# gives to the Index of a frame's columns, follows the same rule.
-_MAY_NOT_HOLD = {
-    "attrs": (
-        ("PandasSeriesNode", "PandasDataFrameNode"),
-        "The attrs of a pandas Series or DataFrame cannot hold a Series or a"
-        " DataFrame, nor an object holding them.",
-    ),
-    "name": (
-        (
-            "PandasSeriesNode",
-            "PandasDataFrameNode",
-            "PandasIndexNode",
-            "PandasRangeIndexNode",
-        ),
-        "The name of a pandas Index or Series cannot hold an Index, a Series or"
-        " a DataFrame, nor an object holding them.",
-    ),
-}
 
 # The entries holding the data of a pandas object, each node of which, or of
 # the list it holds, belongs to that object alone: a file naming one array for
 # many objects through its ``__id__`` costs nothing, while pandas may copy it
 # for each, e.g. to convert strings or codes, or to consolidate the columns of
-# a DataFrame, and copies the ``attrs`` dict into each object. Whatever the
-# node claims to be, since a JSON node declared as a ``str`` may hold a list.
-# The writer writes them so, see _own_arrays, and writes a new ``attrs`` dict
-# for each object. Other entries, e.g. an index or the dtype, may be shared:
-# they are built once, and pandas does not change them.
-_OWNED_ENTRIES = ("values", "codes", "mask", "data", "attrs")
+# a DataFrame. Whatever the node claims to be, since a JSON node declared as a
+# ``str`` may hold a list. The writer writes them so, see _own_arrays. Other
+# entries, e.g. an index or the dtype, may be shared: they are built once, and
+# pandas does not change them.
+_OWNED_ENTRIES = ("values", "codes", "mask", "data")
 
 # the end of the messages of the loaders' errors
 _CORRUPTED = "This is probably due to a corrupted or a malicious file."
-
-
-def _check_holds_none(entry: Node, key: str, seen: set[int]) -> None:
-    # See _MAY_NOT_HOLD. Run when the object is built, when every node of the
-    # file is complete, including those still being read when the object was:
-    # its entry may refer to an object that holds it. ``seen`` is shared by
-    # the objects of a file for each entry, so that every node is visited
-    # once, and this costs what the file holds, whatever the objects it
-    # shares; the load stops at the first object found.
-    loaders, message = _MAY_NOT_HOLD[key]
-    stack: list[Any] = [entry]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (list, tuple)):
-            stack.extend(node)
-            continue
-        if isinstance(node, dict):
-            stack.extend(node.values())
-            continue
-        if not isinstance(node, Node) or id(node) in seen:
-            continue
-        seen.add(id(node))
-        if type(node).__name__ in loaders:
-            raise ValueError(f"{message} {_CORRUPTED}")
-        stack.extend(node.children.values())
-        stack.append(getattr(node, "cached", None))
 
 
 class _PandasNode(Node):
@@ -840,12 +799,10 @@ class _PandasNode(Node):
         return _public_name(type(obj))
 
     def _construct(self):
-        checked = cast(Any, self._load_context.memo).setdefault(_CHECKED, {})
-        for key in _MAY_NOT_HOLD.keys() & self.content.keys():
-            _check_holds_none(self.content[key], key, checked.setdefault(key, set()))
-        # The children first: their errors, e.g. of a trusted object in the
-        # attrs of a Series, are their own.
-        self._construct_content()
+        # The children first: their errors are their own.
+        content = self._construct_content()
+        if "name" in content and not _is_label(content["name"]):
+            raise ValueError(f"{_LABEL_MESSAGE}. {_CORRUPTED}")
         try:
             obj = self._build()
         except (TypeError, NotImplementedError, OverflowError, ValueError) as err:
@@ -879,7 +836,7 @@ class PandasIndexNode(_PandasNode):
     )
 
     def _allowed_types(self) -> dict[str, tuple[type[Node], ...] | None]:
-        return {"values": _VALUES_NODES, "name": None}
+        return {"values": _VALUES_NODES, "name": _NAME_NODES}
 
     def _build(self):
         import pandas as pd
@@ -911,7 +868,7 @@ class PandasRangeIndexNode(_PandasNode):
             "start": (JsonNode,),
             "stop": (JsonNode,),
             "step": (JsonNode,),
-            "name": None,
+            "name": _NAME_NODES,
         }
 
     def _build(self):
@@ -939,8 +896,7 @@ class PandasSeriesNode(_PandasNode):
         return {
             "values": _VALUES_NODES,
             "index": _INDEX_NODES,
-            "name": None,
-            "attrs": (DictNode,),
+            "name": _NAME_NODES,
             "allows_duplicate_labels": (JsonNode,),
         }
 
@@ -970,7 +926,6 @@ class PandasDataFrameNode(_PandasNode):
             "columns": _INDEX_NODES,
             "index": _INDEX_NODES,
             "data": (ListNode,),
-            "attrs": (DictNode,),
             "allows_duplicate_labels": (JsonNode,),
         }
 
@@ -1294,6 +1249,17 @@ _ARRAY_NODES = (
 # values must be an array, see _array_values.
 _VALUES_NODES = (*_ARRAY_NODES, ObjectNode, ConstructorFromReduceNode)
 _INDEX_NODES = (PandasIndexNode, PandasRangeIndexNode)
+# The node types a name may be stored as, see _is_label, which checks the
+# built name, e.g. the items of a tuple.
+_NAME_NODES = (
+    JsonNode,
+    NdArrayNode,
+    TupleNode,
+    PandasTimestampNode,
+    PandasTimedeltaNode,
+    PandasNANode,
+    PandasNaTNode,
+)
 
 
 _registered = False

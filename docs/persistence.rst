@@ -302,12 +302,14 @@ The dtypes are kept, including the missing value of a string dtype,
 with ``NaN`` as missing value load as object arrays on pandas 2.0, and on 2.1
 and 2.2 without pyarrow. The storage of a string dtype, python or pyarrow, is
 kept when pyarrow is installed, except that pandas 2.1 and 2.2 have strings
-with ``NaN`` as missing value only with pyarrow storage. The ``attrs`` and
-``flags`` of a ``Series`` or ``DataFrame`` are kept too, though ``attrs`` cannot
-hold a ``Series`` or a ``DataFrame``, nor an object holding one, e.g. the dict
-or estimator holding the object itself, which pandas would copy on most
-operations; for the same reason, the name of an ``Index`` or ``Series`` cannot
-hold an ``Index``, a ``Series`` or a ``DataFrame``. The ``freq`` of an index is not kept, since restoring it would call
+with ``NaN`` as missing value only with pyarrow storage. The ``flags`` of a
+``Series`` or ``DataFrame`` are kept too. Their ``attrs`` are not supported:
+pandas deep copies them on most operations, into every column, row or group it
+hands out, so a ``Series`` or ``DataFrame`` with ``attrs`` cannot be saved;
+clear them first, e.g. with ``obj.attrs = {}``. For the same reason, the name
+of an ``Index`` or ``Series`` must be a plain label: a ``str``, a number, a
+``bool``, ``None``, a numpy scalar, a ``Timestamp``, a ``Timedelta``,
+``pandas.NA`` or ``pandas.NaT``, or a tuple of these. The ``freq`` of an index is not kept, since restoring it would call
 pandas' offset constructors with arguments from the file. Arrays pandas shares
 between objects, e.g. a ``Series`` built over a numpy array without a copy, or
 two columns of a
