@@ -138,12 +138,11 @@ def dict_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
             # convert numpy value to python object
             key = key.item()
         if not (key is None or isinstance(key, (str, int, float))):
-            # what json.dumps raises when writing the schema, raised before the
-            # key's type is saved, which may itself be refused, e.g. a pandas
-            # Timestamp, whose class cannot be saved
-            raise TypeError(
-                f"keys must be str, int, float, bool or None, not {type(key).__name__}"
-            )
+            # json.dumps refuses the key when writing the schema; let it raise
+            # its own error now, before the key's type is saved, which may
+            # itself be refused, e.g. a pandas Timestamp, whose class cannot be
+            # saved
+            json.dumps({key: None})
         # Keys are written as JSON strings, so e.g. 1 and "1", True and "true",
         # or two NaN keys would be written as the same key, and only one of
         # them read back, which ``DictNode`` refuses as a corrupted file.

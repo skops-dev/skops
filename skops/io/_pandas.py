@@ -78,7 +78,7 @@ from typing import Any, cast
 
 import numpy as np
 
-from ._audit import Node, _check_node_type, defer_tree_check, get_tree
+from ._audit import Node, _check_node_type, get_tree
 from ._general import (
     ConstructorFromReduceNode,
     DictNode,
@@ -227,12 +227,38 @@ def _pandas_state(
             state_content[key] = get_state(value, save_context)
         finally:
             memo[_IN_ATTRS] -= key == "attrs"
+        if key == "attrs" and _refers_to_saving(state_content[key], save_context):
+            raise UnsupportedTypeException(_ATTRS_MESSAGE)
     return {
         "__class__": class_name,
         "__module__": module,
         "__loader__": loader,
         "content": state_content,
     }
+
+
+def _refers_to_saving(state: Any, save_context: SaveContext) -> bool:
+    """Whether ``state`` refers to an object still being saved.
+
+    For the state of the ``attrs`` of an object, once saved: the objects still
+    being saved are that object and those holding it, see ``get_state``, so
+    such attrs hold the object, which the loaders refuse, see _check_attrs.
+    Objects of the attrs referring to themselves are saved by then. The state
+    is a tree, written once per occurrence, so this costs what is written.
+    """
+    stack = [state]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            if (
+                node.get("__loader__") == "CachedNode"
+                and node.get("__id__") in save_context.in_progress
+            ):
+                return True
+            stack.extend(node.values())
+    return False
 
 
 def _own_arrays(value: Any, save_context: SaveContext) -> Any:
@@ -533,12 +559,10 @@ def extension_array_get_state(obj: Any, save_context: SaveContext) -> dict[str, 
             "StringArray" if storage == "python" else "ArrowStringArray"
         )
     # refused before the conversion below, which costs a Python object per item
-    _supported_name(obj, "PandasExtensionArrayNode", name)
+    _supported_name(obj, "PandasStringArrayNode", name)
     values = obj.to_numpy(dtype=object, na_value=None)
     content = {"values": _strings_or_array(values), "dtype": obj.dtype}
-    return _pandas_state(
-        obj, "PandasExtensionArrayNode", content, save_context, name=name
-    )
+    return _pandas_state(obj, "PandasStringArrayNode", content, save_context, name=name)
 
 
 def extension_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -549,7 +573,7 @@ def extension_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, 
 
     if isinstance(obj, pd.ArrowDtype):
         raise UnsupportedTypeException(_ARROW_UNSUPPORTED)
-    return _pandas_state(obj, "PandasExtensionDtypeNode", {}, save_context)
+    return _pandas_state(obj, "PandasStatelessDtypeNode", {}, save_context)
 
 
 def string_dtype_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
@@ -622,8 +646,8 @@ _OWNED_ARRAYS = object()
 _PREPARED_DATA = object()
 # and under which it counts the ``attrs`` being saved, see _ATTRS_MESSAGE
 _IN_ATTRS = object()
-# the ``attrs`` nodes read so far, checked together once the tree is read
-_ATTRS_NODES = object()
+# and under which the loaders keep the nodes _check_attrs visited
+_ATTRS_SEEN = object()
 
 # The loaders of the objects with ``attrs``, which may not hold such objects:
 # pandas deep copies ``attrs`` on most operations, and a Series or DataFrame
@@ -650,13 +674,14 @@ _OWNED_ENTRIES = ("values", "codes", "mask", "data", "attrs")
 _CORRUPTED = "This is probably due to a corrupted or a malicious file."
 
 
-def _check_attrs(attrs: list[Node]) -> None:
-    # See _WITH_ATTRS. Run once the tree is read, when every node is complete,
-    # for all the ``attrs`` of the file together, so that every node is
-    # visited once, and this costs what the file holds, whatever the objects
-    # it shares.
-    seen: set[int] = set()
-    stack: list[Any] = list(attrs)
+def _check_attrs(attrs: Node, seen: set[int]) -> None:
+    # See _WITH_ATTRS. Run when the object is built, when every node of the
+    # file is complete, including those still being read when the object was:
+    # its attrs may refer to an object that holds it. ``seen`` is shared by all
+    # the objects of a file, so that every node is visited once, and this costs
+    # what the file holds, whatever the objects it shares; the load stops at
+    # the first Series or DataFrame found.
+    stack: list[Any] = [attrs]
     while stack:
         node = stack.pop()
         if isinstance(node, list):
@@ -732,14 +757,15 @@ class _PandasNode(Node):
             for key, value in state["content"].items()
         }
         self.children = dict(self.content)
-        if "attrs" in self.content:
-            memo = cast(Any, load_context.memo)
-            if _ATTRS_NODES not in memo:
-                memo[_ATTRS_NODES] = attrs = []
-                defer_tree_check(load_context, lambda: _check_attrs(attrs))
-            memo[_ATTRS_NODES].append(self.content["attrs"])
         for key, item_types in self._list_item_types().items():
-            for node in cast(ListNode, self.content[key]).content:
+            # None for a list still being read, named again by its ``__id__``
+            items = getattr(self.content[key], "content", None)
+            if not isinstance(items, list):
+                raise ValueError(
+                    f"The {key} of {self.module_name}.{self.class_name} must be"
+                    f" a list. {_CORRUPTED}"
+                )
+            for node in items:
                 _check_node_type(type(node), item_types)
         self._check_own_arrays()
 
@@ -791,6 +817,9 @@ class _PandasNode(Node):
         return _public_name(type(obj))
 
     def _construct(self):
+        if "attrs" in self.content:
+            memo = cast(Any, self._load_context.memo)
+            _check_attrs(self.content["attrs"], memo.setdefault(_ATTRS_SEEN, set()))
         # The children first: their errors, e.g. of a trusted object in the
         # attrs of a Series, are their own.
         self._construct_content()
@@ -981,6 +1010,16 @@ class PandasNumpyBackedArrayNode(_PandasNode):
         return pd.array(values, copy=False)
 
 
+def _check_scalar_unit(value: Any, what: str) -> None:
+    # as _check_item_size for arrays: pandas converts other units, differently
+    # across versions, or refuses them, and skops writes none of them
+    if not value.dtype.isnative or np.datetime_data(value.dtype) not in _UNITS:
+        raise ValueError(
+            f"The value of a {what} has an unsupported unit, {value.dtype}. This"
+            " is probably due to a corrupted or a malicious file."
+        )
+
+
 class PandasTimestampNode(_PandasNode):
     _classes = ("Timestamp",)
 
@@ -996,6 +1035,7 @@ class PandasTimestampNode(_PandasNode):
                 "The value of a Timestamp must be a numpy datetime64. This is"
                 " probably due to a corrupted or a malicious file."
             )
+        _check_scalar_unit(content["value"], "Timestamp")
         return pd.Timestamp(content["value"])
 
 
@@ -1014,6 +1054,7 @@ class PandasTimedeltaNode(_PandasNode):
                 "The value of a Timedelta must be a numpy timedelta64. This is"
                 " probably due to a corrupted or a malicious file."
             )
+        _check_scalar_unit(value, "Timedelta")
         return pd.Timedelta(value)
 
 
@@ -1080,7 +1121,7 @@ class PandasCategoricalNode(_PandasNode):
 _STRING_ARRAYS = ("StringArray", "ArrowStringArray")
 
 
-class PandasExtensionArrayNode(_PandasNode):
+class PandasStringArrayNode(_PandasNode):
     # The string arrays, built by ``pd.array`` from their dtype, whose node is
     # audited itself.
     _module = "pandas.arrays"
@@ -1132,7 +1173,7 @@ class PandasExtensionArrayNode(_PandasNode):
         return built
 
 
-class PandasExtensionDtypeNode(_PandasNode):
+class PandasStatelessDtypeNode(_PandasNode):
     # The dtypes without state, built from their class alone.
     _classes = (
         "Int8Dtype",
@@ -1221,7 +1262,7 @@ _ARRAY_NODES = (
     PandasNumpyBackedArrayNode,
     PandasMaskedArrayNode,
     PandasCategoricalNode,
-    PandasExtensionArrayNode,
+    PandasStringArrayNode,
 )
 # The values of an Index, a Series or a DataFrame column may also be the
 # extension array of another library, saved the generic way, see
@@ -1316,8 +1357,8 @@ NODE_TYPE_MAPPING = {
     ("PandasNaTNode", PROTOCOL): PandasNaTNode,
     ("PandasMaskedArrayNode", PROTOCOL): PandasMaskedArrayNode,
     ("PandasCategoricalNode", PROTOCOL): PandasCategoricalNode,
-    ("PandasExtensionArrayNode", PROTOCOL): PandasExtensionArrayNode,
-    ("PandasExtensionDtypeNode", PROTOCOL): PandasExtensionDtypeNode,
+    ("PandasStringArrayNode", PROTOCOL): PandasStringArrayNode,
+    ("PandasStatelessDtypeNode", PROTOCOL): PandasStatelessDtypeNode,
     ("PandasStringDtypeNode", PROTOCOL): PandasStringDtypeNode,
     ("PandasCategoricalDtypeNode", PROTOCOL): PandasCategoricalDtypeNode,
 }

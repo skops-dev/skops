@@ -319,7 +319,7 @@ def test_dtype_node_refuses_other_classes(module, class_name):
     imported = set(sys.modules)
     with pytest.raises(
         ValueError,
-        match="not a class PandasExtensionDtypeNode|only be loaded by|not supported",
+        match="not a class PandasStatelessDtypeNode|only be loaded by|not supported",
     ):
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
     assert module == "pandas" or module in imported or module not in sys.modules
@@ -451,7 +451,7 @@ def test_array_node_refuses_other_classes():
         schema["__module__"], schema["__class__"] = "pandas", "DataFrame"
 
     with pytest.raises(
-        ValueError, match="not a class PandasExtensionArrayNode|only be loaded by"
+        ValueError, match="not a class PandasStringArrayNode|only be loaded by"
     ):
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
@@ -2074,7 +2074,7 @@ def test_attrs_referring_to_series_are_refused(in_list):
                 "content": [ref],
                 "__id__": -4,
             }
-        attrs["content"] = {"a": ref, "b": _reference(first)}
+        attrs["content"] = {"a": ref}
         attrs["key_types"] = {
             "__class__": "list",
             "__module__": "builtins",
@@ -2086,13 +2086,12 @@ def test_attrs_referring_to_series_are_refused(in_list):
                     "__loader__": "TypeNode",
                     "__id__": -2,
                 },
-            ]
-            * 2,
+            ],
             "__id__": -3,
         }
 
     with pytest.raises(ValueError, match="cannot hold a Series"):
-        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+        _loads(_with_edited_schema(dumped, edit))
 
 
 def test_index_of_fixed_width_bytes_is_refused():
@@ -2177,31 +2176,93 @@ def test_attrs_dict_named_by_many_objects_is_refused():
         get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
-def test_attrs_are_checked_once_for_the_whole_file(monkeypatch):
-    # every attrs node of the file in one walk, so that attrs sharing a
-    # subtree do not cost objects times its size
+def test_attrs_nodes_are_visited_once_per_load(monkeypatch):
+    # attrs sharing a subtree do not cost objects times its size: the nodes
+    # visited are kept for the whole load
     from skops.io import _pandas
 
-    calls = []
+    added = []
     check = _pandas._check_attrs
 
-    def spy(attrs):
-        calls.append(len(attrs))
-        check(attrs)
+    def spy(attrs, seen):
+        before = len(seen)
+        check(attrs, seen)
+        added.append(len(seen) - before)
 
     monkeypatch.setattr(_pandas, "_check_attrs", spy)
-    shared = list(range(10))
+    shared = [float(i) for i in range(50)]
     objects = []
     for i in range(5):
         series = pd.Series([float(i)])
         series.attrs = {"shared": shared}
         objects.append(series)
-    dumped = dumps(objects)
-    get_untrusted_types(data=dumped)
-    assert calls == [5]
-    loaded = loads(dumped, trusted=TRUSTED)
-    assert calls == [5, 5]
+    loaded = _loads(dumps(objects))
+    assert added[0] > 50
+    assert all(n < 10 for n in added[1:]), added
     assert [s.attrs["shared"] for s in loaded] == [shared] * 5
+
+
+def test_attrs_referring_to_themselves_round_trip():
+    # a cycle within the attrs, which hold no Series
+    cyclic: list = [1.0]
+    cyclic.append(cyclic)
+    series = pd.Series([1.0])
+    series.attrs = {"cyclic": cyclic}
+    loaded = _loads(dumps(series))
+    assert loaded.attrs["cyclic"][1] is loaded.attrs["cyclic"]
+
+
+@pytest.mark.parametrize("holder", ["dict", "list", "attrs"])
+def test_attrs_referring_to_an_object_holding_them_cannot_be_saved(holder):
+    # the attrs would hold the Series, which the loaders refuse
+    series = pd.Series([1.0])
+    if holder == "dict":
+        outer: dict | list | pd.Series = {}
+        series.attrs = {"parent": outer}
+        outer["s"] = series
+    elif holder == "list":
+        outer = []
+        series.attrs = {"parent": outer}
+        outer.append(series)
+    else:
+        outer = series
+        series.attrs = {"self": [series]}
+    with pytest.raises(UnsupportedTypeException, match="cannot hold a Series"):
+        dumps(outer)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.datetime64(5, "10ns"),
+        np.datetime64(1, "ps"),
+        np.datetime64(1, "Y"),
+        np.timedelta64(5, "10ns"),
+        np.timedelta64(1, "Y"),
+        np.timedelta64(1, "as"),
+    ],
+)
+def test_scalars_of_other_units_are_refused(value):
+    # pandas converts them, differently across versions, or refuses them
+    kind = "Timestamp" if value.dtype.kind == "M" else "Timedelta"
+    obj = pd.Timestamp("2024-01-01") if kind == "Timestamp" else pd.Timedelta(1)
+    dumped = dumps(obj)
+
+    def edit(schema, files):
+        files[schema["content"]["value"]["file"]] = _npy(np.array(value))
+
+    with pytest.raises(ValueError, match="unsupported unit"):
+        _loads(_with_edited_files(dumped, edit))
+
+
+def test_frame_data_naming_a_list_being_read_is_refused():
+    dumped = dumps([pd.DataFrame({"a": [1.0]})])
+
+    def edit(schema):
+        schema["content"][0]["content"]["data"] = _reference(schema)
+
+    with pytest.raises(ValueError, match="must be a list"):
+        get_untrusted_types(data=_with_edited_schema(dumped, edit))
 
 
 def test_attrs_referring_to_an_enclosing_object_are_refused():
@@ -2222,4 +2283,4 @@ def test_attrs_referring_to_an_enclosing_object_are_refused():
         ]
 
     with pytest.raises(ValueError, match="cannot hold a Series"):
-        get_untrusted_types(data=_with_edited_schema(dumped, edit))
+        _loads(_with_edited_schema(dumped, edit))
