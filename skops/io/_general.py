@@ -381,42 +381,28 @@ def _immutable_value(obj: Any) -> tuple[Any, ...]:
 def _fallback_reduce(obj: Any) -> _Reduced:
     """How an object is saved when ``_reduce`` cannot use its reduce value.
 
-    It is created with ``__new__``, with the value of an immutable built-in
-    type it derives from, and given its ``__getstate__`` or ``__dict__``. A
-    list or dict (subclass) also keeps its items, which ``_reduce`` could not
-    read when the reduce of the object raises; so does a bytearray (subclass),
-    whose bytes are added to it with ``extend``. A tuple subclass whose
-    ``__new__`` takes one argument per item, e.g. a named tuple, gets its items
-    that way.
+    It is created with ``__new__`` and given its ``__getstate__`` or
+    ``__dict__``, plus the data of the built-in type it derives from, if any,
+    see ``_add_builtin_value``. Nothing of the object's class is called.
     """
-    if isinstance(obj, bytearray):
-        # read through the buffer, which an override of ``__iter__`` does not change
-        listitems: list[Any] | None = memoryview(obj).tolist()
-    else:
-        listitems = list(obj) if isinstance(obj, list) else None
-    dictitems = list(obj.items()) if isinstance(obj, dict) else None
+    cls = type(obj)
+    state = _default_state(obj)
     if isinstance(obj, defaultdict):
-        reduced = _new_defaultdict(obj, state=_default_state(obj), dictitems=dictitems)
+        reduced = _new_defaultdict(obj, state=state, dictitems=list(dict.items(obj)))
     else:
-        reduced = _Reduced(
-            call="new",
-            args=_immutable_value(obj),
-            state=_default_state(obj),
-            listitems=listitems,
-            dictitems=dictitems,
-        )
-        if isinstance(obj, tuple) and not _rebuilds_value(obj, reduced):
-            reduced.args = tuple(tuple.__iter__(obj))
+        reduced = _Reduced(call="new", state=state)
+        base = _builtin_base(cls)
+        if base is not None:
+            _add_builtin_value(obj, base, reduced)
     _check_fallback(obj, reduced)
     return reduced
 
 
-def _value_base(cls: type) -> type | None:
-    """The built-in base whose ``==`` compares the value ``cls`` derives from.
+def _builtin_base(cls: type) -> type | None:
+    """The first class in the MRO of ``cls`` not written in Python.
 
-    It is the first class in the MRO not written in Python. ``None`` if that is
-    ``object``, or a class compared by identity, e.g. a Cython class: their
-    data, if any, is in the state, which the fallback saves.
+    ``None`` if that is ``object``, or a class whose instances are compared by
+    identity, e.g. a Cython class: their data, if any, is in their state.
     """
     for base in cls.__mro__:
         if not _defined_in_python(base):
@@ -435,32 +421,56 @@ def _defined_in_python(cls: type) -> bool:
 
 _HEAP_TYPE = 1 << 9  # Py_TPFLAGS_HEAPTYPE
 _IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
+_IMMUTABLE_BASES = (tuple, frozenset, str, bytes, int, float, complex)
 
 
-def _rebuilds_value(obj: Any, reduced: _Reduced) -> bool:
-    """Whether ``reduced`` gives back the value of the built-in ``obj`` derives from.
+def _add_builtin_value(obj: Any, base: type, reduced: _Reduced) -> None:
+    """Add the data ``obj`` holds as an instance of the built-in ``base``.
 
-    The object is created and given its items the way ``ObjectNode`` does
-    with ``call: "new"``, and compared with the ``==`` of that built-in. An
-    object whose built-in has no such ``==`` counts as rebuilt.
+    The items of a list or dict, the bytes of a bytearray, and the value of an
+    immutable type, which is passed to ``__new__``, are read with the methods
+    of ``base``, which an override in the class of ``obj`` does not change.
+    The value of an immutable type is only saved if the class creates it like
+    ``base`` does, or like a named tuple, one argument per item. Any other
+    data the base keeps outside of a ``__dict__``, e.g. the items of a
+    ``deque``, cannot be saved and the object is refused; nothing of the
+    object's class is called to find out.
     """
-    base = _value_base(type(obj))
-    if base is None:
-        return True
-    try:
-        instance = type(obj).__new__(type(obj), *reduced.args)
-        if reduced.listitems:
-            if hasattr(instance, "extend"):
-                instance.extend(reduced.listitems)
-            else:
-                for item in reduced.listitems:
-                    instance.append(item)
-        for key, value in reduced.dictitems or ():
-            instance[key] = value
-        # the ``==`` of the built-in, which an override in ``cls`` does not change
-        return getattr(base, "__eq__")(instance, obj) is True
-    except Exception:
-        return False
+    cls = type(obj)
+    if base is list:
+        reduced.listitems = list(list.__iter__(obj))
+    elif base is bytearray:
+        reduced.listitems = memoryview(obj).tolist()
+    elif issubclass(base, dict):
+        # e.g. ``OrderedDict``, whose order its own ``items`` gives
+        reduced.dictitems = list(getattr(base, "items")(obj))
+    elif base in _IMMUTABLE_BASES:
+        if cls.__new__ is base.__new__:
+            reduced.args = _immutable_value(obj)
+        elif base is tuple and _has_named_tuple_new(cls):
+            reduced.args = tuple(tuple.__iter__(obj))
+        else:
+            raise UnsupportedTypeException(
+                f"Objects of type {cls.__name__} are not supported, since they"
+                " reduce to a call skops does not use, and their __new__ does"
+                f" not take the value of {base.__name__}."
+            )
+    elif not base.__dictoffset__:
+        raise UnsupportedTypeException(
+            f"Objects of type {cls.__name__} are not supported, since they"
+            " reduce to a call skops does not use, and the data of"
+            f" {base.__name__} they hold cannot be saved without it."
+        )
+
+
+def _has_named_tuple_new(cls: type) -> bool:
+    # The ``__new__`` a named tuple class is created with, which takes one
+    # argument per field, not overridden by a subclass.
+    for klass in cls.__mro__:
+        if "_fields" in vars(klass) and "__new__" in vars(klass):
+            new = vars(klass)["__new__"]
+            return cls.__new__ is getattr(new, "__func__", new)
+    return False
 
 
 def _check_fallback(obj: Any, reduced: _Reduced) -> None:
@@ -469,11 +479,8 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
     A class which cannot be found by its module and name, such as the one of
     ``...`` or ``NotImplemented``, cannot be loaded at all. An object which
     reduces to some other callable, holds nothing ``_fallback_reduce`` saves,
-    and cannot be created by ``__new__`` alone, e.g. ``array.array`` or
-    ``re.Pattern``, would fail when it is loaded. An object derived from a
-    built-in value or container the fallback cannot carry, e.g. the items of a
-    ``deque`` or ``set`` subclass or the value of a ``str`` subclass whose
-    ``__new__`` takes other arguments, would load with another value.
+    and cannot be created by ``__new__`` alone, e.g. ``re.Pattern``, would
+    fail when it is loaded.
     """
     cls = type(obj)
     module = sys.modules.get(get_module(cls))
@@ -482,27 +489,17 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
             f"Objects of type {cls.__name__} are not supported, since the type"
             f" cannot be found as {get_module(cls)}.{cls.__name__} when loading."
         )
-    carries_nothing = (
-        not reduced.args
-        and reduced.state is None
-        and reduced.listitems is None
-        and reduced.dictitems is None
-    )
-    if carries_nothing:
-        try:
-            cls.__new__(cls)  # pyrefly: ignore[no-matching-overload]
-        except Exception as err:
-            raise UnsupportedTypeException(
-                f"Objects of type {cls.__name__} are not supported, since they"
-                " reduce to a call skops does not use, and cannot be created"
-                " without it."
-            ) from err
-    if reduced.call == "new" and not _rebuilds_value(obj, reduced):
+    if reduced.args or reduced.state is not None or reduced.listitems is not None:
+        return
+    if reduced.dictitems is not None:
+        return
+    try:
+        cls.__new__(cls)  # pyrefly: ignore[no-matching-overload]
+    except Exception as err:
         raise UnsupportedTypeException(
             f"Objects of type {cls.__name__} are not supported, since they reduce"
-            " to a call skops does not use, and their value cannot be saved"
-            " without it."
-        )
+            " to a call skops does not use, and cannot be created without it."
+        ) from err
 
 
 def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:

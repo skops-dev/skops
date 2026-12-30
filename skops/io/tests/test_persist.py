@@ -9,6 +9,7 @@ import os
 import re
 import struct
 import sys
+import types
 import warnings
 from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
 from datetime import datetime, time, timedelta, timezone
@@ -2809,8 +2810,106 @@ def test_value_the_fallback_cannot_save_is_refused(obj):
     # which are. Saving raises instead of writing a file which loads another
     # value, or fails to load.
     obj.x = 1
-    with pytest.raises(UnsupportedTypeException, match="value cannot be saved"):
+    with pytest.raises(UnsupportedTypeException, match="are not supported"):
         dumps(obj)
+
+
+class OneFieldNamedTupleReduceRaises(NamedTuple):
+    a: object
+
+    __reduce_ex__ = _raise_type_error  # type: ignore[assignment]
+
+
+def test_one_field_named_tuple_without_usable_reduce_keeps_its_value():
+    # A NumPy value, which ``==`` with a list of it broadcasts, still gets the
+    # named tuple's one argument per field, not the list of its items.
+    obj = OneFieldNamedTupleReduceRaises(np.int64(5))
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is OneFieldNamedTupleReduceRaises
+    assert type(loaded_obj.a) is np.int64
+    assert loaded_obj.a == 5
+
+
+class CountsNew(list):
+    calls = 0
+
+    def __new__(cls, *args, **kwargs):
+        cls.calls += 1
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+def test_fallback_calls_nothing_of_the_class_when_saving():
+    obj = CountsNew([1, 2])
+    CountsNew.calls = 0
+    data = dumps(obj)
+    assert CountsNew.calls == 0
+    assert obj == [1, 2]
+    loaded_obj = loads(data, trusted=[CountsNew])
+    assert loaded_obj == [1, 2]
+
+
+class NamespaceReduceRaises(types.SimpleNamespace):
+    __reduce_ex__ = _raise_type_error
+
+
+class FloatReduceRaisesForNan(float):
+    __reduce_ex__ = _raise_type_error
+
+
+class ListWithOwnIter(list):
+    __reduce_ex__ = _raise_type_error
+
+    def __iter__(self):
+        return iter([0] * len(self))
+
+
+class DictWithOwnItems(dict):
+    __reduce_ex__ = _raise_type_error
+
+    def items(self):  # pyrefly: ignore[bad-override]
+        return [("fake", 0)]
+
+
+class OrderedDictReduceRaises(OrderedDict):
+    __reduce_ex__ = _raise_type_error
+
+
+def _moved_ordered_dict():
+    obj = OrderedDictReduceRaises(a=1, b=2)
+    obj.move_to_end("a")
+    return obj
+
+
+@pytest.mark.parametrize(
+    "obj, check",
+    [
+        (NamespaceReduceRaises(x=1), lambda r: vars(r) == {"x": 1}),
+        (FloatReduceRaisesForNan("nan"), lambda r: np.isnan(r)),
+        (ListWithOwnIter([1, 2]), lambda r: list(list.__iter__(r)) == [1, 2]),
+        (DictWithOwnItems(a=1), lambda r: dict(dict.items(r)) == {"a": 1}),
+        (
+            _moved_ordered_dict(),
+            lambda r: list(OrderedDict.items(r)) == [("b", 2), ("a", 1)],
+        ),
+    ],
+    ids=[
+        "SimpleNamespace",
+        "float-nan",
+        "list-own-iter",
+        "dict-own-items",
+        "OrderedDict-order",
+    ],
+)
+def test_fallback_keeps_the_data_of_the_builtin_base(obj, check):
+    # The data is read with the methods of the built-in the class derives
+    # from; a ``SimpleNamespace`` keeps its data in its ``__dict__``.
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+    assert check(loaded_obj)
 
 
 @pytest.mark.parametrize(
@@ -2947,8 +3046,8 @@ def test_json_node_content_must_be_a_str(content):
     [
         (..., "cannot be found as builtins.ellipsis"),
         (NotImplemented, "cannot be found as builtins.NotImplementedType"),
-        (array.array("d", [1.0]), "cannot be created without it"),
-        (re.compile("a+"), "cannot be created without it"),
+        (array.array("d", [1.0]), "the data of array they hold cannot be saved"),
+        (re.compile("a+"), "the data of Pattern they hold cannot be saved"),
     ],
     ids=["Ellipsis", "NotImplemented", "array", "Pattern"],
 )

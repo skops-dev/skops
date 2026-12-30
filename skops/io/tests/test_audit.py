@@ -868,6 +868,31 @@ def test_dict_key_types_aliased_to_enclosing_list_is_rejected(protocol):
         loads(data)
 
 
+def test_random_generator_bit_generator_aliasing_a_node_being_read_is_rejected():
+    # An ``__id__`` alias of the dict which holds the generator is still being
+    # read; a corrupted file is reported, not an AttributeError.
+    data = dumps({"g": np.random.default_rng(0)})
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    generator = schema["dictitems"][0][1]
+    generator["content"]["bit_generator"] = {
+        "__class__": "dict",
+        "__module__": "builtins",
+        "__loader__": schema["__loader__"],
+        "__id__": schema["__id__"],
+    }
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            else:
+                out.writestr(name, src.read(name))
+
+    with pytest.raises(ValueError, match="Could not find the bit generator name"):
+        get_untrusted_types(data=buffer.getvalue())
+
+
 @pytest.mark.parametrize(
     "content",
     ["{not json", "[" * 100_000 + "]" * 100_000],

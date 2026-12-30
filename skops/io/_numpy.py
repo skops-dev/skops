@@ -278,6 +278,13 @@ def _get_bit_generator_name_from_node(node: ObjectNode) -> str | None:
     items, all with str keys; anything else, e.g. constructor arguments, could
     put a key in the dict which is not read here, so ``None`` is returned.
     """
+    if not all(
+        hasattr(node, attr)
+        for attr in ("call", "args", "kwargs", "listitems", "dictitems", "state")
+    ):
+        # an ``__id__`` alias of a node still being read, e.g. the one of the
+        # generator itself: the caller reports a corrupted file
+        return None
     if (
         node.call != "new"
         or node.args
