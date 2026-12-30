@@ -385,9 +385,15 @@ def _fallback_reduce(obj: Any) -> _Reduced:
     type it derives from, and given its ``__getstate__`` or ``__dict__``. A
     list or dict (subclass) also keeps its items, which ``_reduce`` could not
     read when the reduce of the object raises; so does a bytearray (subclass),
-    whose bytes are added to it with ``extend``.
+    whose bytes are added to it with ``extend``. A tuple subclass whose
+    ``__new__`` takes one argument per item, e.g. a named tuple, gets its items
+    that way.
     """
-    listitems = list(obj) if isinstance(obj, (list, bytearray)) else None
+    if isinstance(obj, bytearray):
+        # read through the buffer, which an override of ``__iter__`` does not change
+        listitems: list[Any] | None = memoryview(obj).tolist()
+    else:
+        listitems = list(obj) if isinstance(obj, list) else None
     dictitems = list(obj.items()) if isinstance(obj, dict) else None
     if isinstance(obj, defaultdict):
         reduced = _new_defaultdict(obj, state=_default_state(obj), dictitems=dictitems)
@@ -399,8 +405,62 @@ def _fallback_reduce(obj: Any) -> _Reduced:
             listitems=listitems,
             dictitems=dictitems,
         )
+        if isinstance(obj, tuple) and not _rebuilds_value(obj, reduced):
+            reduced.args = tuple(tuple.__iter__(obj))
     _check_fallback(obj, reduced)
     return reduced
+
+
+def _value_base(cls: type) -> type | None:
+    """The built-in base whose ``==`` compares the value ``cls`` derives from.
+
+    It is the first class in the MRO not written in Python. ``None`` if that is
+    ``object``, or a class compared by identity, e.g. a Cython class: their
+    data, if any, is in the state, which the fallback saves.
+    """
+    for base in cls.__mro__:
+        if not _defined_in_python(base):
+            if base is object or base.__eq__ is object.__eq__:
+                return None
+            return base
+    return None
+
+
+def _defined_in_python(cls: type) -> bool:
+    # A class written in Python is a heap type, and not immutable. Classes of
+    # C extensions are either static types or, e.g. ``collections.deque``
+    # since Python 3.12, immutable heap types (the flag exists since 3.10).
+    return bool(cls.__flags__ & _HEAP_TYPE) and not cls.__flags__ & _IMMUTABLE_TYPE
+
+
+_HEAP_TYPE = 1 << 9  # Py_TPFLAGS_HEAPTYPE
+_IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
+
+
+def _rebuilds_value(obj: Any, reduced: _Reduced) -> bool:
+    """Whether ``reduced`` gives back the value of the built-in ``obj`` derives from.
+
+    The object is created and given its items the way ``ObjectNode`` does
+    with ``call: "new"``, and compared with the ``==`` of that built-in. An
+    object whose built-in has no such ``==`` counts as rebuilt.
+    """
+    base = _value_base(type(obj))
+    if base is None:
+        return True
+    try:
+        instance = type(obj).__new__(type(obj), *reduced.args)
+        if reduced.listitems:
+            if hasattr(instance, "extend"):
+                instance.extend(reduced.listitems)
+            else:
+                for item in reduced.listitems:
+                    instance.append(item)
+        for key, value in reduced.dictitems or ():
+            instance[key] = value
+        # the ``==`` of the built-in, which an override in ``cls`` does not change
+        return getattr(base, "__eq__")(instance, obj) is True
+    except Exception:
+        return False
 
 
 def _check_fallback(obj: Any, reduced: _Reduced) -> None:
@@ -410,7 +470,10 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
     ``...`` or ``NotImplemented``, cannot be loaded at all. An object which
     reduces to some other callable, holds nothing ``_fallback_reduce`` saves,
     and cannot be created by ``__new__`` alone, e.g. ``array.array`` or
-    ``re.Pattern``, would fail when it is loaded.
+    ``re.Pattern``, would fail when it is loaded. An object derived from a
+    built-in value or container the fallback cannot carry, e.g. the items of a
+    ``deque`` or ``set`` subclass or the value of a ``str`` subclass whose
+    ``__new__`` takes other arguments, would load with another value.
     """
     cls = type(obj)
     module = sys.modules.get(get_module(cls))
@@ -419,17 +482,27 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
             f"Objects of type {cls.__name__} are not supported, since the type"
             f" cannot be found as {get_module(cls)}.{cls.__name__} when loading."
         )
-    if reduced.args or reduced.state is not None or reduced.listitems is not None:
-        return
-    if reduced.dictitems is not None:
-        return
-    try:
-        cls.__new__(cls)  # pyrefly: ignore[no-matching-overload]
-    except Exception as err:
+    carries_nothing = (
+        not reduced.args
+        and reduced.state is None
+        and reduced.listitems is None
+        and reduced.dictitems is None
+    )
+    if carries_nothing:
+        try:
+            cls.__new__(cls)  # pyrefly: ignore[no-matching-overload]
+        except Exception as err:
+            raise UnsupportedTypeException(
+                f"Objects of type {cls.__name__} are not supported, since they"
+                " reduce to a call skops does not use, and cannot be created"
+                " without it."
+            ) from err
+    if reduced.call == "new" and not _rebuilds_value(obj, reduced):
         raise UnsupportedTypeException(
             f"Objects of type {cls.__name__} are not supported, since they reduce"
-            " to a call skops does not use, and cannot be created without it."
-        ) from err
+            " to a call skops does not use, and their value cannot be saved"
+            " without it."
+        )
 
 
 def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:

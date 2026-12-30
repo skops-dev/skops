@@ -30,7 +30,10 @@ v0.17
   to a state setter, is refused instead of losing its items; so are a
   ``property``, a 0-dimensional NumPy array of dtype object, and objects which
   used to be saved but failed to load, such as ``...``, ``NotImplemented``,
-  ``array.array`` and compiled regular expressions. ``dict``, ``list``,
+  ``array.array`` and compiled regular expressions, or loaded with another
+  value, such as a ``deque`` subclass or a ``str`` subclass whose
+  ``__new__`` takes other arguments, when their reduce raises or calls
+  something other than their class. ``dict``, ``list``,
   ``set``, ``tuple``, ``slice``, ``OrderedDict`` and ``defaultdict`` are
   trusted by default as before, but only in the form skops saves them in,
   e.g. a tuple created from a list whose items are in the file; a file which

@@ -17,6 +17,7 @@ from enum import IntEnum
 from fractions import Fraction
 from functools import partial, wraps
 from pathlib import Path
+from typing import NamedTuple
 from zipfile import ZIP_DEFLATED, ZipFile
 from zoneinfo import ZoneInfo
 
@@ -2745,6 +2746,73 @@ def test_immutable_subclass_without_usable_reduce_keeps_its_value(obj):
     assert loaded_obj.__dict__ == {"x": 1}
 
 
+class NamedTupleReduceRaises(NamedTuple):
+    a: int
+    b: list
+
+    __reduce_ex__ = _raise_type_error  # type: ignore[assignment]
+
+
+_PairBase = namedtuple("_PairBase", "a b")
+
+
+class PairReducingToFactory(_PairBase):
+    def __reduce__(self):
+        return _make_pair, (self.a, self.b)
+
+
+def _make_pair(a, b):
+    return PairReducingToFactory(a, b)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [NamedTupleReduceRaises(1, [2]), PairReducingToFactory(1, [2])],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_named_tuple_without_usable_reduce_keeps_its_value(obj):
+    # Its ``__new__`` takes one argument per field, not the tuple of them.
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+
+
+class DequeReduceRaises(deque):
+    __reduce_ex__ = _raise_type_error
+
+
+class ArrayReduceRaises(array.array):
+    __reduce_ex__ = _raise_type_error
+
+
+class StrWithTwoArgumentNew(str):
+    def __new__(cls, a, b):
+        return super().__new__(cls, a + b)
+
+    __reduce_ex__ = _raise_type_error
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        DequeReduceRaises([1, 2], maxlen=3),
+        ArrayReduceRaises("i", [1, 2]),
+        StrWithTwoArgumentNew("a", "b"),
+    ],
+    ids=["deque", "array", "str-new-with-other-arguments"],
+)
+def test_value_the_fallback_cannot_save_is_refused(obj):
+    # The items of a ``deque`` or ``array.array`` subclass, or the value of a
+    # ``str`` subclass whose ``__new__`` takes other arguments, cannot be saved
+    # when the reduce value of the object cannot be used, even with attributes
+    # which are. Saving raises instead of writing a file which loads another
+    # value, or fails to load.
+    obj.x = 1
+    with pytest.raises(UnsupportedTypeException, match="value cannot be saved"):
+        dumps(obj)
+
+
 @pytest.mark.parametrize(
     "obj, change",
     [
@@ -2899,9 +2967,13 @@ class BytearraySubclass(bytearray):
 
 
 class BytearrayWithRaisingReduce(bytearray):
-    # saved by the fallback, which has to keep the bytes
+    # saved by the fallback, which has to keep the bytes, read with the
+    # methods of ``bytearray``
     def __reduce_ex__(self, protocol):
         raise TypeError("not picklable")
+
+    def __iter__(self):
+        return iter(b"\x00" * len(self))
 
 
 @pytest.mark.parametrize(
