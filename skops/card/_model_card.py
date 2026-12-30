@@ -898,11 +898,10 @@ class Card:
         description = description or ""
         for section_name, plot_path in kwargs.items():
             title = split_subsection_names(section_name)[-1]
-            alt_text = alt_text or title
             section = PlotSection(
                 title=title,
                 content=description,
-                alt_text=alt_text,
+                alt_text=alt_text or title,
                 path=plot_path,
                 folded=folded,
             )
@@ -969,7 +968,10 @@ class Card:
         description = description or ""
         for key, val in kwargs.items():
             section = TableSection(
-                title=key, content=description, table=val, folded=folded
+                title=split_subsection_names(key)[-1],
+                content=description,
+                table=val,
+                folded=folded,
             )
             self._add_single(key, section)
         return self
