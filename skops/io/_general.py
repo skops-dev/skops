@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copyreg
 import io
 import json
 import operator
@@ -624,6 +625,33 @@ class SliceNode(Node):
         return set()
 
 
+def _check_reduce_data_is_saved(obj: Any, state: Any) -> None:
+    """Raise if pickle restores data of ``obj`` that ``ObjectNode`` does not save.
+
+    ``ObjectNode`` only saves ``state``. ``complex`` keeps its value in
+    constructor arguments and ``collections.deque`` keeps its items in the list
+    item iterator of ``__reduce_ex__``.
+    """
+    try:
+        constructor, args, *rest = obj.__reduce_ex__(4)
+        if constructor is copyreg.__newobj__:  # pyrefly: ignore[missing-attribute]
+            args = args[1:]  # the first argument is the class
+        elif constructor is not type(obj):
+            return
+        # ``rest`` holds the state, the list items and the dict items
+        has_items = any(
+            items is not None and any(True for _ in items) for items in rest[1:3]
+        )
+    except Exception:
+        return
+
+    if has_items or (state is None and args):
+        raise UnsupportedTypeException(
+            f"Objects of type {get_module(type(obj))}.{type(obj).__name__} are not"
+            " supported, since skops would not save their content."
+        )
+
+
 def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     # This method is for objects which can either be persisted with json, or
     # the ones for which we can get/set attributes through
@@ -682,10 +710,13 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     # __getstate__ takes priority over __dict__, and if non exist, we only save
     # the type of the object, and loading would mean instantiating the object.
     if hasattr(obj, "__getstate__"):
-        attrs = obj.__getstate__()
-    elif hasattr(obj, "__dict__"):
-        attrs = obj.__dict__
+        attrs = state = obj.__getstate__()
     else:
+        attrs = getattr(obj, "__dict__", None)
+        # before Python 3.11, an empty ``__dict__`` means that there is no state
+        state = attrs or None
+    _check_reduce_data_is_saved(obj, state)
+    if not hasattr(obj, "__getstate__") and not hasattr(obj, "__dict__"):
         return res
 
     content = get_state(attrs, save_context)
