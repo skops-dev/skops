@@ -280,6 +280,20 @@ def walk_tree(
             )
         return
 
+    if isinstance(node, str):
+        # A plain value of a node, such as the name of a bound method. The node
+        # it belongs to accounts for its safety, e.g. a method is reported as
+        # ``module.Class.name``.
+        yield NodeInfo(
+            level=level,
+            key=node_name,
+            val=repr(node),
+            is_self_safe=True,
+            is_safe=True,
+            is_last=is_last,
+        )
+        return
+
     # NO MATCH: RAISE ERROR
     if not isinstance(node, Node):
         raise TypeError(

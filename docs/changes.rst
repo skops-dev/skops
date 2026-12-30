@@ -16,6 +16,9 @@ v0.17
   as ``numpy.float64``, an array of any shape instead, of items of a zero-size
   dtype which take no space in the file, and make loading convert each of them,
   using memory and time chosen by the file. :pr:`605` by `Adrin Jalali`_.
+- :func:`skops.io.visualize` no longer fails with a ``TypeError`` on a file
+  containing a bound method; the name of the method is shown under it.
+  :pr:`606` by `Adrin Jalali`_.
 - The libsvm-backed SVM estimators ``sklearn.svm.SVC``, ``NuSVC``, ``SVR``,
   ``NuSVR`` and ``OneClassSVM`` are no longer trusted by default: skops
   validates that a loaded object is of a trusted type, but not the contents of
