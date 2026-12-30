@@ -370,13 +370,16 @@ def get_state_v2(value, save_context: SaveContext) -> dict:
     Protocol 3 saves the built-in containers and other objects without a node
     of their own through ``ObjectNode``. This writes them the way the nodes in
     ``skops.io.old._general_v2`` read them, to test that such files still
-    load. Anything else, e.g. a NumPy array or a function, is written by the
-    current ``get_state``, since its state did not change.
+    load. NumPy arrays, functions and the other types with a ``get_state`` of
+    their own are written by the current ``get_state``; those whose state
+    changed in protocol 3, e.g. a NumPy ``Generator`` holding dicts, are
+    refused, so a test cannot write a file version 0.16.0 never wrote.
     """
     import operator
     import pickle
     from collections import defaultdict
     from functools import partial
+    from zoneinfo import ZoneInfo
 
     from skops.io._utils import _get_state
 
@@ -386,6 +389,11 @@ def get_state_v2(value, save_context: SaveContext) -> dict:
             "__module__": get_module(type(value)),
             **kwargs,
         }
+
+    if isinstance(value, (ZoneInfo, np.random.Generator, np.random.RandomState)):
+        raise NotImplementedError(
+            f"dumps_v2 cannot write {type(value).__name__} as protocol 2 did."
+        )
 
     __id__ = save_context.memoize(value)
     res: dict[str, Any]

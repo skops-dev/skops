@@ -401,14 +401,11 @@ def _fallback_reduce(obj: Any) -> _Reduced:
 def _builtin_base(cls: type) -> type | None:
     """The first class in the MRO of ``cls`` not written in Python.
 
-    ``None`` if that is ``object``, or a class whose instances are compared by
-    identity, e.g. a Cython class: their data, if any, is in their state.
+    ``None`` if that is ``object``.
     """
     for base in cls.__mro__:
         if not _defined_in_python(base):
-            if base is object or base.__eq__ is object.__eq__:
-                return None
-            return base
+            return None if base is object else base
     return None
 
 
@@ -434,10 +431,25 @@ def _add_builtin_value(obj: Any, base: type, reduced: _Reduced) -> None:
     ``base`` does, or like a named tuple, one argument per item. Any other
     data the base keeps outside of a ``__dict__``, e.g. the items of a
     ``deque``, cannot be saved and the object is refused; nothing of the
-    object's class is called to find out.
+    object's class is called to find out. The arguments of an exception are
+    passed to ``__new__`` the same way.
     """
     cls = type(obj)
-    if base is list:
+    if issubclass(base, BaseException):
+        # its arguments, which ``__new__`` sets, are not in its ``__dict__``
+        if cls.__new__ is not base.__new__:
+            raise UnsupportedTypeException(
+                f"Objects of type {cls.__name__} are not supported, since they"
+                " reduce to a call skops does not use, and their __new__ does"
+                f" not take the arguments of {base.__name__}."
+            )
+        reduced.args = tuple(getattr(BaseException, "args").__get__(obj))
+    elif base.__eq__ is object.__eq__:
+        # Compared by identity, e.g. a Cython class: what it holds outside of
+        # its state cannot be found here. ``_check_fallback`` refuses it if it
+        # cannot even be created without arguments, e.g. ``functools.partial``.
+        pass
+    elif base is list:
         reduced.listitems = list(list.__iter__(obj))
     elif base is bytearray:
         reduced.listitems = memoryview(obj).tolist()
@@ -477,10 +489,9 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
     """Refuse an object the fallback would save but could not load.
 
     A class which cannot be found by its module and name, such as the one of
-    ``...`` or ``NotImplemented``, cannot be loaded at all. An object which
-    reduces to some other callable, holds nothing ``_fallback_reduce`` saves,
-    and cannot be created by ``__new__`` alone, e.g. ``re.Pattern``, would
-    fail when it is loaded.
+    ``...`` or ``NotImplemented``, cannot be loaded at all. Neither can an
+    object which is loaded with ``__new__`` and no arguments when its built-in
+    base needs some, e.g. a ``functools.partial`` subclass.
     """
     cls = type(obj)
     module = sys.modules.get(get_module(cls))
@@ -489,12 +500,13 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
             f"Objects of type {cls.__name__} are not supported, since the type"
             f" cannot be found as {get_module(cls)}.{cls.__name__} when loading."
         )
-    if reduced.args or reduced.state is not None or reduced.listitems is not None:
+    if reduced.args:
         return
-    if reduced.dictitems is not None:
-        return
+    # Loading calls ``__new__`` without arguments. Only the built-in base is
+    # tried, which runs no code of the object's class.
+    base = _builtin_base(cls) or object
     try:
-        cls.__new__(cls)  # pyrefly: ignore[no-matching-overload]
+        base.__new__(cls)  # pyrefly: ignore[no-matching-overload]
     except Exception as err:
         raise UnsupportedTypeException(
             f"Objects of type {cls.__name__} are not supported, since they reduce"
@@ -983,8 +995,10 @@ GET_STATE_DISPATCH_FUNCTIONS = [
     (MethodType, method_get_state),
     (type, type_get_state),
     (builtin_function_or_method, type_get_state),
-    # pickle refuses it as well; its functions are not saved by reference
+    # pickle refuses them as well; their functions are not saved by reference
     (property, unsupported_get_state),
+    (staticmethod, unsupported_get_state),
+    (classmethod, unsupported_get_state),
     (object, object_get_state),
 ]
 

@@ -1586,11 +1586,16 @@ def test_dictionary(cls):
     assert type(obj) is cls
 
 
-def test_dictionary_with_property_value_raises():
-    # A ``property`` cannot be saved, as with pickle. Its entry used to be left
-    # out of the dict silently.
-    with pytest.raises(UnsupportedTypeException, match="property"):
-        dumps({"skipped": property(), 1: 5})
+@pytest.mark.parametrize(
+    "obj",
+    [property(), staticmethod(len), classmethod(len)],
+    ids=["property", "staticmethod", "classmethod"],
+)
+def test_dictionary_with_descriptor_value_raises(obj):
+    # These cannot be saved, as with pickle. A property's entry used to be left
+    # out of the dict silently; a staticmethod or classmethod lost its function.
+    with pytest.raises(UnsupportedTypeException, match=type(obj).__name__):
+        dumps({"skipped": obj, 1: 5})
 
 
 @pytest.mark.parametrize(
@@ -2812,6 +2817,60 @@ def test_value_the_fallback_cannot_save_is_refused(obj):
     obj.x = 1
     with pytest.raises(UnsupportedTypeException, match="are not supported"):
         dumps(obj)
+
+
+def _make_nothing(*args):
+    return None
+
+
+class PartialReduceRaises(partial):
+    __reduce_ex__ = _raise_type_error
+
+
+class PartialReducingToFactory(partial):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+@pytest.mark.parametrize(
+    "cls", [PartialReduceRaises, PartialReducingToFactory], ids=["raises", "factory"]
+)
+def test_fallback_refuses_what_its_builtin_base_cannot_create_empty(cls):
+    # Loading would call ``partial.__new__`` without a function, and fail.
+    obj = cls(max, 1)
+    obj.x = 1
+    with pytest.raises(UnsupportedTypeException, match="cannot be created"):
+        dumps(obj)
+
+
+class ErrorReducingToFactory(ValueError):
+    code: int
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+class ErrorWithOwnNew(ValueError):
+    def __new__(cls, message):
+        return super().__new__(cls, message)
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+def test_fallback_keeps_the_arguments_of_an_exception():
+    obj = ErrorReducingToFactory("boom", 3)
+    obj.code = 7
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is ErrorReducingToFactory
+    assert loaded_obj.args == ("boom", 3)
+    assert loaded_obj.code == 7
+
+
+def test_fallback_refuses_an_exception_with_its_own_new():
+    with pytest.raises(UnsupportedTypeException, match="arguments of ValueError"):
+        dumps(ErrorWithOwnNew("boom"))
 
 
 class OneFieldNamedTupleReduceRaises(NamedTuple):
