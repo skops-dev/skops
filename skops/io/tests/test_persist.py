@@ -1628,9 +1628,8 @@ def test_dictionary_with_key_not_supported_by_json_raises(key):
 
 
 def test_dictionary_with_mixed_key_types():
-    # bool keys are left out: they are rebuilt with ``bool("false")``, which
-    # gives True, a separate issue
     obj = {
+        False: "bool",
         1: "int",
         "x": "str",
         "2": "digit str",
@@ -1641,6 +1640,16 @@ def test_dictionary_with_mixed_key_types():
     loaded_obj = loads(dumps(obj))
     assert loaded_obj == obj
     assert [type(key) for key in loaded_obj] == [type(key) for key in obj]
+
+
+@pytest.mark.parametrize("key_type", [bool, np.bool_], ids=["bool", "np.bool_"])
+def test_dictionary_bool_keys(key_type):
+    # bool keys are saved as the JSON keys "true" and "false", and
+    # bool("false") is True, so False keys used to be loaded as True
+    obj = {key_type(False): "no", key_type(True): "yes"}
+    loaded_obj = loads(dumps(obj))
+    assert loaded_obj == obj
+    assert all(type(key) is key_type for key in loaded_obj)
 
 
 def test_datetime():
