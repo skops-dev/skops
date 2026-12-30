@@ -63,7 +63,7 @@ class PandocParser:
     ) -> Section:
         # Add a new section to the card, which can be a subsection, and return
         # it.
-        section_name = "/".join(section_trace)
+        section_name = "/".join(t.replace("/", "\\/") for t in section_trace)
         cur_section = card._add_single(section_name, "")
         return cur_section
 
@@ -120,6 +120,7 @@ class PandocParser:
         """
         section: Section | None = None
         section_trace: list[str] = []
+        level_trace: list[int] = []
         card = Card(None, template=None)
 
         # Parsing the flat structure, not recursively as in pandocfilters. After
@@ -130,7 +131,10 @@ class PandocParser:
             if item["t"] == "Header":
                 content, level = self._parse_header(item, section_trace=section_trace)
                 res = self._post_process(content)
-                section_trace = section_trace[: level - 1] + [res]
+                # levels may start above 1 or skip, so count the ancestors
+                depth = sum(parent < level for parent in level_trace)
+                level_trace = level_trace[:depth] + [level]
+                section_trace = section_trace[:depth] + [res]
                 section = self._add_section(res, card=card, section_trace=section_trace)
             else:
                 res = self._post_process(self.mapping(item))

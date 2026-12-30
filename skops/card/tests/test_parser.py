@@ -86,6 +86,27 @@ def test_example_model_cards(tmp_path, file_name):
     assert_readme_files_almost_equal(file0, file1, diff)
 
 
+@pytest.mark.parametrize(
+    "headings, toc",
+    [
+        (["# Input/Output"], ["- Input/Output"]),
+        (["# A", "## B/C", "## D"], ["- A", "  - B/C", "  - D"]),
+        (
+            ["# [repo](https://github.com/o/r)"],
+            ["- [repo](https://github.com/o/r)"],
+        ),
+        (["## A", "## B", "### C"], ["- A", "- B", "  - C"]),
+        (["# A", "### B", "### C", "## D"], ["- A", "  - B", "  - C", "  - D"]),
+        (["# A", "## B", "# C"], ["- A", "  - B", "- C"]),
+    ],
+    ids=["slash", "nested-slash", "link", "offset", "skipped", "regular"],
+)
+def test_section_tree(tmp_path, headings, toc):
+    path = tmp_path / "README.md"
+    path.write_text("\n\n".join(headings), encoding="utf-8")
+    assert parse_modelcard(path).get_toc() == "\n".join(toc)
+
+
 def test_unknown_pandoc_item_raises():
     source = json.dumps(
         {
