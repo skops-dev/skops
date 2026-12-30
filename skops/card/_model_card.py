@@ -1013,7 +1013,7 @@ class Card:
     def add_permutation_importances(
         self,
         permutation_importances,
-        columns: list[str],
+        columns: str | list[str] | pd.Index,
         plot_file: str | Path = "permutation_importances.png",
         plot_name: str = "Permutation Importances",
         overwrite: bool = False,
@@ -1055,11 +1055,12 @@ class Card:
                 " different filename for the plot."
             )
         sorted_importances_idx = permutation_importances.importances_mean.argsort()
+        labels = [columns] if isinstance(columns, str) else list(columns)
         _, ax = plt.subplots()
         boxplot(
             ax,
             x=permutation_importances.importances[sorted_importances_idx].T,
-            tick_labels=columns[sorted_importances_idx],
+            tick_labels=[labels[i] for i in sorted_importances_idx],
             orientation="horizontal",
         )
         ax.set_title(plot_name)
