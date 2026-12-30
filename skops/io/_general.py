@@ -500,13 +500,14 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
             f"Objects of type {cls.__name__} are not supported, since the type"
             f" cannot be found as {get_module(cls)}.{cls.__name__} when loading."
         )
-    if reduced.args:
+    base = _builtin_base(cls)
+    if reduced.args or base is None:
         return
-    # Loading calls ``__new__`` without arguments. Only the built-in base is
-    # tried, which runs no code of the object's class.
-    base = _builtin_base(cls) or object
+    # Loading calls ``__new__`` without arguments. The built-in base is tried
+    # on its own, so no instance of the object's class is made, whose
+    # ``__del__`` would run.
     try:
-        base.__new__(cls)  # pyrefly: ignore[no-matching-overload]
+        base.__new__(base)  # pyrefly: ignore[no-matching-overload]
     except Exception as err:
         raise UnsupportedTypeException(
             f"Objects of type {cls.__name__} are not supported, since they reduce"

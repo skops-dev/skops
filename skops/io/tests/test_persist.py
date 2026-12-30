@@ -2843,6 +2843,23 @@ def test_fallback_refuses_what_its_builtin_base_cannot_create_empty(cls):
         dumps(obj)
 
 
+class ListCountingDel(list):
+    deleted = 0
+
+    __reduce_ex__ = _raise_type_error
+
+    def __del__(self):
+        type(self).deleted += 1
+
+
+def test_fallback_makes_no_instance_of_the_class_when_saving():
+    # A throwaway instance would run ``__del__`` while saving.
+    obj = ListCountingDel([1])
+    ListCountingDel.deleted = 0
+    dumps(obj)
+    assert ListCountingDel.deleted == 0
+
+
 class ErrorReducingToFactory(ValueError):
     code: int
 
