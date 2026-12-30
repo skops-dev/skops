@@ -384,3 +384,26 @@ def test_visualize_key_types_of_old_dict_are_hidden(capsys):
     ]
     stdout, _ = capsys.readouterr()
     assert stdout.strip() == "\n".join(expected)
+class _MethodOwner:
+    def make(self):
+        return 1
+
+
+def test_visualize_bound_method(capsys):
+    # The name of a bound method is shown as a plain value; the method's
+    # safety is reported on the node it belongs to.
+    sio.visualize(sio.dumps({"f": _MethodOwner().make}), use_colors=False)
+
+    expected = [
+        "root: builtins.dict",
+        f"└── f: {__name__}._MethodOwner [UNSAFE]",
+        f"    ├── obj: {__name__}._MethodOwner [UNSAFE]",
+        # the attributes of the owner, saved differently before Python 3.11
+        "    │   └── attrs: ",
+        "    └── func: 'make'",
+    ]
+    stdout, _ = capsys.readouterr()
+    lines = stdout.strip().splitlines()
+    assert len(lines) == len(expected)
+    for line, start in zip(lines, expected):
+        assert line.startswith(start)

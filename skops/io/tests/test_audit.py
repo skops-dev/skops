@@ -891,3 +891,37 @@ def test_random_generator_name_which_is_not_json_is_rejected(content):
 
     with pytest.raises(ValueError, match="Could not find the bit generator name"):
         get_untrusted_types(data=buffer.getvalue())
+    "scalar",
+    [np.float64(1.0), np.bool_(True), np.complex128(1j), np.int8(1)],
+    ids=lambda scalar: type(scalar).__name__,
+)
+@pytest.mark.parametrize("dtype", ["V0", None], ids=["zero-size", "same-dtype"])
+def test_numpy_scalar_with_an_array_of_another_shape_is_rejected(scalar, dtype):
+    # A scalar is saved as a 0-dimensional array. A file giving a default
+    # trusted scalar type an array of any other shape is refused, instead of
+    # converting each of its items: those of a zero-size dtype take no space
+    # in the file, whatever their number.
+    data = dumps(scalar)
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    array = np.empty(1000, dtype=dtype or scalar.dtype)
+    buffer = io.BytesIO()
+    np.save(buffer, array)
+    out_buffer = io.BytesIO()
+    with ZipFile(out_buffer, "w") as out:
+        out.writestr("schema.json", json.dumps(schema))
+        out.writestr(schema["file"], buffer.getvalue())
+
+    with pytest.raises(ValueError, match="Expected a 0-dimensional array"):
+        loads(out_buffer.getvalue())
+
+
+@pytest.mark.parametrize(
+    "scalar",
+    [np.float64(1.5), np.bool_(True), np.complex128(1j), np.int8(-3), np.str_("a")],
+    ids=lambda scalar: type(scalar).__name__,
+)
+def test_numpy_scalar_round_trip(scalar):
+    loaded = loads(dumps(scalar))
+    assert type(loaded) is type(scalar)
+    assert loaded == scalar
