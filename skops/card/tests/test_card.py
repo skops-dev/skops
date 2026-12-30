@@ -526,6 +526,33 @@ class TestAddMetrics:
 
 
 class TestAddPermutationImportance:
+    @pytest.mark.parametrize("kind", ["list", "str", "index"])
+    def test_permutation_importance_labels(self, kind, model_card, tmp_path):
+        import matplotlib.pyplot as plt
+
+        if kind == "list":
+            columns = ["height", "width"]
+            expected = ["width", "height"]
+        elif kind == "str":
+            columns = "height"
+            expected = ["height"]
+        else:
+            pd = pytest.importorskip("pandas")
+            columns = pd.timedelta_range("1 day", periods=2)
+            expected = [str(columns[1]), str(columns[0])]
+
+        values = np.array([[0.3, 0.4], [0.1, 0.2]])[: len(expected)]
+        importances = mock.Mock(
+            importances=values, importances_mean=values.mean(axis=1)
+        )
+        try:
+            model_card.add_permutation_importances(
+                importances, columns, plot_file=tmp_path / "importance.png"
+            )
+            assert [tick.get_text() for tick in plt.gca().get_yticklabels()] == expected
+        finally:
+            plt.close()
+
     @pytest.fixture
     def importances(self, iris_estimator, iris_data):
         X, y = iris_data
