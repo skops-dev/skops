@@ -371,9 +371,11 @@ def get_state_v2(value, save_context: SaveContext) -> dict:
     of their own through ``ObjectNode``. This writes them the way the nodes in
     ``skops.io.old._general_v2`` read them, to test that such files still
     load. NumPy arrays, functions and the other types with a ``get_state`` of
-    their own are written by the current ``get_state``; those whose state
-    changed in protocol 3, e.g. a NumPy ``Generator`` holding dicts, are
-    refused, so a test cannot write a file version 0.16.0 never wrote.
+    their own are written by the current ``get_state``; if what it writes
+    holds a protocol 3 ``ObjectNode``, e.g. the elements of an object array
+    or the owner of a bound method, the value is refused, and so are a few
+    types whose state changed otherwise, so a test cannot write a file
+    version 0.16.0 never wrote.
     """
     import operator
     import pickle
@@ -463,6 +465,10 @@ def get_state_v2(value, save_context: SaveContext) -> dict:
     elif _get_state.dispatch(type(value)) is not _get_state.dispatch(object):
         # e.g. functions, types, NumPy arrays and scalars
         res = get_state(value, save_context)
+        if _holds_protocol_3_node(res):
+            raise NotImplementedError(
+                f"dumps_v2 cannot write {type(value).__name__} as protocol 2 did."
+            )
     else:
         try:
             reduced = value.__reduce__()
@@ -486,6 +492,17 @@ def get_state_v2(value, save_context: SaveContext) -> dict:
                 res["content"] = get_state_v2(attrs, save_context)
     res["__id__"] = __id__
     return res
+
+
+def _holds_protocol_3_node(state) -> bool:
+    # Only protocol 3 writes an ``ObjectNode`` with a ``call`` entry.
+    if isinstance(state, dict):
+        if state.get("__loader__") == "ObjectNode" and "call" in state:
+            return True
+        return any(_holds_protocol_3_node(item) for item in state.values())
+    if isinstance(state, list):
+        return any(_holds_protocol_3_node(item) for item in state)
+    return False
 
 
 def dumps_v2(obj, protocol: int = 2) -> bytes:

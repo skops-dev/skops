@@ -9,6 +9,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import types
 import warnings
 from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
@@ -1586,6 +1587,19 @@ def test_dictionary(cls):
     assert type(obj) is cls
 
 
+class StaticmethodReducingToItsClass(staticmethod):
+    def __reduce__(self):
+        return (type(self), (self.__func__,))
+
+
+def test_descriptor_subclass_with_usable_reduce_is_saved():
+    obj = StaticmethodReducingToItsClass(len)
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is StaticmethodReducingToItsClass
+    assert loaded_obj.__func__ is len
+
+
 @pytest.mark.parametrize(
     "obj",
     [property(), staticmethod(len), classmethod(len)],
@@ -2883,6 +2897,176 @@ def test_fallback_keeps_the_arguments_of_an_exception():
     assert type(loaded_obj) is ErrorReducingToFactory
     assert loaded_obj.args == ("boom", 3)
     assert loaded_obj.code == 7
+
+
+class NeedsArgumentReduceRaises:
+    def __new__(cls, a):
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+class ListNeedsArgumentReduceRaises(list):
+    def __new__(cls, a):
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+class TakesAnyArgumentsReduceRaises:
+    x: int
+
+    def __new__(cls, *args):
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+@pytest.mark.parametrize(
+    "cls", [NeedsArgumentReduceRaises, ListNeedsArgumentReduceRaises]
+)
+def test_fallback_refuses_a_new_which_needs_arguments(cls):
+    # Loading would call ``__new__`` with no arguments, and fail.
+    obj = cls([1])
+    obj.x = 1
+    with pytest.raises(UnsupportedTypeException, match="__new__ needs arguments"):
+        dumps(obj)
+
+
+class NewWithTypeCheckingAnnotationReduceRaises:
+    x: int
+
+    def __new__(cls, a=None):
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+def _annotation_of_a_name_only_imported_for_type_checking(format):
+    raise NameError("name '_OnlyForTypeChecking' is not defined")
+
+
+# Python 3.14 evaluates annotations lazily, by calling ``__annotate__``.
+NewWithTypeCheckingAnnotationReduceRaises.__new__.__annotate__ = (  # type: ignore[attr-defined]
+    _annotation_of_a_name_only_imported_for_type_checking
+)
+
+
+class DefaultdictWithNewAndReduce(defaultdict):
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(cls)
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+class DefaultdictNeedingArgument(defaultdict):
+    def __new__(cls, a, *args):
+        return super().__new__(cls)
+
+    def __init__(self, a, *args):
+        super().__init__(*args)
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+def test_fallback_new_check_evaluates_no_annotations():
+    # On Python 3.14 a lazy annotation of a name imported only for type
+    # checking would raise ``NameError`` if it was evaluated.
+    obj = NewWithTypeCheckingAnnotationReduceRaises()
+    obj.x = 1
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded_obj.x == 1
+
+
+def test_fallback_new_check_of_a_defaultdict_takes_no_arguments():
+    # Loading calls ``__new__`` of a defaultdict without its factory.
+    obj = DefaultdictWithNewAndReduce(list, a=[1])
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is DefaultdictWithNewAndReduce
+    assert loaded_obj.default_factory is list
+    assert dict(loaded_obj) == {"a": [1]}
+
+    with pytest.raises(UnsupportedTypeException, match="__new__ needs arguments"):
+        dumps(DefaultdictNeedingArgument(1, list))
+
+
+def test_fallback_keeps_an_object_whose_new_takes_no_arguments_too():
+    obj = TakesAnyArgumentsReduceRaises(1)
+    obj.x = 1
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is TakesAnyArgumentsReduceRaises
+    assert loaded_obj.x == 1
+
+
+class OSErrorReducingToFactory(OSError):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+class StopIterationReducingToFactory(StopIteration):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        OSErrorReducingToFactory(2, "missing", "f.txt"),
+        StopIterationReducingToFactory(5),
+    ],
+    ids=["OSError", "StopIteration"],
+)
+def test_fallback_refuses_an_exception_with_fields_of_its_own(obj):
+    # Their fields, e.g. ``errno`` or ``value``, are set by ``__init__``,
+    # which loading does not call.
+    with pytest.raises(UnsupportedTypeException, match="arguments of"):
+        dumps(obj)
+
+
+class BytesWithOwnBuffer(bytes):
+    __reduce_ex__ = _raise_type_error
+
+    def __buffer__(self, flags):
+        return memoryview(b"EVIL")
+
+
+class BytearrayWithOwnBuffer(bytearray):
+    __reduce_ex__ = _raise_type_error
+
+    def __buffer__(self, flags):
+        return memoryview(b"EVIL")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="__buffer__ is new in 3.12")
+@pytest.mark.parametrize("cls", [BytesWithOwnBuffer, BytearrayWithOwnBuffer])
+def test_fallback_reads_bytes_with_the_methods_of_the_base(cls):
+    obj = cls(b"good")
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is cls
+    # read like the saving code does, not through ``__buffer__``
+    assert bytes(cls.__mro__[1].__iter__(loaded_obj)) == b"good"
+
+
+class HoldsALock:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.x = 1
+
+
+def test_object_holding_a_lock_is_saved_as_before():
+    # A lock is compared by identity and keeps no ``__dict__``; it loads as a
+    # new lock, as it did before.
+    data = dumps(HoldsALock())
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded_obj.x == 1
+    with loaded_obj.lock:
+        pass
 
 
 def test_fallback_refuses_an_exception_with_its_own_new():

@@ -678,10 +678,24 @@ def test_v016_generator_without_a_bit_generator_name_is_rejected():
         loads(data)
 
 
+class _MethodOwnerWithState:
+    def __init__(self):
+        self.x = 5
+
+    def method(self):
+        return self.x
+
+
 @pytest.mark.parametrize(
     "obj",
-    [ZoneInfo("UTC"), np.random.default_rng(0), np.random.RandomState(0)],
-    ids=["ZoneInfo", "Generator", "RandomState"],
+    [
+        ZoneInfo("UTC"),
+        np.random.default_rng(0),
+        np.random.RandomState(0),
+        np.array([(1, 2), None], dtype=object),
+        _MethodOwnerWithState().method,
+    ],
+    ids=["ZoneInfo", "Generator", "RandomState", "object-array", "bound-method"],
 )
 def test_dumps_v2_refuses_what_it_cannot_write_as_before(obj):
     # Their state changed in protocol 3; a file version 0.16.0 never wrote

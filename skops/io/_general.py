@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copyreg
+import inspect
 import io
 import json
 import operator
@@ -368,7 +369,8 @@ def _immutable_value(obj: Any) -> tuple[Any, ...]:
     if isinstance(obj, str):
         return (str.__str__(obj),)
     if isinstance(obj, bytes):
-        return (bytes(memoryview(obj)),)
+        # not ``memoryview``, which ``__buffer__`` of a subclass can change
+        return (bytes.__getitem__(obj, slice(None)),)
     if isinstance(obj, int):
         return (int.__int__(obj),)
     if isinstance(obj, float):
@@ -436,8 +438,14 @@ def _add_builtin_value(obj: Any, base: type, reduced: _Reduced) -> None:
     """
     cls = type(obj)
     if issubclass(base, BaseException):
-        # its arguments, which ``__new__`` sets, are not in its ``__dict__``
-        if cls.__new__ is not base.__new__:
+        # Its arguments, which ``__new__`` sets, are not in its ``__dict__``.
+        # A built-in exception with fields of its own, e.g. ``OSError``, has a
+        # larger struct; its ``__init__`` sets them, which loading does not
+        # call.
+        if (
+            cls.__new__ is not base.__new__
+            or base.__basicsize__ != BaseException.__basicsize__
+        ):
             raise UnsupportedTypeException(
                 f"Objects of type {cls.__name__} are not supported, since they"
                 " reduce to a call skops does not use, and their __new__ does"
@@ -446,13 +454,16 @@ def _add_builtin_value(obj: Any, base: type, reduced: _Reduced) -> None:
         reduced.args = tuple(getattr(BaseException, "args").__get__(obj))
     elif base.__eq__ is object.__eq__:
         # Compared by identity, e.g. a Cython class: what it holds outside of
-        # its state cannot be found here. ``_check_fallback`` refuses it if it
-        # cannot even be created without arguments, e.g. ``functools.partial``.
+        # its state cannot be found here, e.g. the count of an
+        # ``itertools.count`` since Python 3.14, as before. Refusing all such
+        # bases would also refuse a ``threading.Lock``, which loads as a new
+        # lock. ``_check_fallback`` refuses one which cannot be created without
+        # arguments, e.g. ``functools.partial``.
         pass
     elif base is list:
         reduced.listitems = list(list.__iter__(obj))
     elif base is bytearray:
-        reduced.listitems = memoryview(obj).tolist()
+        reduced.listitems = list(bytearray.__iter__(obj))
     elif issubclass(base, dict):
         # e.g. ``OrderedDict``, whose order its own ``items`` gives
         reduced.dictitems = list(getattr(base, "items")(obj))
@@ -485,13 +496,26 @@ def _has_named_tuple_new(cls: type) -> bool:
     return False
 
 
+def _takes_arguments(func: FunctionType, count: int) -> bool:
+    """Whether ``func`` can be called with ``count`` positional arguments."""
+    code = func.__code__
+    defaults = len(func.__defaults__ or ())
+    if count < code.co_argcount - defaults:
+        return False
+    if count > code.co_argcount and not code.co_flags & inspect.CO_VARARGS:
+        return False
+    # keyword-only arguments without a default
+    return code.co_kwonlyargcount <= len(func.__kwdefaults__ or {})
+
+
 def _check_fallback(obj: Any, reduced: _Reduced) -> None:
     """Refuse an object the fallback would save but could not load.
 
     A class which cannot be found by its module and name, such as the one of
     ``...`` or ``NotImplemented``, cannot be loaded at all. Neither can an
     object which is loaded with ``__new__`` and no arguments when its built-in
-    base needs some, e.g. a ``functools.partial`` subclass.
+    base needs some, e.g. a ``functools.partial`` subclass, or whose own
+    ``__new__`` needs arguments which are not saved.
     """
     cls = type(obj)
     module = sys.modules.get(get_module(cls))
@@ -499,6 +523,18 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
         raise UnsupportedTypeException(
             f"Objects of type {cls.__name__} are not supported, since the type"
             f" cannot be found as {get_module(cls)}.{cls.__name__} when loading."
+        )
+    # A ``__new__`` written in Python must take the arguments loading passes:
+    # none for a ``defaultdict``, whose factory is set by its ``__init__``.
+    # Its code object is read; it is not called, and its annotations, which
+    # Python 3.14 evaluates lazily, are not evaluated.
+    args = () if reduced.call == "defaultdict" else reduced.args
+    new = cls.__new__
+    if isinstance(new, FunctionType) and not _takes_arguments(new, 1 + len(args)):
+        raise UnsupportedTypeException(
+            f"Objects of type {cls.__name__} are not supported, since they"
+            " reduce to a call skops does not use, and their __new__ needs"
+            " arguments which are not saved without it."
         )
     base = _builtin_base(cls)
     if reduced.args or base is None:
@@ -865,6 +901,17 @@ class MethodNode(Node):
         return method
 
 
+def descriptor_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    # A property, staticmethod or classmethod is refused, as pickle does: its
+    # function is not saved by reference, and the fallback would lose it. A
+    # subclass whose reduce creates it from its class is saved as usual.
+    if _reduce(obj) is None:
+        raise UnsupportedTypeException(
+            f"Objects of type {type(obj).__name__} are not supported."
+        )
+    return object_get_state(obj, save_context)
+
+
 def unsupported_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     raise UnsupportedTypeException(
         f"Objects of type {obj.__class__.__name__} are not supported yet."
@@ -996,10 +1043,9 @@ GET_STATE_DISPATCH_FUNCTIONS = [
     (MethodType, method_get_state),
     (type, type_get_state),
     (builtin_function_or_method, type_get_state),
-    # pickle refuses them as well; their functions are not saved by reference
-    (property, unsupported_get_state),
-    (staticmethod, unsupported_get_state),
-    (classmethod, unsupported_get_state),
+    (property, descriptor_get_state),
+    (staticmethod, descriptor_get_state),
+    (classmethod, descriptor_get_state),
     (object, object_get_state),
 ]
 
