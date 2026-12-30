@@ -384,9 +384,10 @@ def _fallback_reduce(obj: Any) -> _Reduced:
     It is created with ``__new__``, with the value of an immutable built-in
     type it derives from, and given its ``__getstate__`` or ``__dict__``. A
     list or dict (subclass) also keeps its items, which ``_reduce`` could not
-    read when the reduce of the object raises.
+    read when the reduce of the object raises; so does a bytearray (subclass),
+    whose bytes are added to it with ``extend``.
     """
-    listitems = list(obj) if isinstance(obj, list) else None
+    listitems = list(obj) if isinstance(obj, (list, bytearray)) else None
     dictitems = list(obj.items()) if isinstance(obj, dict) else None
     if isinstance(obj, defaultdict):
         reduced = _new_defaultdict(obj, state=_default_state(obj), dictitems=dictitems)

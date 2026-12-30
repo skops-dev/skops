@@ -251,6 +251,8 @@ def _shown_children(node: Node) -> dict[str, Any]:
         and isinstance(node.args[0], ObjectNode)
         and (node.args[0].module_name, node.args[0].class_name) == ("builtins", "list")
         and set(node.args[0].children) <= {"listitems"}
+        # an untrusted list, e.g. one not created as skops saves it, is shown
+        and node.args[0].is_self_safe()
     ):
         return {"content": node.args[0].listitems}
 

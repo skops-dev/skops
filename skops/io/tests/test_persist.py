@@ -2898,8 +2898,20 @@ class BytearraySubclass(bytearray):
     pass
 
 
+class BytearrayWithRaisingReduce(bytearray):
+    # saved by the fallback, which has to keep the bytes
+    def __reduce_ex__(self, protocol):
+        raise TypeError("not picklable")
+
+
 @pytest.mark.parametrize(
-    "obj", [BytesSubclass(b"ab"), BytearraySubclass(b"ab")], ids=["bytes", "bytearray"]
+    "obj",
+    [
+        BytesSubclass(b"ab"),
+        BytearraySubclass(b"ab"),
+        BytearrayWithRaisingReduce(b"ab"),
+    ],
+    ids=["bytes", "bytearray", "bytearray-raising-reduce"],
 )
 def test_bytes_subclass_keeps_its_type_and_attributes(obj):
     obj.x = 1

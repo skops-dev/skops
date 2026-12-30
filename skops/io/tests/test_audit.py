@@ -891,6 +891,9 @@ def test_random_generator_name_which_is_not_json_is_rejected(content):
 
     with pytest.raises(ValueError, match="Could not find the bit generator name"):
         get_untrusted_types(data=buffer.getvalue())
+
+
+@pytest.mark.parametrize(
     "scalar",
     [np.float64(1.0), np.bool_(True), np.complex128(1j), np.int8(1)],
     ids=lambda scalar: type(scalar).__name__,

@@ -1,6 +1,9 @@
 """Tests for skops.io.visualize"""
 
+import io
+import json
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 import pytest
 import sklearn
@@ -384,6 +387,8 @@ def test_visualize_key_types_of_old_dict_are_hidden(capsys):
     ]
     stdout, _ = capsys.readouterr()
     assert stdout.strip() == "\n".join(expected)
+
+
 class _MethodOwner:
     def make(self):
         return 1
@@ -398,12 +403,23 @@ def test_visualize_bound_method(capsys):
         "root: builtins.dict",
         f"└── f: {__name__}._MethodOwner [UNSAFE]",
         f"    ├── obj: {__name__}._MethodOwner [UNSAFE]",
-        # the attributes of the owner, saved differently before Python 3.11
-        "    │   └── attrs: ",
         "    └── func: 'make'",
     ]
     stdout, _ = capsys.readouterr()
-    lines = stdout.strip().splitlines()
-    assert len(lines) == len(expected)
-    for line, start in zip(lines, expected):
-        assert line.startswith(start)
+    assert stdout.strip() == "\n".join(expected)
+
+
+def test_visualize_shows_an_untrusted_list_of_a_tuple(capsys):
+    # The list a tuple is created from is hidden only when it is trusted; one
+    # created another way than skops saves it is shown, marked as unsafe.
+    schema = json.loads(ZipFile(io.BytesIO(sio.dumps((1, 2)))).read("schema.json"))
+    schema["args"][0]["call"] = "type"
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        out.writestr("schema.json", json.dumps(schema))
+    data = buffer.getvalue()
+    assert get_untrusted_types(data=data) == ["builtins.list"]
+
+    sio.visualize(data, use_colors=False)
+    stdout, _ = capsys.readouterr()
+    assert "args: builtins.list [UNSAFE]" in stdout
