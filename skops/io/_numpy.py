@@ -138,7 +138,23 @@ class NdArrayNode(Node):
         if self.type == "numpy":
             content = np.load(self.buffer, allow_pickle=False)
             if f"{self.module_name}.{self.class_name}" != "numpy.ndarray":
-                content = gettype(self.module_name, self.class_name)(content)
+                cls = gettype(self.module_name, self.class_name)
+                if (
+                    isinstance(cls, type)
+                    and issubclass(cls, np.generic)
+                    and content.shape != ()
+                ):
+                    # A scalar is saved as a 0-dimensional array. The scalar
+                    # type would otherwise convert every item of an array of
+                    # any shape, e.g. one of zero-size items which takes no
+                    # space in the file.
+                    raise ValueError(
+                        f"Expected a 0-dimensional array for a NumPy scalar of type"
+                        f" {self.module_name}.{self.class_name}, got one of shape"
+                        f" {content.shape}. This is probably due to a corrupted or"
+                        " a malicious file."
+                    )
+                content = cls(content)
             return content
 
         if self.type == "json":

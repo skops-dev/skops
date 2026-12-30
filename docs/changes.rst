@@ -11,6 +11,11 @@ skops Changelog
 
 v0.17
 -----
+- A NumPy scalar must now be loaded from a 0-dimensional array, as skops saves
+  it. A crafted file could give a scalar type which is trusted by default, such
+  as ``numpy.float64``, an array of any shape instead, of items of a zero-size
+  dtype which take no space in the file, and make loading convert each of them,
+  using memory and time chosen by the file. :pr:`605` by `Adrin Jalali`_.
 - :func:`skops.io.visualize` no longer fails with a ``TypeError`` on a file
   containing a bound method; the name of the method is shown under it.
   :pr:`606` by `Adrin Jalali`_.
