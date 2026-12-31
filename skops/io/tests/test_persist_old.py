@@ -15,9 +15,10 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 from scipy import special
+from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
-from skops.io import dumps, get_untrusted_types, loads
+from skops.io import dumps, get_untrusted_types, loads, visualize
 from skops.io._audit import get_tree
 from skops.io._protocol import PROTOCOL
 from skops.io._utils import SaveContext, get_module, read_schema
@@ -30,6 +31,7 @@ from skops.io.tests._utils import (
     dumps_v2,
     get_state_v2,
     make_save_context,
+    replace_child,
 )
 
 
@@ -702,3 +704,162 @@ def test_dumps_v2_refuses_what_it_cannot_write_as_before(obj):
     # would not test anything.
     with pytest.raises(NotImplementedError, match="as protocol 2 did"):
         dumps_v2(obj)
+
+
+def _with_protocol(data: bytes, protocol: int) -> bytes:
+    """Return a copy of a skops dump that states the given protocol."""
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    schema["protocol"] = protocol
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            else:
+                out.writestr(name, src.read(name))
+    return buffer.getvalue()
+
+
+# Up to protocol 2 the keys of a dict were saved as JSON strings, with their
+# types in a list of their own, see ``DictNode`` in skops.io.old. Since protocol
+# 3 keys are saved like any other object and there is nothing to check.
+DICT_PROTOCOLS = pytest.mark.parametrize("protocol", [0, 1, 2])
+
+
+@DICT_PROTOCOLS
+def test_dict_key_type_of_unexpected_node_type_is_rejected(protocol):
+    # ``DictNode._construct`` calls each entry of the key-type list on its key,
+    # so the list has to hold nothing but types. The check above only makes
+    # sure that the list itself is a ListNode, which accepts any node as an
+    # entry.
+    data = replace_child(dumps_v2({"a": 1}), ["key_types", "content", 0], SLICE_V2)
+    data = _with_protocol(data, protocol)
+    msg = "Expected a list of TypeNode as the key types of a dict, got SliceNode"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+@DICT_PROTOCOLS
+def test_dict_key_type_aliased_to_earlier_node_is_rejected(protocol):
+    # The same through the memo: the entry claims to be a TypeNode, but its
+    # __id__ is that of the estimator loaded earlier, so get_tree hands back
+    # that ObjectNode, and that is what the check has to look at. The alias
+    # declares the estimator's own type, so it passes the check that an __id__
+    # is reused only for the same type, and the key-type check is what catches
+    # it.
+    data = dumps_v2([LogisticRegression(), {"a": 1}])
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    estimator_state = schema["content"][0]
+    alias = {
+        "__class__": estimator_state["__class__"],
+        "__module__": estimator_state["__module__"],
+        "__loader__": "TypeNode",
+        "__id__": estimator_state["__id__"],
+    }
+    data = replace_child(data, ["content", 1, "key_types", "content", 0], alias)
+    data = _with_protocol(data, protocol)
+    msg = "Expected a list of TypeNode as the key types of a dict, got ObjectNode"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+@DICT_PROTOCOLS
+@pytest.mark.parametrize("n_key_types", [0, 2], ids=["too-few", "too-many"])
+def test_dict_key_type_count_mismatch_is_rejected(n_key_types, protocol):
+    # ``DictNode._construct`` pairs key types with entries through ``zip``,
+    # which silently truncates, so there has to be one key type per entry.
+    data = dumps_v2({"a": 1})
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    key_type_state = schema["key_types"]["content"][0]
+    data = replace_child(data, ["key_types", "content"], [key_type_state] * n_key_types)
+    data = _with_protocol(data, protocol)
+    msg = f"Expected one key type per entry of the dict, got {n_key_types} key types"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+# Called by test_dict_key_type_that_is_not_a_key_type_is_rejected if a function
+# named as a key type were ever called on its key.
+CALLED_KEY_TYPES: list = []
+
+
+def _record_key(key):
+    CALLED_KEY_TYPES.append(key)
+    return key
+
+
+@DICT_PROTOCOLS
+@pytest.mark.parametrize(
+    "module, name, key",
+    [
+        ("builtins", "eval", "1+1"),
+        (__name__, "_record_key", "a"),
+        ("builtins", "tuple", "abc"),
+        ("builtins", "list", "abc"),
+    ],
+    ids=["eval", "function", "tuple", "list"],
+)
+def test_dict_key_type_that_is_not_a_key_type_is_rejected(module, name, key, protocol):
+    # A TypeNode imports whatever it names, functions too, since functions
+    # such as ``len`` are saved through it. A key type is called on a key
+    # taken from the file, so a trusted function named there would be called
+    # on a string the file chose, e.g. ``eval("1+1")`` giving the key 2. Types
+    # trusted by default such as ``tuple`` are no key type ``dumps`` writes
+    # either, and would split a long key into one string per character.
+    data = dumps_v2({key: 1})
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    key_type_state = schema["key_types"]["content"][0]
+    key_type_state.update({"__module__": module, "__class__": name})
+    data = replace_child(data, ["key_types", "content", 0], key_type_state)
+    data = _with_protocol(data, protocol)
+    CALLED_KEY_TYPES.clear()
+    msg = (
+        "Expected the type of a str, int, float or numpy scalar as the key type "
+        f"of a dict entry, got {name}"
+    )
+    with pytest.raises(ValueError, match=msg):
+        loads(data, trusted=[f"{module}.{name}"])
+    assert CALLED_KEY_TYPES == []
+
+
+@DICT_PROTOCOLS
+def test_dict_key_types_aliased_to_enclosing_list_is_rejected(protocol):
+    # The key types refer through ``__id__`` to the list which holds the dict.
+    # That list is still being loaded, so it has no content yet.
+    data = dumps_v2([{"a": 1}])
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    alias = {
+        "__class__": "list",
+        "__module__": "builtins",
+        "__loader__": "ListNode",
+        "__id__": schema["__id__"],
+    }
+    data = replace_child(data, ["content", 0, "key_types"], alias)
+    data = _with_protocol(data, protocol)
+    msg = "got a list which is still being loaded"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+def test_visualize_key_types_of_old_dict_are_hidden(capsys):
+    # Files up to protocol 2 hold the types of the keys of a dict next to its
+    # entries; they are not shown, but an entry named the same is.
+    visualize(dumps_v2({1: "a", "key_types": [2]}))
+
+    expected = [
+        "root: builtins.dict",
+        '├── 1: json-type("a")',
+        "└── key_types: builtins.list",
+        "    └── content: json-type(2)",
+    ]
+    stdout, _ = capsys.readouterr()
+    assert stdout.strip() == "\n".join(expected)

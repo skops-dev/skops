@@ -515,3 +515,21 @@ def dumps_v2(obj, protocol: int = 2) -> bytes:
         state["_skops_version"] = "0.16.0"
         zip_file.writestr("schema.json", json.dumps(state))
     return buffer.getvalue()
+
+
+def replace_child(data: bytes, keys: list[str | int], new_state: dict | list) -> bytes:
+    """Return a copy of a skops dump with the node at ``keys`` replaced."""
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    parent = schema
+    for key in keys[:-1]:
+        parent = parent[key]
+    parent[keys[-1]] = new_state
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            else:
+                out.writestr(name, src.read(name))
+    return buffer.getvalue()
