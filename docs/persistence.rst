@@ -79,6 +79,24 @@ Before version 0.10, users could pass ``trusted=True`` to skip the
 audit phase, which is now removed to encourage users to validate the input
 before loading.
 
+.. _persistence-trusting-types:
+
+Trusting a type is more than allowing an object of that type to exist. To
+build the object, skops may call the type, or its ``__new__`` and
+``__setstate__``, with arguments taken from the file, and a function you trust
+may be called the same way. Only trust a type or function if you are fine with
+it being called with arguments chosen by whoever wrote the file. In
+particular:
+
+- for a file from a source you don't trust, never trust types or functions
+  that open or create files, connect to databases, start processes, or run
+  code, such as ``subprocess.Popen``, ``logging.FileHandler``, ``io.FileIO``,
+  ``zipfile.ZipFile``, ``sqlite3.Connection``, ``numpy.memmap``,
+  ``builtins.eval``, ``builtins.exec``, or ``os.system``.
+- when :func:`skops.io.get_untrusted_types` lists a function or method name,
+  such as ``operator.methodcaller.<name>`` or ``module.Class.method``,
+  trusting it allows that call.
+
 Note that everything in the above list is safe to load. We already have many
 types included as trusted by default, and some of the above values might be
 added to that list in the future.

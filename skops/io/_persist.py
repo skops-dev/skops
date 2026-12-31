@@ -131,7 +131,9 @@ def load(file: str | Path | BinaryIO, trusted: TrustedTypes | None = None) -> An
         The object will be loaded only if there are only trusted objects and
         objects of types listed in ``trusted`` in the dumped file. Types can be
         given by their fully qualified name, as returned by
-        :func:`~skops.io.get_untrusted_types`, or as the type itself.
+        :func:`~skops.io.get_untrusted_types`, or as the type itself. A
+        trusted type or function may be called with arguments from the file,
+        see :ref:`trusting types <persistence-trusting-types>`.
 
     Returns
     -------
@@ -170,7 +172,9 @@ def loads(data: bytes, trusted: TrustedTypes | None = None) -> Any:
         The object will be loaded only if there are only trusted objects and
         objects of types listed in ``trusted`` in the dumped file. Types can be
         given by their fully qualified name, as returned by
-        :func:`~skops.io.get_untrusted_types`, or as the type itself.
+        :func:`~skops.io.get_untrusted_types`, or as the type itself. A
+        trusted type or function may be called with arguments from the file,
+        see :ref:`trusting types <persistence-trusting-types>`.
 
     Returns
     -------
