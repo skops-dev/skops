@@ -6,7 +6,7 @@ import operator
 import pickle
 import uuid
 import zoneinfo
-from collections import defaultdict
+from collections import defaultdict, deque
 from functools import partial
 from reprlib import Repr
 from types import FunctionType, MethodType
@@ -724,6 +724,53 @@ def zoneinfo_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     }
 
 
+def complex_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    # ``complex`` has no ``__reduce__`` of its own (pickle special-cases it), and
+    # neither ``__getstate__`` nor ``__dict__`` hold its value, so
+    # ``object_get_state`` would only save the type, which loads as ``0j``.
+    if type(obj) is not complex:
+        # The constructor of a subclass may have another signature, and its
+        # attributes would be lost, unless the subclass has its own
+        # ``__reduce__`` which returns a call of its constructor. NumPy scalars
+        # are not dispatched here.
+        res = object_get_state(obj, save_context)
+        if res["__loader__"] == "ConstructorFromReduceNode":
+            return res
+        raise UnsupportedTypeException(
+            f"{type(obj).__name__} is a subclass of complex, which is not supported,"
+            " since its value or attributes would be lost; use a complex instead."
+        )
+    return {
+        "__class__": type(obj).__name__,
+        "__module__": get_module(type(obj)),
+        "__loader__": "ConstructorFromReduceNode",
+        "content": get_state((obj.real, obj.imag), save_context),
+    }
+
+
+def deque_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
+    # ``deque.__reduce__`` returns its items separately from the constructor
+    # arguments, and ``object_get_state`` does not save them. The constructor
+    # takes both the items and ``maxlen``, so one call restores the object.
+    if type(obj) is not deque:
+        # The constructor of a subclass may have another signature, unless the
+        # subclass has its own ``__reduce__`` which returns a call of it.
+        res = object_get_state(obj, save_context)
+        if res["__loader__"] == "ConstructorFromReduceNode":
+            return res
+        raise UnsupportedTypeException(
+            f"{type(obj).__name__} is a subclass of collections.deque, which is not"
+            " supported, since its items would be lost; use a collections.deque or"
+            " a list instead."
+        )
+    return {
+        "__class__": type(obj).__name__,
+        "__module__": get_module(type(obj)),
+        "__loader__": "ConstructorFromReduceNode",
+        "content": get_state((list(obj), obj.maxlen), save_context),
+    }
+
+
 class ConstructorFromReduceNode(Node):
     def __init__(
         self,
@@ -1013,6 +1060,8 @@ GET_STATE_DISPATCH_FUNCTIONS = [
     (operator.itemgetter, operator_func_get_state),
     (operator.methodcaller, operator_func_get_state),
     (zoneinfo.ZoneInfo, zoneinfo_get_state),
+    (complex, complex_get_state),
+    (deque, deque_get_state),
     (object, object_get_state),
 ]
 

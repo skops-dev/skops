@@ -7,7 +7,7 @@ import re
 import struct
 import sys
 import warnings
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from datetime import datetime, time, timedelta, timezone
 from functools import partial, wraps
 from pathlib import Path
@@ -1677,6 +1677,93 @@ def test_timezone_aware(obj):
     # timezones only the offset, so also check that the timezone and its name
     # were restored.
     assert repr(loaded_obj) == repr(obj)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        1 + 2j,
+        complex(-0.0, float("inf")),
+        deque(),
+        deque([1, "a", None]),
+        deque([1, 2], maxlen=3),
+        deque([deque([1j]), {"a": 1}]),
+    ],
+    ids=repr,
+)
+def test_complex_and_deque(obj):
+    # Only the type of these objects was saved, so they were loaded as ``0j``
+    # and as an empty deque without a maxlen.
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    # repr also covers the sign of zero and maxlen, which == ignores
+    assert repr(loaded_obj) == repr(obj)
+
+
+class DequeSubclass(deque):
+    pass
+
+
+class ComplexSubclass(complex):
+    pass
+
+
+@pytest.mark.parametrize(
+    "obj, match",
+    [
+        (DequeSubclass([1, 2]), "subclass of collections.deque"),
+        (ComplexSubclass(1, 2), "subclass of complex"),
+    ],
+)
+def test_complex_and_deque_subclass_unsupported(obj, match):
+    with pytest.raises(UnsupportedTypeException, match=match):
+        dumps(obj)
+
+
+class DequeSubclassWithReduce(deque):
+    def __init__(self, name, items=(), maxlen=None):
+        super().__init__(items, maxlen)
+        self.name = name
+
+    def __reduce__(self):
+        return type(self), (self.name, list(self), self.maxlen)
+
+
+class ComplexSubclassWithReduce(complex):
+    def __reduce__(self):
+        return type(self), (self.real, self.imag)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [DequeSubclassWithReduce("a", [1, 2], 3), ComplexSubclassWithReduce(1, -2)],
+    ids=["deque", "complex"],
+)
+def test_complex_and_deque_subclass_with_reduce(obj):
+    # the subclass itself says which constructor call restores it
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert getattr(loaded_obj, "maxlen", None) == getattr(obj, "maxlen", None)
+    assert loaded_obj.__dict__ == obj.__dict__
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_numpy_complex_scalar(dtype):
+    # np.complex128 is a subclass of complex, but has its own get_state
+    obj = dtype(1 + 2j)
+    loaded_obj = loads(dumps(obj))
+    assert type(loaded_obj) is dtype
+    assert loaded_obj == obj
+
+
+def test_complex_and_deque_untrusted():
+    dumped = dumps([1j, deque([1])])
+    assert get_untrusted_types(data=dumped) == ["builtins.complex", "collections.deque"]
+    with pytest.raises(UntrustedTypesFoundException):
+        loads(dumped)
 
 
 def test_zoneinfo_from_file_unsupported():
