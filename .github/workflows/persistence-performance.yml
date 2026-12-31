@@ -18,16 +18,12 @@ jobs:
       with:
         # hatch-vcs derives the version from git tags, so it needs them.
         fetch-depth: 0
-    - name: Set up Python
-      uses: actions/setup-python@v7
+    - uses: prefix-dev/setup-pixi@v0.11.3
       with:
-        python-version: "3.10"
-    - name: Install requirements
-      run: |
-        pip install .[tests]
-        pip --version
-        pip list
+        pixi-version: v0.68.0
+        environments: ci-sklearn19
+        frozen: true
     - name: Run persistence performance checks
-      run: python3.10 scripts/check_persistence_performance.py
+      run: pixi run -e ci-sklearn19 python scripts/check_persistence_performance.py
     - name: Run file size checks
-      run: python3.10 scripts/check_file_size.py
+      run: pixi run -e ci-sklearn19 python scripts/check_file_size.py
