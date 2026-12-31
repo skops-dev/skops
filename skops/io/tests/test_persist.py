@@ -68,6 +68,7 @@ import skops
 from skops.io import dump, dumps, get_untrusted_types, load, loads, visualize
 from skops.io._audit import NODE_TYPE_MAPPING, Node, get_tree
 from skops.io._general import dict_get_state, list_get_state, set_get_state
+from skops.io._numpy import _is_saved_masked_array, _record_size
 from skops.io._protocol import PROTOCOL
 from skops.io._sklearn import UNSUPPORTED_TYPES, loss_get_state
 from skops.io._trusted_types import (
@@ -1066,6 +1067,106 @@ def test_numpy_dtype_object_does_not_store_broken_file():
 
     # this estimator should not have any numpy file
     assert not any(file.endswith(".npy") for file in files)
+
+
+RECORD_DTYPE = [("a", "i1"), ("b", "?")]
+NESTED_DTYPE = [("a", "i4"), ("b", [("c", "f8"), ("d", "S3", 2)])]
+
+
+@pytest.mark.parametrize(
+    "array",
+    [
+        np.ma.MaskedArray([1, 2, 3]),
+        np.ma.MaskedArray([[1.0, 2.0], [3.0, 4.0]], mask=[[0, 1], [1, 0]]),
+        np.ma.MaskedArray(1.5),
+        np.ma.MaskedArray(1.5, mask=True),
+        np.ma.MaskedArray(np.empty((0, 3))),
+        np.ma.MaskedArray(np.array([1, "a", None], dtype=object), mask=[0, 1, 0]),
+        np.ma.MaskedArray(np.ones(2, dtype=RECORD_DTYPE), mask=[(0, 1), (1, 0)]),
+        np.ma.MaskedArray(np.ones(2, dtype=RECORD_DTYPE), keep_mask=False),
+        np.ma.MaskedArray(np.ones(2, dtype=RECORD_DTYPE), mask=[(0, 1), (1, 0)])[0],
+        np.ma.MaskedArray(np.ones(2, dtype=NESTED_DTYPE), mask=[(0, (1, (0, 1)))] * 2),
+        np.ma.MaskedArray(np.ones(2, dtype=RECORD_DTYPE + [("c", "f8")]))[["a", "c"]],
+        np.ma.masked,
+    ],
+    ids=[
+        "no-mask",
+        "mask",
+        "0-d-no-mask",
+        "0-d-mask",
+        "empty",
+        "object",
+        "structured",
+        "structured-no-mask",
+        "record",
+        "nested",
+        "fields",
+        "masked",
+    ],
+)
+def test_masked_array(array):
+    # A masked array is saved with its mask as it is: ``nomask``, or a boolean
+    # for each value of the data, in a ``np.void`` for a single record.
+    # Structured data is without a mask if created with ``keep_mask=False``,
+    # and NumPy gives it one when it is loaded. The mask of fields taken from a
+    # record keeps the offsets they had in the mask of the record.
+    dumped = dumps(array)
+    # a record and ``np.ma.masked`` are of other classes, and load as an array
+    loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
+
+    assert isinstance(loaded, np.ma.MaskedArray)
+    assert loaded.dtype == array.dtype
+    assert loaded.shape == array.shape
+    np.testing.assert_array_equal(loaded.data, array.data)
+    np.testing.assert_array_equal(np.ma.getmaskarray(loaded), np.ma.getmaskarray(array))
+    if array.dtype.names is None:
+        assert (loaded.mask is np.ma.nomask) == (array.mask is np.ma.nomask)
+
+
+@pytest.mark.parametrize(
+    "dtype, shape",
+    [(RECORD_DTYPE, 0), ([("a", "S0"), ("b", "i1")], 2)],
+    ids=["no-record", "field-without-size"],
+)
+def test_masked_array_which_would_not_be_loaded_raises(dtype, shape):
+    # NumPy creates a record as the fill value of a structured masked array,
+    # and a boolean for each of its values as the mask. Without a record, or
+    # with a field without a size, a file would not hold as much, so such an
+    # array is not loaded, see ``_is_saved_masked_array``, and not saved.
+    array = np.ma.MaskedArray(np.zeros(shape, dtype=dtype))
+    with pytest.raises(UnsupportedTypeException, match="only supported if"):
+        dumps(array)
+
+
+def test_masked_array_check_of_a_size_numpy_gets_wrong():
+    # NumPy does not notice that the size of these four fields of a GiB each
+    # does not fit into a C int, and takes it to be 0. A file needs no space
+    # for an array of that dtype, and its fill value would be created in full.
+    dtype = np.dtype(",".join(["(1073741824,)i1"] * 4))
+    assert _record_size(dtype) == 4 * 1073741824
+    if dtype.itemsize:  # pragma: no cover
+        pytest.skip("NumPy gets the size right")
+    # the array is not kept: a failure message must not read its values
+    is_saved = _is_saved_masked_array(np.ndarray((), dtype=dtype), np.ma.nomask)
+    assert not is_saved
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [
+        False,
+        [False, False],
+        np.zeros(
+            2, dtype={"names": ["a", "b"], "formats": ["?", "?"], "offsets": [0, 0]}
+        ),
+    ],
+    ids=["bool", "list", "overlapping-fields"],
+)
+def test_masked_array_check_of_a_mask_numpy_converts(mask):
+    # NumPy takes these as the mask of two records. The two fields of the
+    # last one share a byte, which a file written by hand can declare.
+    data = np.zeros(2, dtype=[("a", "i1"), ("b", "i1")])
+    assert not _is_saved_masked_array(data, mask)
 
 
 def test_loads_from_str():
