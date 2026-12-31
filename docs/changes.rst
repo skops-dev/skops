@@ -39,12 +39,11 @@ v0.17
   trusted by default as before, but only in the form skops saves them in,
   e.g. a tuple created from a list whose items are in the file; a file which
   creates them another way, e.g. passes a large NumPy array for a tuple to
-  iterate, or gives a list a state, requires them to be trusted explicitly. scikit-learn estimators are likewise trusted
+  iterate, or gives a list a state, requires them to be trusted explicitly.
+  scikit-learn estimators are likewise trusted
   by default only if the file creates them with ``__new__`` and gives them
   their state, which is how they are saved and all a file could do with them
-  before. This changes
-  the format of protocol 3, which is not released yet; files of earlier
-  protocols load as before. :pr:`602` by `Adrin Jalali`_.
+  before. :pr:`602` by `Adrin Jalali`_.
 - A NumPy scalar must now be loaded from a 0-dimensional array, as skops saves
   it. A crafted file could give a scalar type which is trusted by default, such
   as ``numpy.float64``, an array of any shape instead, of items of a zero-size
