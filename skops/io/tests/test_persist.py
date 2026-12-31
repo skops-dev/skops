@@ -803,6 +803,63 @@ def test_random_state(random_state):
     np.testing.assert_equal(rand_floats_loaded, rand_floats_expected)
 
 
+@pytest.mark.parametrize(
+    "bit_generator", ["PCG64", "PCG64DXSM", "Philox", "SFC64", "MT19937"]
+)
+@pytest.mark.parametrize("pool_size", [4, 1024])
+def test_random_generator_seed_sequence(bit_generator, pool_size):
+    # a spawned child, and a parent which has spawned children
+    seed_seq = np.random.SeedSequence([1, 2], pool_size=pool_size)
+    child = seed_seq.spawn(2)[1]
+    for obj in (seed_seq, child):
+        rng = np.random.Generator(getattr(np.random, bit_generator)(obj))
+        dumped = dumps(rng)
+        assert get_untrusted_types(data=dumped) == []
+        loaded = loads(dumped)
+        assert loaded.bit_generator.seed_seq.state == obj.state
+        np.testing.assert_equal(loaded.random(10), rng.random(10))
+
+
+@pytest.mark.parametrize(
+    "entropy",
+    [
+        2**200,
+        [1, 2**70],
+        (1, 2),
+        np.int64(5),
+        np.array([1, 2], dtype=np.uint32),
+        np.array([2**70, 3]),
+    ],
+    ids=["int", "list", "tuple", "scalar", "array", "object-array"],
+)
+def test_random_generator_entropy(entropy):
+    seed_seq = np.random.SeedSequence(entropy)
+    rng = np.random.Generator(np.random.PCG64(seed_seq))
+    loaded = loads(dumps(rng))
+    assert repr(loaded.bit_generator.seed_seq.state) == repr(seed_seq.state)
+    np.testing.assert_equal(loaded.random(10), rng.random(10))
+
+
+@pytest.mark.parametrize(
+    "seed_seq, msg",
+    [
+        (np.random.SeedSequence(0, pool_size=1025), "pool_size from 4 to 1024"),
+        (
+            np.random.SeedSequence(np.zeros(2**14, "uint32"), pool_size=1024),
+            "times the size of the entropy",
+        ),
+        (np.random.SeedSequence(range(3)), "Expected only dicts"),
+        (np.random.SeedSequence(np.ma.array([1, 2])), "Expected only dicts"),
+    ],
+    ids=["pool_size", "work", "range", "MaskedArray"],
+)
+def test_random_generator_not_loadable_is_not_saved(seed_seq, msg):
+    # such a file would be refused by ``RandomGeneratorNode``
+    rng = np.random.Generator(np.random.PCG64(seed_seq))
+    with pytest.raises(UnsupportedTypeException, match=msg):
+        dumps(rng)
+
+
 class CVEstimator(BaseEstimator):
     def __init__(self, cv=None):
         self.cv = cv

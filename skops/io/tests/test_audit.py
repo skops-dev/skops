@@ -5,7 +5,7 @@ import json
 import operator
 import re
 import tracemalloc
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import suppress
 from datetime import timezone
 from functools import partial
@@ -336,6 +336,140 @@ def test_random_generator_construct_rejects_non_bit_generator():
     with pytest.raises(ValueError, match="Expected a numpy.random bit generator"):
         loads(evil, trusted=["numpy.random.set_bit_generator"])
     assert np.random.get_state()[0] == state_before[0]
+
+
+def _put_in_state(obj, keys: list, value) -> bytes:
+    """Dump ``obj`` with the node at ``keys`` of its state replaced by ``value``."""
+    # dumped together, so that the nodes of both have distinct ids
+    data = dumps([obj, value])
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    return _replace_child(data, ["content", 0, *keys], schema["content"][1])
+
+
+def _iter_states(state):
+    """Yield every node state in a part of a schema."""
+    if isinstance(state, dict):
+        if "__loader__" in state:
+            yield state
+        for value in state.values():
+            yield from _iter_states(value)
+    elif isinstance(state, list):
+        for value in state:
+            yield from _iter_states(value)
+
+
+_RS = np.random.RandomState(0).get_state(legacy=False)
+_MT19937 = np.random.Generator(np.random.MT19937(0))
+_SEED_SEQ = dict(entropy=0, spawn_key=(), pool_size=4, n_children_spawned=0)
+_NOT_PLAIN = "Expected only dicts, lists, tuples, numbers, strings and arrays"
+
+
+@pytest.mark.parametrize(
+    "obj, keys, value",
+    [
+        (
+            np.random.RandomState(0),
+            ["content"],
+            {**_RS, "state": defaultdict(list, {"pos": 624})},
+        ),
+        (np.random.RandomState(0), ["content"], {**_RS, "state": OrderedDict(pos=1)}),
+        (
+            _MT19937,
+            ["content", "bit_generator"],
+            {**_MT19937.bit_generator.state, "state": defaultdict(list, {"pos": 624})},
+        ),
+        (np.random.default_rng(0), ["content", "seed_seq"], OrderedDict(entropy=0)),
+        (
+            np.random.default_rng(0),
+            ["content", "seed_seq"],
+            {**_SEED_SEQ, "entropy": np.ma.array([1, 2])},
+        ),
+        (
+            np.random.default_rng(0),
+            ["content", "seed_seq"],
+            {**_SEED_SEQ, "entropy": np.array([defaultdict(list)], dtype=object)},
+        ),
+    ],
+    ids=[
+        "RandomState-defaultdict",
+        "RandomState-OrderedDict",
+        "Generator-defaultdict",
+        "SeedSequence-OrderedDict",
+        "SeedSequence-MaskedArray",
+        "SeedSequence-object-array",
+    ],
+)
+def test_random_state_with_other_containers_is_rejected(obj, keys, value):
+    # numpy reads a random state with ``state[key]``, so e.g. a defaultdict
+    # in it would have its default factory called for a missing key. Only
+    # the plain containers numpy itself uses are accepted.
+    data = _put_in_state(obj, keys, value)
+    with pytest.raises(ValueError, match=_NOT_PLAIN):
+        loads(data)
+
+
+def test_random_state_referring_to_an_enclosing_dict_is_rejected():
+    # The state is a reference to a dict which is still being read when the
+    # random state is, so only the constructed state shows its content.
+    obj = {"bit_generator": "MT19937", "state": defaultdict(list), "rs": None}
+    data = dumps({**obj, "rs": np.random.RandomState(0)})
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    alias = {key: schema[key] for key in ("__class__", "__module__", "__loader__")}
+    alias["__id__"] = schema["__id__"]
+    (rs_state,) = [
+        state
+        for state in _iter_states(schema)
+        if state["__loader__"] == "RandomStateNode"
+    ]
+    rs_state["content"] = alias
+    data = _replace_child(data, ["content"], schema["content"])
+    with pytest.raises(ValueError, match=_NOT_PLAIN):
+        loads(data)
+
+
+def test_random_state_which_holds_itself_is_rejected():
+    # An item which reuses the ``__id__`` of its list is loaded as that list,
+    # on which numpy recurses until the interpreter crashes.
+    value = {**_SEED_SEQ, "entropy": [0]}
+    data = _put_in_state(np.random.default_rng(0), ["content", "seed_seq"], value)
+    schema = json.loads(ZipFile(io.BytesIO(data)).read("schema.json"))
+    seed_seq = schema["content"][0]["content"]["seed_seq"]
+    # the list [0], the key types of a dict are a list of types
+    (entropy,) = [
+        state
+        for state in _iter_states(seed_seq)
+        if state["__loader__"] == "ListNode"
+        and [item["__loader__"] for item in state["content"]] == ["JsonNode"]
+    ]
+    entropy["content"] = [dict(entropy)]
+    data = _replace_child(data, ["content", 0, "content", "seed_seq"], seed_seq)
+    with pytest.raises(ValueError, match=_NOT_PLAIN):
+        loads(data)
+
+
+@pytest.mark.parametrize(
+    "seed_seq, msg",
+    [
+        ({**_SEED_SEQ, "pool_size": 1025}, "pool_size from 4 to 1024"),
+        ({**_SEED_SEQ, "pool_size": 32_000}, "pool_size from 4 to 1024"),
+        ({**_SEED_SEQ, "pool_size": 3}, "pool_size from 4 to 1024"),
+        ({**_SEED_SEQ, "pool_size": 4.0}, "pool_size from 4 to 1024"),
+        ({**_SEED_SEQ, "pool_size": True}, "pool_size from 4 to 1024"),
+        ({**_SEED_SEQ, "pool_size": "4"}, "pool_size from 4 to 1024"),
+        ({**_SEED_SEQ, "other": 1}, "Expected a dict with the keys"),
+        (
+            {**_SEED_SEQ, "entropy": np.zeros(2**14, "uint32"), "pool_size": 1024},
+            "times the size of the entropy",
+        ),
+    ],
+    ids=["1025", "32000", "3", "float", "bool", "str", "key", "work"],
+)
+def test_seed_sequence_state_is_checked(seed_seq, msg):
+    # SeedSequence hashes each word of its entropy into each word of its pool,
+    # and both are read from the file.
+    data = _put_in_state(np.random.default_rng(0), ["content", "seed_seq"], seed_seq)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
 
 
 def test_cached_node_resolves_to_memoized_node():

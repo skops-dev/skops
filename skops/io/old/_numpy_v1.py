@@ -7,6 +7,7 @@ import numpy as np
 
 from skops.io._audit import Node, get_tree
 from skops.io._general import DictNode
+from skops.io._numpy import _raise_on_bad_random_state
 from skops.io._trusted_types import NUMPY_RANDOM_BIT_GENERATOR_TYPE_NAMES
 from skops.io._utils import LoadContext, TrustedTypes, gettype
 
@@ -81,6 +82,7 @@ class RandomGeneratorNode(Node):
                 " This is probably due to a corrupted or a malicious file."
             )
         bit_generator = bit_generator_cls()
+        _raise_on_bad_random_state(bit_generator_state)
         bit_generator.state = bit_generator_state
 
         # next create the generator instance
