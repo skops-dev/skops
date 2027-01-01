@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import singledispatch
 from types import ModuleType
 from typing import Any, Sequence, Type, Union
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 from ._protocol import PROTOCOL
 from .exceptions import UnsupportedTypeException
@@ -129,6 +129,8 @@ class SaveContext:
     zip_file: ZipFile
     protocol: int = PROTOCOL
     memo: dict[int, Any] = field(default_factory=dict)
+    # Maps Python ``id(obj)`` to deterministic sequential IDs starting at 1.
+    _memo_ids: dict[int, int] = field(default_factory=dict)
     # The ids of the objects whose state is being computed right now, i.e. the
     # path from the root object to the current one, mapped to whether a
     # reference back to that object was found inside its own state. Used by
@@ -136,17 +138,37 @@ class SaveContext:
     in_progress: dict[int, bool] = field(default_factory=dict)
 
     def memoize(self, obj: Any) -> int:
-        # Currently, the only purpose for saving the object id is to make sure
-        # that for the length of the context that the main object is being
-        # saved, all attributes persist, so that the same id cannot be re-used
-        # for different objects.
-        obj_id = id(obj)
-        if obj_id not in self.memo:
-            self.memo[obj_id] = obj
-        return obj_id
+        # Assign sequential positive IDs in first-visit order instead of raw
+        # ``id(obj)`` memory addresses so saving the same object graph yields
+        # deterministic ``__id__`` values and archive filenames. Keep a strong
+        # reference to every memoized object in ``self.memo`` for the lifetime
+        # of the save context so Python cannot reuse ``id(obj)`` for another
+        # ephemeral object before saving completes.
+        obj_addr = id(obj)
+        if obj_addr not in self._memo_ids:
+            # Start at 1 so every assigned __id__ is truthy (Node.__init__
+            # checks ``if saved_id and memoize:``).
+            seq_id = len(self._memo_ids) + 1
+            self._memo_ids[obj_addr] = seq_id
+            self.memo[seq_id] = obj
+        return self._memo_ids[obj_addr]
 
     def clear_memo(self) -> None:
         self.memo.clear()
+        self._memo_ids.clear()
+
+    def write_file(
+        self, filename: str, data: bytes | bytearray | memoryview | str
+    ) -> None:
+        """Write ``data`` to the archive with a fixed timestamp for determinism."""
+        info = ZipInfo(filename=filename, date_time=(1980, 1, 1, 0, 0, 0))
+        info.external_attr = 0o600 << 16
+        self.zip_file.writestr(
+            info,
+            data,
+            compress_type=self.zip_file.compression,
+            compresslevel=self.zip_file.compresslevel,
+        )
 
 
 @dataclass(frozen=True)
