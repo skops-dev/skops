@@ -250,7 +250,91 @@ Supported libraries
 Skops intends to support all of **scikit-learn**, that is, not only its
 estimators, but also other classes like cross validation splitters. Furthermore,
 most types from **numpy** and **scipy** should be supported, such as (sparse)
-arrays, dtypes, random generators, and ufuncs.
+arrays, dtypes, random generators, and ufuncs. **pandas** objects, that is
+``DataFrame``, ``Series``, the indexes ``Index``, ``RangeIndex``,
+``DatetimeIndex``, ``TimedeltaIndex`` and ``CategoricalIndex``, the extension
+arrays and extension dtypes of pandas itself, and the scalars ``Timestamp``,
+``Timedelta``, ``NA`` and ``NaT``, are supported as well with pandas 2.0 or
+later, without time zones. They are stored as the arrays they are made of and
+rebuilt through the public pandas constructors, so that no pandas internals end
+up in the file, and a file written with one pandas version loads with any
+other.
+
+The pandas types are not trusted by default. ``skops.io.PANDAS_TYPES`` holds
+the public names of every pandas class skops builds, and is what to pass to
+load the pandas objects of a file, along with the other types you trust:
+
+.. code-block:: python
+
+    from skops.io import PANDAS_TYPES, get_untrusted_types, load
+
+    unknown_types = get_untrusted_types(file="my-model.skops")
+    # review the names that are not pandas ones
+    print(sorted(set(unknown_types) - set(PANDAS_TYPES)))
+    loaded = load("my-model.skops", trusted=[*PANDAS_TYPES, MyEstimator])
+
+A loader only accepts the classes it builds, so a file cannot name another
+pandas class, or a module of pandas such as its test suite, under a trusted
+name. Passing the pandas classes themselves as ``trusted`` works too and stands
+for these public names; files written by skops before 0.17 with pandas before
+3.0 name some classes by the private module that defines them, e.g.
+``pandas.core.series.Series``, which such a class does not cover. The public
+names are only accepted on skops' pandas loaders, so trusting them
+does not let the generic loaders, which call a class with arguments from the
+file, build pandas objects either. For the same reason the pandas classes
+themselves, rather than their instances, cannot be saved: a trusted class
+object could be called later by another trusted object, with arguments from
+the file.
+
+To keep this first version within what fitted estimators hold, a
+``MultiIndex``, as made by grouping on several columns, and time zone aware
+datetimes, with their ``DatetimeTZDtype`` and aware ``Timestamp`` objects, are
+not supported yet: saving them raises an ``UnsupportedTypeException``. Convert
+aware datetimes to naive UTC values, e.g. with ``series.dt.tz_convert(None)``
+for a column or ``index.tz_convert(None)`` for an index, and keep the zone's
+name separately, and a ``MultiIndex`` to columns, e.g. with ``reset_index()``.
+Do so before fitting too: some estimators, such as those of
+``category_encoders``, keep the dtypes of every input column, and cannot be
+saved if one of them is time zone aware.
+
+The dtypes are kept, including the missing value of a string dtype,
+``pandas.NA`` or ``NaN``, where the loading pandas version has them: strings
+with ``NaN`` as missing value load as object arrays on pandas 2.0, and on 2.1
+and 2.2 without pyarrow. The storage of a string dtype, python or pyarrow, is
+kept when pyarrow is installed, except that pandas 2.1 and 2.2 have strings
+with ``NaN`` as missing value only with pyarrow storage. The ``flags`` of a
+``Series`` or ``DataFrame`` are kept too. Their ``attrs`` are not supported:
+pandas deep copies them on most operations, into every column, row or group it
+hands out, so a ``Series`` or ``DataFrame`` with ``attrs`` cannot be saved;
+clear them before saving, or before fitting an estimator that keeps parts of
+the data, e.g. with ``obj.attrs = {}``. For the same reason, the name of an
+``Index`` or ``Series`` must be a plain label: a ``str``, an ``int``, a
+``float``, a ``bool``, ``None``, a numpy bool, integer, float, string or
+datetime-like scalar, a ``Timestamp``, a ``Timedelta``, ``pandas.NA`` or
+``pandas.NaT``, or a flat tuple of these. Names which subclass ``str`` or
+``int``, e.g. the members of a ``str`` or ``int`` enum, are saved as the plain
+``str`` or ``int`` they are, as are such strings in a string array. The ``freq`` of an index is not kept, since restoring it would call
+pandas' offset constructors with arguments from the file. Arrays pandas shares
+between objects, e.g. a ``Series`` built over a numpy array without a copy, or
+two columns of a
+``DataFrame`` holding one extension array, are saved for each pandas object, so
+the loaded pandas objects do not share memory with each other, and a file
+naming one array for two pandas objects is refused. The pyarrow backed
+arrays and dtypes, those with an ``ArrowDtype``, are not supported yet, and
+neither are the period, interval and sparse arrays, dtypes and indexes, the
+plain ``NumpyExtensionArray``. Other pandas objects, such as the ``Period``,
+``Interval`` and date offset scalars, are saved through their state, as before
+pandas was supported, under their own names: :func:`skops.io.get_untrusted_types`
+lists them, and trusting one lets the file call its constructor with arguments
+of its own, which pandas parses, e.g. as dates or frequencies. Files written by
+skops before 0.17 with pandas 3 that saved one of the types above through its
+state are refused as possibly malicious; skops 0.16 could not load most of them
+back either, so save the original objects again with this version, after
+converting a ``MultiIndex`` or time zone aware datetimes as above. A pandas
+class used as a parameter, e.g. ``make_column_selector(
+dtype_include=pd.CategoricalDtype)``, is one of these: give the dtype by name,
+such as ``"category"``, instead. The extension arrays and dtypes of other libraries
+are saved through their state under their own class, as any other object.
 
 Apart from this core, we plan to support machine learning libraries commonly
 used be the community. So far, we have tested the following libraries:

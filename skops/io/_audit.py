@@ -5,7 +5,14 @@ from contextlib import contextmanager
 from typing import Any, Generator, Type, Union
 
 from ._protocol import PROTOCOL
-from ._utils import LoadContext, TrustedTypes, get_module, get_type_paths
+from ._utils import (
+    RESERVED_TYPE_LOADERS,
+    LoadContext,
+    TrustedTypes,
+    get_module,
+    get_type_paths,
+    is_allowed_loader,
+)
 from .exceptions import UntrustedTypesFoundException
 
 NODE_TYPE_MAPPING: dict[tuple[str, int], Type[Node]] = {}
@@ -448,4 +455,24 @@ def get_tree(
     # Check the loader before building its node, so that nothing in a rejected
     # subtree is read or parsed.
     _check_node_type(node_cls, allowed_types)
+    type_name = f"{state.get('__module__')}.{state.get('__class__')}"
+    if not is_allowed_loader(type_name, loader):
+        allowed = " or ".join(sorted(RESERVED_TYPE_LOADERS[type_name]))
+        if not allowed:
+            raise ValueError(
+                f"{type_name} is not supported by this version of skops, and not"
+                f" loaded by {loader}. This is probably due to a corrupted or a"
+                " malicious file, or to a file written by skops before 0.17 with"
+                " pandas 3, which this version cannot load."
+            )
+        raise ValueError(
+            f"{type_name} can only be loaded by {allowed}, not by {loader}. This is"
+            " probably due to a corrupted or a malicious file, or to a file written"
+            " by skops before"
+            " 0.17 with pandas 3, which saved pandas objects this way and could"
+            " not load most of them back. Save the original objects again with"
+            " this version; pandas classes themselves, e.g. a dtype given to a"
+            " column selector, cannot be saved, use the dtype's name such as"
+            ' "category" instead.'
+        )
     return node_cls(state, load_context, trusted=trusted)
