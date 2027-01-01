@@ -877,7 +877,7 @@ def bytes_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
     obj_id = save_context.memoize(obj)
     f_name = f"{obj_id}.bin"
     if f_name not in save_context.zip_file.namelist():
-            save_context.write_file(f_name, obj)
+        save_context.write_file(f_name, obj)
     res = {
         "__class__": obj.__class__.__name__,
         "__module__": get_module(type(obj)),
