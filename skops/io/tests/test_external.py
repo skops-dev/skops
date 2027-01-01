@@ -57,6 +57,29 @@ def rank_data(clf_data):
     return X, y, group
 
 
+# CatBoost data is a little different so that it works as categorical data
+@pytest.fixture(scope="module")
+def cb_clf_data(clf_data):
+    X, y = clf_data
+    X = (X - X.min()).astype(int)
+    return X, y
+
+
+@pytest.fixture(scope="module")
+def cb_regr_data(regr_data):
+    X, y = regr_data
+    X = (X - X.min()).astype(int)
+    return X, y
+
+
+@pytest.fixture(scope="module")
+def cb_rank_data(rank_data):
+    X, y, group = rank_data
+    X = (X - X.min()).astype(int)
+    group_id = sum([[i] * n for i, n in enumerate(group)], [])
+    return X, y, group_id
+
+
 class TestLightGBM:
     """Tests for LGBMClassifier, LGBMRegressor, LGBMRanker"""
 
@@ -310,26 +333,6 @@ class TestCatboost:
         # printing to stdout don't seem to work, perhaps because of pytest.
         with patch("builtins.print", Mock()), patch("rich.print", Mock()):
             yield
-
-    # CatBoost data is a little different so that it works as categorical data
-    @pytest.fixture(scope="module")
-    def cb_clf_data(self, clf_data):
-        X, y = clf_data
-        X = (X - X.min()).astype(int)
-        return X, y
-
-    @pytest.fixture(scope="module")
-    def cb_regr_data(self, regr_data):
-        X, y = regr_data
-        X = (X - X.min()).astype(int)
-        return X, y
-
-    @pytest.fixture(scope="module")
-    def cb_rank_data(self, rank_data):
-        X, y, group = rank_data
-        X = (X - X.min()).astype(int)
-        group_id = sum([[i] * n for i, n in enumerate(group)], [])
-        return X, y, group_id
 
     @pytest.fixture
     def trusted(self):
