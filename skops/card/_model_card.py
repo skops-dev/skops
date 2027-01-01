@@ -214,13 +214,17 @@ class TableSection(Section):
             raise ValueError("Trying to add table with no columns")
 
     def format(self) -> str:
+        def escape_cell(value: Any) -> str:
+            # A literal pipe would start a new Markdown column. Keep escaped pipes.
+            return re.sub(r"(?<!\\)\|", r"\\|", str(value))
+
         table = PrettyTable()
         table.set_style(TableStyle.MARKDOWN)
         for key, values in self.table.items():
             # replace \n with <br /> (html new line tag) so that line breaks are
             # not converted into new rows with PrettyTable.
-            values = [str(value).replace("\n", "<br />") for value in values]
-            table.add_column(str(key), values)
+            values = [escape_cell(value).replace("\n", "<br />") for value in values]
+            table.add_column(escape_cell(key), values)
 
         table = table.get_string()
 
