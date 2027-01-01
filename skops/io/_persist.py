@@ -40,7 +40,7 @@ def _save(obj: Any, compression: int, compresslevel: int | None) -> io.BytesIO:
 
         state["protocol"] = save_context.protocol
         state["_skops_version"] = skops.__version__
-        zip_file.writestr("schema.json", json.dumps(state, indent=2))
+        save_context.write_file("schema.json", json.dumps(state, indent=2))
 
     return buffer
 
