@@ -26,7 +26,6 @@ from sklearn.metrics import (
     confusion_matrix,
     f1_score,
 )
-from sklearn.model_selection import train_test_split
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.pipeline import Pipeline
 
@@ -40,11 +39,10 @@ from skops import card
 
 twenty_train = fetch_20newsgroups(subset="train", shuffle=True, random_state=42)
 
-twenty_validation = fetch_20newsgroups(subset="test", shuffle=True, random_state=42)
+twenty_test = fetch_20newsgroups(subset="test", shuffle=True, random_state=42)
 
-X_train, X_test, y_train, y_test = train_test_split(
-    twenty_train.data, twenty_train.target, test_size=0.3, random_state=42
-)
+X_train, y_train = twenty_train.data, twenty_train.target
+X_test, y_test = twenty_test.data, twenty_test.target
 
 # %%
 # Train a Model
@@ -73,7 +71,7 @@ docs_new = [
     " buffer intended for output to a display device.."
 ]
 predicted = model.predict(docs_new)
-print(twenty_train.target[predicted[0]])
+print(twenty_train.target_names[predicted[0]])
 
 # %%
 # Save the model
@@ -127,8 +125,8 @@ model_card.add(
 
 y_pred = model.predict(X_test)
 eval_descr = (
-    "The model is evaluated on validation data from 20 news group's test split,"
-    " using accuracy and F1-score with micro average."
+    "The model is evaluated on the 20 Newsgroups test split,"
+    " using accuracy and micro-averaged F1-score."
 )
 model_card.add(eval_method=eval_descr)
 
