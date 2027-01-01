@@ -3,9 +3,11 @@ import copyreg
 import importlib
 import inspect
 import io
+import itertools
 import json
 import operator
 import os
+import random
 import re
 import struct
 import sys
@@ -13,7 +15,7 @@ import threading
 import types
 import warnings
 from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import IntEnum
 from fractions import Fraction
@@ -53,7 +55,7 @@ from sklearn.model_selection import (
     ShuffleSplit,
     check_cv,
 )
-from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+from sklearn.neighbors import KDTree, KNeighborsClassifier, KNeighborsRegressor
 from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.preprocessing import (
     FunctionTransformer,
@@ -2849,11 +2851,12 @@ class PartialReducingToFactory(partial):
 @pytest.mark.parametrize(
     "cls", [PartialReduceRaises, PartialReducingToFactory], ids=["raises", "factory"]
 )
-def test_fallback_refuses_what_its_builtin_base_cannot_create_empty(cls):
-    # Loading would call ``partial.__new__`` without a function, and fail.
+def test_fallback_refuses_what_its_c_base_cannot_create_empty(cls):
+    # Loading would call ``partial.__new__`` without a function, and fail; its
+    # function and arguments are not in its state either.
     obj = cls(max, 1)
     obj.x = 1
-    with pytest.raises(UnsupportedTypeException, match="cannot be created"):
+    with pytest.raises(UnsupportedTypeException, match="are not supported"):
         dumps(obj)
 
 
@@ -3053,20 +3056,182 @@ def test_fallback_reads_bytes_with_the_methods_of_the_base(cls):
     assert bytes(cls.__mro__[1].__iter__(loaded_obj)) == b"good"
 
 
+class CountReduceRaises(itertools.count):
+    __reduce_ex__ = _raise_type_error
+
+
 class HoldsALock:
     def __init__(self):
         self.lock = threading.RLock()
-        self.x = 1
 
 
-def test_object_holding_a_lock_is_saved_as_before():
-    # A lock is compared by identity and keeps no ``__dict__``; it loads as a
-    # new lock, as it did before.
-    data = dumps(HoldsALock())
+class _SetstateMixin:
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class CountWithPythonSetstate(_SetstateMixin, itertools.count):
+    __reduce_ex__ = _raise_type_error
+
+
+class SeedSequenceSubclass(np.random.SeedSequence):
+    pass
+
+
+class SeedSequenceWithPythonState(np.random.SeedSequence):
+    # Cython pickles ``SeedSequence`` without calling ``__getstate__``
+    def __getstate__(self):
+        return dict(vars(self))
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+def _with_attribute(obj):
+    obj.x = 1
+    return obj
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        HoldsALock(),
+        CountReduceRaises(5),
+        np.random.SeedSequence(12345),
+        _with_attribute(SeedSequenceSubclass(12345)),
+        _with_attribute(CountWithPythonSetstate(5)),
+        pytest.param(
+            _with_attribute(SeedSequenceWithPythonState(12345)),
+            marks=pytest.mark.skipif(
+                "__setstate_cython__" not in vars(np.random.SeedSequence),
+                reason="SeedSequence is pickled by Cython's code from NumPy 2 on",
+            ),
+        ),
+    ],
+    ids=[
+        "lock",
+        "itertools-count",
+        "cython-own-reduce-function",
+        "cython-subclass-with-attributes",
+        "setstate-from-python",
+        "state-of-a-python-subclass-of-a-cython-pickled-class",
+    ],
+)
+def test_fallback_refuses_what_a_c_base_compared_by_identity_keeps(obj):
+    # Neither saves its data through ``__getstate__`` and ``__setstate__``:
+    # a lock would load as a new one, as pickle refuses, a ``count`` as
+    # ``count(0)``, and a ``SeedSequence`` without its entropy.
+    with pytest.raises(UnsupportedTypeException, match="cannot be saved"):
+        dumps(obj)
+
+
+def test_fallback_keeps_a_c_base_without_fields_of_its_own():
+    # Nothing is kept outside of what the state saves.
+    obj = np.random.bit_generator.SeedlessSeedSequence()
+    data = dumps(obj)
     loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
-    assert loaded_obj.x == 1
-    with loaded_obj.lock:
+    assert type(loaded_obj) is type(obj)
+
+
+class TzinfoAndList(tzinfo, list):
+    __reduce_ex__ = _raise_type_error
+
+
+class TzinfoAndDict(tzinfo, dict):
+    __reduce_ex__ = _raise_type_error
+
+
+class TypeAndOSError(TypeError, OSError):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+@pytest.mark.parametrize(
+    "obj, msg",
+    [
+        (TzinfoAndList([1, 2]), "cannot be created"),
+        (TzinfoAndDict(a=1), "cannot be created"),
+        (TypeAndOSError(2, "missing"), "arguments of OSError"),
+    ],
+    ids=["tzinfo-list", "tzinfo-dict", "TypeError-OSError"],
+)
+def test_fallback_refuses_a_class_whose_first_c_class_is_not_its_layout(obj, msg):
+    # The instances are laid out as their ``__base__``, e.g. ``dict``, not as
+    # the C class whose ``__new__`` loading would call, e.g. ``tzinfo``, which
+    # refuses to create a ``dict``; the object is refused, even where that
+    # ``__new__`` happens to work, as for a ``list``. The fields of an
+    # ``OSError`` would be lost.
+    with pytest.raises(UnsupportedTypeException, match=msg):
+        dumps(obj)
+
+
+def test_c_base_of_a_class_with_the_flags_of_a_python_class():
+    # Some Cython classes, e.g. ``pandas.Interval`` with pandas 3, have the
+    # flags of a class written in Python, and are found by their size.
+    from skops.io._general import _adds_c_fields, _c_base, _defined_in_python
+
+    pd = pytest.importorskip("pandas")
+    assert _c_base(pd.Interval) is not None
+    if _defined_in_python(pd.Interval):
+        assert _adds_c_fields(pd.Interval)
+
+    class Slotted:
+        __slots__ = ("a", "b", "__dict__", "__weakref__")
+
+    class Plain(Slotted):
         pass
+
+    for cls in (Slotted, Plain, FixedOffsetReduceRaises, TzinfoAndList):
+        assert not _adds_c_fields(cls)
+
+
+class KDTreeWithAttributes(KDTree):
+    # the usual pattern to pickle the attributes of a subclass of a C class
+    def __getstate__(self):
+        return (super().__getstate__(), vars(self))
+
+    def __setstate__(self, state):
+        super().__setstate__(state[0])
+        self.__dict__.update(state[1])
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+class RandomReducingToFactory(random.Random):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+def test_fallback_keeps_a_c_base_saved_by_state_methods_of_a_subclass():
+    X = np.arange(12.0).reshape(6, 2)
+    obj = KDTreeWithAttributes(X)
+    obj.label = "trees"
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded_obj.label == "trees"
+    np.testing.assert_array_equal(loaded_obj.query(X[:2])[1], obj.query(X[:2])[1])
+
+    rng = RandomReducingToFactory(0)
+    data = dumps(rng)
+    loaded_rng = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded_rng.random() == rng.random()
+
+
+class FixedOffsetReduceRaises(tzinfo):
+    # like ``pytz.FixedOffset``: ``tzinfo`` is compared by identity and has no
+    # fields of its own
+    __reduce_ex__ = _raise_type_error
+
+    def __init__(self, minutes):
+        self.minutes = minutes
+
+
+def test_fallback_keeps_a_tzinfo_subclass():
+    data = dumps(FixedOffsetReduceRaises(90))
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is FixedOffsetReduceRaises
+    assert loaded_obj.minutes == 90
 
 
 def test_fallback_refuses_an_exception_with_its_own_new():
@@ -3163,7 +3328,7 @@ def _moved_ordered_dict():
         "OrderedDict-order",
     ],
 )
-def test_fallback_keeps_the_data_of_the_builtin_base(obj, check):
+def test_fallback_keeps_the_data_of_the_c_base(obj, check):
     # The data is read with the methods of the built-in the class derives
     # from; a ``SimpleNamespace`` keeps its data in its ``__dict__``.
     data = dumps(obj)

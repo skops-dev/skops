@@ -6,6 +6,7 @@ import io
 import json
 import operator
 import pickle
+import struct
 import sys
 import uuid
 import zoneinfo
@@ -13,7 +14,7 @@ from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from functools import partial
 from reprlib import Repr
-from types import FunctionType, MethodType
+from types import FunctionType, MemberDescriptorType, MethodType
 from typing import Any
 
 import numpy as np
@@ -384,31 +385,58 @@ def _fallback_reduce(obj: Any) -> _Reduced:
     """How an object is saved when ``_reduce`` cannot use its reduce value.
 
     It is created with ``__new__`` and given its ``__getstate__`` or
-    ``__dict__``, plus the data of the built-in type it derives from, if any,
-    see ``_add_builtin_value``. Nothing of the object's class is called.
+    ``__dict__``, plus the data its first class implemented in C keeps, if
+    any, see ``_add_c_base_value``. Nothing of the object's class is called.
     """
     cls = type(obj)
+    _check_findable(cls)
     state = _default_state(obj)
     if isinstance(obj, defaultdict):
         reduced = _new_defaultdict(obj, state=state, dictitems=list(dict.items(obj)))
     else:
         reduced = _Reduced(call="new", state=state)
-        base = _builtin_base(cls)
+        base = _c_base(cls)
         if base is not None:
-            _add_builtin_value(obj, base, reduced)
+            _add_c_base_value(obj, base, reduced)
     _check_fallback(obj, reduced)
     return reduced
 
 
-def _builtin_base(cls: type) -> type | None:
-    """The first class in the MRO of ``cls`` not written in Python.
+def _c_base(cls: type) -> type | None:
+    """The class not written in Python which the instances of ``cls`` are laid
+    out as.
 
+    It is implemented in C, Cython or the like, by Python itself or by a third
+    party, and may keep data in fields ``__dict__`` does not show. It is found
+    through ``__base__``, not the MRO: with several bases, e.g. ``tzinfo`` and
+    ``list``, the one whose fields the instances have is the ``__base__``.
     ``None`` if that is ``object``.
     """
-    for base in cls.__mro__:
-        if not _defined_in_python(base):
-            return None if base is object else base
-    return None
+    base: type | None = cls
+    while base is not None and _defined_in_python(base) and not _adds_c_fields(base):
+        base = base.__base__
+    return None if base is None or base is object else base
+
+
+_POINTER_SIZE = struct.calcsize("P")
+
+
+def _adds_c_fields(cls: type) -> bool:
+    # Some extension classes, e.g. of Cython, have the flags of a class written
+    # in Python; they are told apart by the size of their instances. A class
+    # written in Python adds to its base no more than a pointer for each of
+    # its ``__slots__``, and for its ``__dict__`` and ``__weakref__``.
+    base = cls.__base__
+    if base is None:
+        return False
+    names = vars(cls)
+    # ``type``, not ``isinstance``, which would read ``__class__`` of the value
+    pointers = sum(type(value) is MemberDescriptorType for value in names.values())
+    pointers += ("__dict__" in names) + ("__weakref__" in names)
+    return (
+        cls.__basicsize__ - base.__basicsize__ > pointers * _POINTER_SIZE
+        or cls.__itemsize__ != base.__itemsize__
+    )
 
 
 def _defined_in_python(cls: type) -> bool:
@@ -423,8 +451,8 @@ _IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
 _IMMUTABLE_BASES = (tuple, frozenset, str, bytes, int, float, complex)
 
 
-def _add_builtin_value(obj: Any, base: type, reduced: _Reduced) -> None:
-    """Add the data ``obj`` holds as an instance of the built-in ``base``.
+def _add_c_base_value(obj: Any, base: type, reduced: _Reduced) -> None:
+    """Add the data ``obj`` keeps as an instance of ``base``, see ``_c_base``.
 
     The items of a list or dict, the bytes of a bytearray, and the value of an
     immutable type, which is passed to ``__new__``, are read with the methods
@@ -434,7 +462,9 @@ def _add_builtin_value(obj: Any, base: type, reduced: _Reduced) -> None:
     data the base keeps outside of a ``__dict__``, e.g. the items of a
     ``deque``, cannot be saved and the object is refused; nothing of the
     object's class is called to find out. The arguments of an exception are
-    passed to ``__new__`` the same way.
+    passed to ``__new__`` the same way. Any other base, compared by identity,
+    e.g. a Cython class, has to save its data itself, through ``__getstate__``
+    and ``__setstate__``.
     """
     cls = type(obj)
     if issubclass(base, BaseException):
@@ -453,13 +483,24 @@ def _add_builtin_value(obj: Any, base: type, reduced: _Reduced) -> None:
             )
         reduced.args = tuple(getattr(BaseException, "args").__get__(obj))
     elif base.__eq__ is object.__eq__:
-        # Compared by identity, e.g. a Cython class: what it holds outside of
-        # its state cannot be found here, e.g. the count of an
-        # ``itertools.count`` since Python 3.14, as before. Refusing all such
-        # bases would also refuse a ``threading.Lock``, which loads as a new
-        # lock. ``_check_fallback`` refuses one which cannot be created without
-        # arguments, e.g. ``functools.partial``.
-        pass
+        # Compared by identity, e.g. a Cython class: what it keeps in its C
+        # fields cannot be read here. It is kept if it has no fields of its
+        # own, e.g. ``pandas.NA``, or if its ``__getstate__`` and
+        # ``__setstate__`` save them, see ``_state_saves_c_base``, e.g. of
+        # scikit-learn's ``KDTree``. Otherwise, e.g. for a lock, an
+        # ``itertools.count``, a Cython class which pickles itself through a
+        # function of its own, or one given a ``__setstate__`` by an unrelated
+        # Python class, they would be lost, and it is
+        # refused, as pickle refuses a lock. ``_check_fallback`` also refuses
+        # one which cannot be created without arguments, e.g. a
+        # ``functools.partial``.
+        has_fields = base.__basicsize__ > object.__basicsize__ or base.__itemsize__ > 0
+        if has_fields and (reduced.state is None or not _state_saves_c_base(cls, base)):
+            raise UnsupportedTypeException(
+                f"Objects of type {cls.__name__} are not supported, since they"
+                " reduce to a call skops does not use, and the data of"
+                f" {base.__name__} they hold cannot be saved without it."
+            )
     elif base is list:
         reduced.listitems = list(list.__iter__(obj))
     elif base is bytearray:
@@ -486,6 +527,31 @@ def _add_builtin_value(obj: Any, base: type, reduced: _Reduced) -> None:
         )
 
 
+def _state_saves_c_base(cls: type, base: type) -> bool:
+    # Whether ``__getstate__`` and ``__setstate__``, as ``cls`` finds them, are
+    # both defined by a C class other than ``object``, or by a subclass of the
+    # C ``base``, which can save its fields, e.g. through ``super()``, as with
+    # pickle, unless Cython pickles the base; not by an unrelated class, e.g.
+    # a mixin. They are looked up in
+    # the class dicts, so no ``__getattr__`` of a metaclass runs.
+    for name in ("__getstate__", "__setstate__"):
+        owner = next((klass for klass in cls.__mro__ if name in vars(klass)), None)
+        if owner is None or owner is object:
+            return False
+        if _defined_in_python(owner) and (
+            not issubclass(owner, base) or _pickled_by_cython(base)
+        ):
+            return False
+    return True
+
+
+def _pickled_by_cython(base: type) -> bool:
+    # A Cython class pickled by the code Cython generates for it, which does
+    # not call ``__getstate__``: one of a Python subclass cannot be relied on
+    # to save its fields, as pickle does not use it either.
+    return any("__setstate_cython__" in vars(klass) for klass in base.__mro__)
+
+
 def _has_named_tuple_new(cls: type) -> bool:
     # The ``__new__`` a named tuple class is created with, which takes one
     # argument per field, not overridden by a subclass.
@@ -508,22 +574,25 @@ def _takes_arguments(func: FunctionType, count: int) -> bool:
     return code.co_kwonlyargcount <= len(func.__kwdefaults__ or {})
 
 
-def _check_fallback(obj: Any, reduced: _Reduced) -> None:
-    """Refuse an object the fallback would save but could not load.
-
-    A class which cannot be found by its module and name, such as the one of
-    ``...`` or ``NotImplemented``, cannot be loaded at all. Neither can an
-    object which is loaded with ``__new__`` and no arguments when its built-in
-    base needs some, e.g. a ``functools.partial`` subclass, or whose own
-    ``__new__`` needs arguments which are not saved.
-    """
-    cls = type(obj)
+def _check_findable(cls: type) -> None:
+    # A class which cannot be found by its module and name, such as the one of
+    # ``...`` or ``NotImplemented``, cannot be loaded at all.
     module = sys.modules.get(get_module(cls))
     if getattr(module, cls.__name__, None) is not cls:
         raise UnsupportedTypeException(
             f"Objects of type {cls.__name__} are not supported, since the type"
             f" cannot be found as {get_module(cls)}.{cls.__name__} when loading."
         )
+
+
+def _check_fallback(obj: Any, reduced: _Reduced) -> None:
+    """Refuse an object the fallback would save but could not load.
+
+    Loading creates it with ``__new__``, so its own ``__new__`` must take the
+    saved arguments, and its C base, see ``_c_base``, must be created without
+    any if none are saved, which e.g. a ``functools.partial`` subclass cannot.
+    """
+    cls = type(obj)
     # A ``__new__`` written in Python must take the arguments loading passes:
     # none for a ``defaultdict``, whose factory is set by its ``__init__``.
     # Its code object is read; it is not called, and its annotations, which
@@ -536,11 +605,20 @@ def _check_fallback(obj: Any, reduced: _Reduced) -> None:
             " reduce to a call skops does not use, and their __new__ needs"
             " arguments which are not saved without it."
         )
-    base = _builtin_base(cls)
+    base = _c_base(cls)
+    # The ``__new__`` loading calls is the first one in the MRO. One of a C
+    # class which is not the layout of the object, e.g. of ``tzinfo`` for a
+    # class derived from ``tzinfo`` and ``list``, refuses to create it.
+    owner = next(klass for klass in cls.__mro__ if "__new__" in vars(klass))
+    if not _defined_in_python(owner) and owner not in (base or object).__mro__:
+        raise UnsupportedTypeException(
+            f"Objects of type {cls.__name__} are not supported, since they reduce"
+            " to a call skops does not use, and cannot be created without it."
+        )
     if reduced.args or base is None:
         return
-    # Loading calls ``__new__`` without arguments. The built-in base is tried
-    # on its own, so no instance of the object's class is made, whose
+    # Loading calls ``__new__`` without arguments. The C base is tried on its
+    # own, so no instance of the object's class is made, whose
     # ``__del__`` would run.
     try:
         base.__new__(base)  # pyrefly: ignore[no-matching-overload]

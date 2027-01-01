@@ -29,7 +29,11 @@ v0.17
   a dict or list and reduces with list or dict items to another callable, or
   to a state setter, is refused instead of losing its items; so are a
   ``property``, ``staticmethod`` and ``classmethod``, a 0-dimensional NumPy
-  array of dtype object, and objects which used to be saved but failed to
+  array of dtype object, an object of a class implemented in C, e.g. in
+  Cython, which does not save its data through ``__getstate__`` and
+  ``__setstate__``, such as a ``threading`` lock, which pickle refuses too,
+  or a ``numpy.random.SeedSequence``,
+  and objects which used to be saved but failed to
   load, such as ``...``, ``NotImplemented``, ``array.array`` and compiled
   regular expressions, or loaded with another value, such as a ``deque``
   subclass, a ``functools.partial`` subclass or a ``str`` subclass whose
