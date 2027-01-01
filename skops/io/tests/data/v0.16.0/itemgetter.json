@@ -1,0 +1,24 @@
+{
+ "__class__": "itemgetter",
+ "__id__": 140487195961024,
+ "__loader__": "OperatorFuncNode",
+ "__module__": "operator",
+ "_skops_version": "0.16.0",
+ "attrs": {
+  "__class__": "tuple",
+  "__id__": 140490379376768,
+  "__loader__": "TupleNode",
+  "__module__": "builtins",
+  "content": [
+   {
+    "__class__": "str",
+    "__id__": 94798202640656,
+    "__loader__": "JsonNode",
+    "__module__": "builtins",
+    "content": "1",
+    "is_json": true
+   }
+  ]
+ },
+ "protocol": 2
+}

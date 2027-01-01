@@ -1,16 +1,27 @@
+import array
+import copyreg
 import importlib
 import inspect
 import io
+import itertools
 import json
 import operator
+import os
+import random
 import re
 import struct
 import sys
+import threading
+import types
 import warnings
-from collections import Counter, OrderedDict, defaultdict
-from datetime import datetime, time, timedelta, timezone
+from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
+from datetime import datetime, time, timedelta, timezone, tzinfo
+from decimal import Decimal
+from enum import IntEnum
+from fractions import Fraction
 from functools import partial, wraps
 from pathlib import Path
+from typing import NamedTuple
 from zipfile import ZIP_DEFLATED, ZipFile
 from zoneinfo import ZoneInfo
 
@@ -44,7 +55,7 @@ from sklearn.model_selection import (
     ShuffleSplit,
     check_cv,
 )
-from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+from sklearn.neighbors import KDTree, KNeighborsClassifier, KNeighborsRegressor
 from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.preprocessing import (
     FunctionTransformer,
@@ -67,7 +78,7 @@ from sklearn.utils.fixes import parse_version, sp_version
 import skops
 from skops.io import dump, dumps, get_untrusted_types, load, loads, visualize
 from skops.io._audit import NODE_TYPE_MAPPING, Node, get_tree
-from skops.io._general import dict_get_state, list_get_state, set_get_state
+from skops.io._general import _NEWOBJ, object_get_state
 from skops.io._protocol import PROTOCOL
 from skops.io._sklearn import UNSUPPORTED_TYPES, loss_get_state
 from skops.io._trusted_types import (
@@ -971,16 +982,20 @@ def test_metainfo():
             "__module__": "sklearn.linear_model",
         },
     }
+
+    def dict_items(state):
+        # the items of a dict with str keys, by key
+        assert state["__loader__"] == "ObjectNode"
+        assert state["__class__"] == "dict"
+        return {json.loads(key["content"]): value for key, value in state["dictitems"]}
+
     # check both the top level state and the nested state
-    states = (
-        schema["content"]["content"],
-        schema["content"]["content"]["nested_"]["content"],
-    )
+    top = dict_items(schema["state"])
+    states = (top, dict_items(top["nested_"]))
     for key, val_expected in expected.items():
         for state in states:
             val_state = state[key]
-            # check presence of "content"/"file" but not exact values
-            assert ("content" in val_state) or ("file" in val_state)
+            assert "__loader__" in val_state
             assert val_state["__class__"] == val_expected["__class__"]
             # We don't want to compare full module structures, because they can
             # change across versions, e.g. 'scipy.sparse.csr' moving to
@@ -1574,13 +1589,29 @@ def test_dictionary(cls):
     assert type(obj) is cls
 
 
-def test_dictionary_with_property_value():
-    # A ``property`` value is not saved, and the type of its key has to be
-    # dropped with it, otherwise the remaining key types are paired with the
-    # wrong keys on load, here giving the str key "1" instead of the int 1.
-    obj = {"skipped": property(), 1: 5}
-    loaded_obj = loads(dumps(obj))
-    assert loaded_obj == {1: 5}
+class StaticmethodReducingToItsClass(staticmethod):
+    def __reduce__(self):
+        return (type(self), (self.__func__,))
+
+
+def test_descriptor_subclass_with_usable_reduce_is_saved():
+    obj = StaticmethodReducingToItsClass(len)
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is StaticmethodReducingToItsClass
+    assert loaded_obj.__func__ is len
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [property(), staticmethod(len), classmethod(len)],
+    ids=["property", "staticmethod", "classmethod"],
+)
+def test_dictionary_with_descriptor_value_raises(obj):
+    # These cannot be saved, as with pickle. A property's entry used to be left
+    # out of the dict silently; a staticmethod or classmethod lost its function.
+    with pytest.raises(UnsupportedTypeException, match=type(obj).__name__):
+        dumps({"skipped": obj, 1: 5})
 
 
 @pytest.mark.parametrize(
@@ -1593,6 +1624,7 @@ def test_dictionary_with_property_value():
         {np.int64(1): "a", "1": "b"},
         {float("nan"): "a", float("nan"): "b"},
         {float("inf"): "a", "Infinity": "b"},
+        {True: "a", False: "b", None: "c"},
         OrderedDict({1: "a", "1": "b"}),
         defaultdict(str, {1: "a", "1": "b"}),
     ],
@@ -1604,37 +1636,39 @@ def test_dictionary_with_property_value():
         "numpy-int",
         "nan",
         "inf",
+        "bool-none",
         "ordered",
         "default",
     ],
 )
-def test_dictionary_with_keys_colliding_in_json_raises(obj):
-    # The keys of a dict are written as JSON strings, so these would be saved
-    # under the same key and only one entry read back. Loading refuses such a
-    # file, since its key types no longer match its entries, so it is refused
-    # when it is saved. The error names the keys as they are in the dict.
-    first_key = next(iter(obj))
-    msg = re.escape(f"the keys {first_key!r} and")
-    with pytest.raises(UnsupportedTypeException, match=msg):
-        dumps(obj)
+def test_dictionary_with_keys_colliding_in_json(obj):
+    # The keys of a dict used to be written as JSON strings, so these were
+    # saved under the same key and refused. Keys are saved like any other
+    # object since protocol 3, and every key comes back with its type.
+    loaded_obj = loads(dumps(obj))
+    assert type(loaded_obj) is type(obj)
+    assert repr(loaded_obj) == repr(obj)
+    assert [type(key) for key in loaded_obj] == [type(key) for key in obj]
 
 
-@pytest.mark.parametrize("key", [(1, 2), 1j], ids=["tuple", "complex"])
-def test_dictionary_with_key_not_supported_by_json_raises(key):
-    # JSON only has keys of these types, so ``json.dumps`` refuses the rest
-    msg = "keys must be str, int, float, bool or None"
-    with pytest.raises(TypeError, match=msg):
-        dumps({key: 1})
+@pytest.mark.parametrize(
+    "key", [(1, 2), 1j, frozenset({1})], ids=["tuple", "complex", "frozenset"]
+)
+def test_dictionary_with_key_not_supported_by_json(key):
+    # JSON only has keys of a few types, which used to limit the keys of a dict
+    dumped = dumps({key: 1})
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert loaded_obj == {key: 1}
+    assert type(next(iter(loaded_obj))) is type(key)
 
 
 def test_dictionary_with_mixed_key_types():
-    # bool keys are left out: they are rebuilt with ``bool("false")``, which
-    # gives True, a separate issue
     obj = {
         1: "int",
         "x": "str",
         "2": "digit str",
         2.5: "float",
+        False: "bool",
         np.int64(3): "numpy int",
         np.float32(4.5): "numpy float",
     }
@@ -1679,7 +1713,19 @@ def test_timezone_aware(obj):
     assert repr(loaded_obj) == repr(obj)
 
 
-def test_zoneinfo_from_file_unsupported():
+class ZoneInfoSubclass(ZoneInfo):
+    pass
+
+
+def test_zoneinfo_subclass():
+    obj = ZoneInfoSubclass("Europe/Paris")
+    loaded_obj = loads(dumps(obj), trusted=[ZoneInfoSubclass])
+    assert type(loaded_obj) is ZoneInfoSubclass
+    assert loaded_obj.key == "Europe/Paris"
+
+
+@pytest.mark.parametrize("cls", [ZoneInfo, ZoneInfoSubclass])
+def test_zoneinfo_from_file_unsupported(cls):
     # ZoneInfo objects created from a file object are not backed by a key that
     # could be loaded again, so dumping them is refused, as pickling is. Such
     # an object is otherwise indistinguishable from ZoneInfo(key). The file is
@@ -1693,8 +1739,8 @@ def test_zoneinfo_from_file_unsupported():
         + struct.pack(">lbb", 0, 0, 0)
         + b"UTC\x00"
     )
-    obj = ZoneInfo.from_file(io.BytesIO(tzif), key="UTC")
-    assert repr(obj) == repr(ZoneInfo("UTC"))
+    obj = cls.from_file(io.BytesIO(tzif), key="UTC")
+    assert repr(obj) == repr(cls("UTC"))
     with pytest.raises(UnsupportedTypeException, match="ZoneInfo.from_file"):
         dumps(obj)
 
@@ -1927,21 +1973,26 @@ def test_container_subclasses_keep_attributes(plain_subclass, with_attrs, items)
 
 def test_container_attrs_saved_only_when_present():
     # A plain dict, list or set has no instance attributes, and neither has an
-    # instance of a subclass without any, so their state has no "attrs" entry
-    # and is the same as before. The entry holds the attributes as a dict.
+    # instance of a subclass without any, so their state has no "state" entry.
+    # The entry holds the attributes as a dict.
     save_context = make_save_context()
-    assert "attrs" not in dict_get_state({"a": 1}, save_context)
-    assert "attrs" not in list_get_state([1], save_context)
-    assert "attrs" not in set_get_state({1}, save_context)
-    assert "attrs" not in dict_get_state(DictSubclass({"a": 1}), save_context)
-    assert "attrs" not in list_get_state(ListSubclass([1]), save_context)
-    assert "attrs" not in set_get_state(SetSubclass([1]), save_context)
-    state = dict_get_state(DictWithAttrs("foo", {"a": 1}), save_context)
-    assert state["attrs"]["__loader__"] == "DictNode"
-    state = list_get_state(ListWithAttrs("foo", [1]), save_context)
-    assert state["attrs"]["__loader__"] == "DictNode"
-    state = set_get_state(SetWithAttrs("foo", [1]), save_context)
-    assert state["attrs"]["__loader__"] == "DictNode"
+    for obj in [
+        {"a": 1},
+        [1],
+        {1},
+        DictSubclass({"a": 1}),
+        ListSubclass([1]),
+        SetSubclass([1]),
+    ]:
+        assert "state" not in object_get_state(obj, save_context)
+    for obj in [
+        DictWithAttrs("foo", {"a": 1}),
+        ListWithAttrs("foo", [1]),
+        SetWithAttrs("foo", [1]),
+    ]:
+        state = object_get_state(obj, save_context)
+        assert state["state"]["__loader__"] == "ObjectNode"
+        assert state["state"]["__class__"] == "dict"
 
 
 class ListWithCustomState(list):
@@ -1959,8 +2010,8 @@ def test_container_empty_custom_state_is_saved():
     # __setstate__ gets it back, as with pickle. Only the default state is
     # skipped when empty, see test_container_attrs_saved_only_when_present.
     obj = ListWithCustomState([1])
-    state = list_get_state(obj, make_save_context())
-    assert state["attrs"]["__loader__"] == "DictNode"
+    state = object_get_state(obj, make_save_context())
+    assert state["state"]["__class__"] == "dict"
     dumped = dumps(obj)
     loaded = loads(dumped, trusted=get_untrusted_types(data=dumped))
     assert loaded == obj
@@ -2200,3 +2251,1838 @@ def test_method_defined_in_other_module():
     assert f"{__name__}.EstimatorInheritingMethods.get_params" in untrusted_types
     loaded = loads(dumped, trusted=untrusted_types)
     assert loaded() == method()
+
+
+########################################################################
+# Objects saved through pickle's reduce protocol (``ObjectNode``)
+########################################################################
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        1 + 2j,
+        complex(-0.0, float("inf")),
+        deque(),
+        deque([1, "a", None]),
+        deque([1, 2], maxlen=3),
+        deque([deque([1j]), {"a": 1}]),
+    ],
+    ids=repr,
+)
+def test_complex_and_deque(obj):
+    # Only the type of these objects used to be saved, so they were loaded as
+    # ``0j`` and as an empty deque without a maxlen, see gh-589.
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    # repr also covers the sign of zero and maxlen, which == ignores
+    assert repr(loaded_obj) == repr(obj)
+
+
+class DequeSubclass(deque):
+    pass
+
+
+class ComplexSubclass(complex):
+    pass
+
+
+@pytest.mark.parametrize(
+    "obj", [DequeSubclass([1, 2], maxlen=3), ComplexSubclass(1, -2)], ids=repr
+)
+def test_complex_and_deque_subclasses(obj):
+    obj.name = "foo"
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert getattr(loaded_obj, "maxlen", None) == getattr(obj, "maxlen", None)
+    assert loaded_obj.name == "foo"
+
+
+def test_deque_containing_itself():
+    obj: deque = deque([1])
+    obj.append(obj)
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert loaded_obj[0] == 1
+    assert loaded_obj[1] is loaded_obj
+
+
+class Color(IntEnum):
+    RED = 1
+
+
+Point = namedtuple("Point", "x y")
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        OrderedDict(b=1, a=2),
+        Counter("abracadabra"),
+        Point(1, (2, 3)),
+        frozenset({1, 2}),
+        range(1, 10, 3),
+        Fraction(1, 3),
+        Decimal("1.10"),
+        Color.RED,
+        partial(int, base=2),
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+    ],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_standard_library_objects(obj):
+    # Saved through their reduce value, like pickle does
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=get_untrusted_types(data=dumped))
+    assert type(loaded_obj) is type(obj)
+    assert repr(loaded_obj) == repr(obj)
+
+
+def test_int_subclass_keeps_its_type():
+    # JSON used to be used for anything ``json.dumps`` accepts, which loaded an
+    # IntEnum member as a plain int; only the exact JSON types are now
+    dumped = dumps({"color": Color.RED})
+    assert get_untrusted_types(data=dumped) == [f"{__name__}.Color"]
+    loaded_obj = loads(dumped, trusted=[Color])
+    assert loaded_obj["color"] is Color.RED
+
+
+class NewArgsEx:
+    """Created by ``__new__`` with keyword arguments, see ``__getnewargs_ex__``."""
+
+    created_with: tuple[int, int]
+    other: int
+
+    def __new__(cls, a, *, b):
+        obj = super().__new__(cls)
+        obj.created_with = (a, b)
+        return obj
+
+    def __getnewargs_ex__(self):
+        a, b = self.created_with
+        return (a,), {"b": b}
+
+
+def test_getnewargs_ex():
+    obj = NewArgsEx(1, b=2)
+    obj.other = 3
+    dumped = dumps(obj)
+    loaded_obj = loads(dumped, trusted=[NewArgsEx])
+    assert type(loaded_obj) is NewArgsEx
+    assert loaded_obj.created_with == (1, 2)
+    assert loaded_obj.other == 3
+
+
+def _make_list_like():
+    return ListLikeReducingToFunction()
+
+
+class ListLikeReducingToFunction:
+    # not a list: its items only exist in its reduce value
+    _items: list
+
+    def __init__(self, items=()):
+        self._items = list(items)
+
+    def append(self, item):
+        self._items.append(item)
+
+    def __reduce__(self):
+        return _make_list_like, (), None, iter(self._items)
+
+
+def test_items_with_another_callable_are_refused():
+    # The items would be lost, since the object is created like an object
+    # without a reduce value of its own when its callable is not its class.
+    with pytest.raises(UnsupportedTypeException, match="reduce to a call of"):
+        dumps(ListLikeReducingToFunction([1, 2]))
+
+
+def _rebuild(cls):
+    return cls()
+
+
+class DictReducingToFunction(dict):
+    def __reduce__(self):
+        return _rebuild, (type(self),), None, None, iter(self.items())
+
+
+class ListReducingToFunction(list):
+    def __reduce__(self):
+        return _rebuild, (type(self),), None, iter(self)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [DictReducingToFunction({"a": 1, 2: "b"}), ListReducingToFunction([1, "a"])],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_container_reducing_to_another_callable_keeps_its_items(obj):
+    # A dict or list (subclass) is created with ``__new__`` and given its items
+    # and attributes, as for any container whose reduce value is not used.
+    obj.x = 1
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"x": 1}
+
+
+def _schema_of(data: bytes) -> dict:
+    with ZipFile(io.BytesIO(data)) as zip_file:
+        return json.loads(zip_file.read("schema.json"))
+
+
+def _file_of(schema: dict) -> bytes:
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+    return buffer.getvalue()
+
+
+# ids which no object of a dump has, being addresses of objects
+JSON_ONE = {
+    "__class__": "str",
+    "__module__": "builtins",
+    "__loader__": "JsonNode",
+    "content": "1",
+    "is_json": True,
+    "__id__": 1,
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"call": "type"},
+        {"args": [JSON_ONE]},
+        {"kwargs": {"C": JSON_ONE}},
+        {"listitems": [JSON_ONE]},
+        {"dictitems": [[JSON_ONE, JSON_ONE]]},
+    ],
+    ids=["call", "args", "kwargs", "listitems", "dictitems"],
+)
+def test_default_trusted_estimator_only_created_with_new(change):
+    # scikit-learn estimators are trusted by default to be created with
+    # ``__new__`` and given their state, which is how they are saved, and all
+    # a file could do with them up to protocol 2. A file creating one any
+    # other way has to have the type trusted explicitly.
+    schema = _schema_of(dumps(LogisticRegression()))
+    assert get_untrusted_types(data=_file_of(schema)) == []
+    schema.update(change)
+    name = "sklearn.linear_model._logistic.LogisticRegression"
+    assert get_untrusted_types(data=_file_of(schema)) == [name]
+
+
+@pytest.mark.parametrize("name", ["builtins.eval", "numpy.typing.NDArray"])
+def test_object_node_only_calls_a_class(name, tmp_path):
+    # A file naming something else than a class must not get it called with
+    # the arguments it gives, even once the name is trusted.
+    marker = tmp_path / "marker"
+    module, _, attr = name.rpartition(".")
+    schema = _schema_of(dumps(ZoneInfo("UTC")))
+    schema["args"][0]["content"] = json.dumps(f"open({str(marker)!r}, 'w')")
+    schema.update({"__module__": module, "__class__": attr})
+    data = _file_of(schema)
+
+    assert get_untrusted_types(data=data) == [name]
+    with pytest.raises(ValueError, match=f"Expected a class, got {name}"):
+        loads(data, trusted=[name])
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("name", ["numpy.memmap", "numpy.ndarray", "numpy.float64"])
+def test_object_node_refuses_numpy_classes(name, tmp_path):
+    # NumPy arrays and scalars are saved through ``NdArrayNode``, so a file
+    # naming one of their classes here is crafted. Called with the arguments
+    # below, a trusted ``numpy.memmap`` would create the file.
+    path = tmp_path / "memmap"
+    module, _, attr = name.rpartition(".")
+    args = _schema_of(dumps([str(path), "uint8", "w+", 0, [4]]))["listitems"]
+    schema = {
+        "__class__": attr,
+        "__module__": module,
+        "__loader__": "ObjectNode",
+        "call": "type",
+        "args": args,
+        "protocol": PROTOCOL,
+        "__id__": 1,
+    }
+    data = _file_of(schema)
+    with pytest.raises(ValueError, match=f"NumPy array or scalar type, got {name}"):
+        loads(data, trusted=get_untrusted_types(data=data))
+    assert not path.exists()
+
+
+def _set_state(obj, state):
+    obj.__dict__.update(state)
+
+
+class ListLikeWithStateSetter:
+    # not a list: its items only exist in its reduce value
+    def __init__(self, items=()):
+        self._items = list(items)
+
+    def append(self, item):
+        self._items.append(item)
+
+    def __reduce_ex__(self, protocol):
+        return type(self), (), {"a": 1}, iter(self._items), None, _set_state
+
+
+def test_items_with_a_state_setter_are_refused():
+    # A state setter is a callable which is not used, so the object would be
+    # created without it, and its items lost.
+    with pytest.raises(UnsupportedTypeException, match="a state setter with items"):
+        dumps(ListLikeWithStateSetter([1, 2]))
+
+
+class ListWithStateSetter(list):
+    b: int
+
+    def __reduce_ex__(self, protocol):
+        return type(self), (), {"a": 1}, iter(self), None, _set_state
+
+
+def test_list_with_a_state_setter_keeps_its_items():
+    # A list (subclass) keeps its items and ``__dict__``; the setter is not used.
+    obj = ListWithStateSetter([1, 2])
+    obj.b = 2
+    loaded_obj = loads(dumps(obj), trusted=[ListWithStateSetter])
+    assert loaded_obj == [1, 2]
+    assert loaded_obj.__dict__ == {"b": 2}
+
+
+class ListReduceRaises(list):
+    def __reduce_ex__(self, protocol):
+        raise TypeError("not reducible")
+
+
+class DictReduceRaises(dict):
+    def __reduce_ex__(self, protocol):
+        raise TypeError("not reducible")
+
+
+@pytest.mark.parametrize(
+    "obj", [ListReduceRaises([1, 2]), DictReduceRaises({"a": 1, 2: "b"})]
+)
+def test_container_whose_reduce_raises_keeps_its_items(obj):
+    obj.x = 3
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"x": 3}
+
+
+@pytest.mark.parametrize("item", [1, [1, 2]])
+def test_zero_dimensional_object_array_is_refused(item):
+    # A 0-d array has no items to save, even when its single cell is a list.
+    obj = np.empty((), dtype=object)
+    obj[()] = item
+    with pytest.raises(UnsupportedTypeException, match="0-dimensional"):
+        dumps(obj)
+
+
+def test_containers_trusted_by_default_in_the_forms_they_are_saved():
+    obj = [
+        [1],
+        {"a": 1},
+        {1},
+        (1, 2),
+        slice(1, None, 2),
+        OrderedDict(a=1),
+        defaultdict(list, a=[1]),
+    ]
+    assert get_untrusted_types(data=dumps(obj)) == []
+
+
+@pytest.mark.parametrize(
+    "obj, change, name",
+    [
+        ((1,), {"args": [JSON_ONE]}, "builtins.tuple"),
+        ((1,), {"kwargs": {"x": JSON_ONE}}, "builtins.tuple"),
+        ([1], {"args": [JSON_ONE]}, "builtins.list"),
+        ({"a": 1}, {"call": "type", "args": [JSON_ONE]}, "builtins.dict"),
+        ({1}, {"args": [JSON_ONE]}, "builtins.set"),
+        (slice(1, 2), {"args": [JSON_ONE] * 4}, "builtins.slice"),
+        (OrderedDict(a=1), {"args": [JSON_ONE]}, "collections.OrderedDict"),
+        # the form it used to be saved in, a call of the class with the
+        # default factory, which would come before the dict exists
+        (defaultdict(list), {"call": "type"}, "collections.defaultdict"),
+    ],
+)
+def test_containers_trusted_by_default_only_in_the_forms_they_are_saved(
+    obj, change, name
+):
+    schema = _schema_of(dumps(obj))
+    schema.update(change)
+    assert get_untrusted_types(data=_file_of(schema)) == [name]
+
+
+def test_tuple_of_an_array_is_not_trusted_by_default():
+    # An array of a zero-sized dtype takes no space in the file, whatever its
+    # shape, and a tuple created from it would hold one object per cell.
+    schema = _schema_of(dumps((1,)))
+    schema["args"] = [
+        {
+            "__class__": "ndarray",
+            "__module__": "numpy",
+            "__loader__": "NdArrayNode",
+            "__id__": 1,
+            "type": "numpy",
+            "file": "array.npy",
+        }
+    ]
+    array = io.BytesIO()
+    np.save(array, np.empty(10**9, dtype="V0"))
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        zip_file.writestr("schema.json", json.dumps(schema))
+        zip_file.writestr("array.npy", array.getvalue())
+    data = buffer.getvalue()
+
+    assert get_untrusted_types(data=data) == ["builtins.tuple"]
+    with pytest.raises(UntrustedTypesFoundException, match="builtins.tuple"):
+        loads(data)
+
+
+class ReducesToGlobalName:
+    x: int
+
+    def __reduce__(self):
+        return "REDUCED_TO_GLOBAL_NAME"
+
+
+REDUCED_TO_GLOBAL_NAME = ReducesToGlobalName()
+
+
+def test_object_reducing_to_a_global_name_is_saved_with_its_state():
+    # Pickle saves such an object by reference, which skops does not do; it is
+    # created with ``__new__`` and given its attributes instead.
+    obj = ReducesToGlobalName()
+    obj.x = 1
+    loaded_obj = loads(dumps(obj), trusted=[ReducesToGlobalName])
+    assert type(loaded_obj) is ReducesToGlobalName
+    assert loaded_obj.__dict__ == {"x": 1}
+
+
+class AppendOnly:
+    # list items are added with ``append`` when there is no ``extend``
+    def __init__(self):
+        self.items = []
+
+    def append(self, item):
+        self.items.append(item)
+
+    def __reduce__(self):
+        return type(self), (), None, iter(self.items)
+
+
+def test_list_items_added_with_append():
+    obj = AppendOnly()
+    obj.append(1)
+    obj.append("a")
+    loaded_obj = loads(dumps(obj), trusted=[AppendOnly])
+    assert loaded_obj.items == [1, "a"]
+
+
+class CounterSubclass(Counter):
+    pass
+
+
+@pytest.mark.parametrize("cls", [Counter, CounterSubclass])
+def test_counter_keeps_its_attributes(cls):
+    # ``Counter`` reduces without its attributes, which pickle then loses; they
+    # are saved as for any other dict subclass.
+    obj = cls({"a": 2})
+    obj.label = "metadata"
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is cls
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"label": "metadata"}
+
+
+def _raise_type_error(self, protocol):
+    raise TypeError("not reducible")
+
+
+class TupleReduceRaises(tuple):
+    __reduce_ex__ = _raise_type_error
+
+
+class FrozensetReduceRaises(frozenset):
+    __reduce_ex__ = _raise_type_error
+
+
+class StrReduceRaises(str):
+    __reduce_ex__ = _raise_type_error
+
+
+class IntReduceRaises(int):
+    __reduce_ex__ = _raise_type_error
+
+
+class FloatReduceRaises(float):
+    __reduce_ex__ = _raise_type_error
+
+
+class ComplexReduceRaises(complex):
+    __reduce_ex__ = _raise_type_error
+
+
+class StrReducingToStr(str):
+    def __reduce__(self):
+        return str, (str(self),)
+
+    def __str__(self):
+        # not the value, which is read with ``str.__str__``
+        return "overridden"
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        TupleReduceRaises((1, [2])),
+        FrozensetReduceRaises({1, 2}),
+        StrReduceRaises("abc"),
+        IntReduceRaises(5),
+        FloatReduceRaises(1.5),
+        ComplexReduceRaises(1 + 2j),
+        StrReducingToStr("abc"),
+    ],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_immutable_subclass_without_usable_reduce_keeps_its_value(obj):
+    # When its reduce value cannot be used, the object is created with
+    # ``__new__``, which needs the value of the immutable built-in it derives
+    # from, and given its attributes. The value of a ``complex`` is not
+    # trusted by default.
+    obj.x = 1
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"x": 1}
+
+
+class NamedTupleReduceRaises(NamedTuple):
+    a: int
+    b: list
+
+    __reduce_ex__ = _raise_type_error  # type: ignore[assignment]
+
+
+_PairBase = namedtuple("_PairBase", "a b")
+
+
+class PairReducingToFactory(_PairBase):
+    def __reduce__(self):
+        return _make_pair, (self.a, self.b)
+
+
+def _make_pair(a, b):
+    return PairReducingToFactory(a, b)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [NamedTupleReduceRaises(1, [2]), PairReducingToFactory(1, [2])],
+    ids=lambda obj: type(obj).__name__,
+)
+def test_named_tuple_without_usable_reduce_keeps_its_value(obj):
+    # Its ``__new__`` takes one argument per field, not the tuple of them.
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+
+
+class DequeReduceRaises(deque):
+    __reduce_ex__ = _raise_type_error
+
+
+class ArrayReduceRaises(array.array):
+    __reduce_ex__ = _raise_type_error
+
+
+class StrWithTwoArgumentNew(str):
+    def __new__(cls, a, b):
+        return super().__new__(cls, a + b)
+
+    __reduce_ex__ = _raise_type_error
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        DequeReduceRaises([1, 2], maxlen=3),
+        ArrayReduceRaises("i", [1, 2]),
+        StrWithTwoArgumentNew("a", "b"),
+    ],
+    ids=["deque", "array", "str-new-with-other-arguments"],
+)
+def test_value_the_fallback_cannot_save_is_refused(obj):
+    # The items of a ``deque`` or ``array.array`` subclass, or the value of a
+    # ``str`` subclass whose ``__new__`` takes other arguments, cannot be saved
+    # when the reduce value of the object cannot be used, even with attributes
+    # which are. Saving raises instead of writing a file which loads another
+    # value, or fails to load.
+    obj.x = 1
+    with pytest.raises(UnsupportedTypeException, match="are not supported"):
+        dumps(obj)
+
+
+def _make_nothing(*args):
+    return None
+
+
+class PartialReduceRaises(partial):
+    __reduce_ex__ = _raise_type_error
+
+
+class PartialReducingToFactory(partial):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+@pytest.mark.parametrize(
+    "cls", [PartialReduceRaises, PartialReducingToFactory], ids=["raises", "factory"]
+)
+def test_fallback_refuses_what_its_c_base_cannot_create_empty(cls):
+    # Loading would call ``partial.__new__`` without a function, and fail; its
+    # function and arguments are not in its state either.
+    obj = cls(max, 1)
+    obj.x = 1
+    with pytest.raises(UnsupportedTypeException, match="are not supported"):
+        dumps(obj)
+
+
+class ListCountingDel(list):
+    deleted = 0
+
+    __reduce_ex__ = _raise_type_error
+
+    def __del__(self):
+        type(self).deleted += 1
+
+
+def test_fallback_makes_no_instance_of_the_class_when_saving():
+    # A throwaway instance would run ``__del__`` while saving.
+    obj = ListCountingDel([1])
+    ListCountingDel.deleted = 0
+    dumps(obj)
+    assert ListCountingDel.deleted == 0
+
+
+class ErrorReducingToFactory(ValueError):
+    code: int
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+class ErrorWithOwnNew(ValueError):
+    def __new__(cls, message):
+        return super().__new__(cls, message)
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+def test_fallback_keeps_the_arguments_of_an_exception():
+    obj = ErrorReducingToFactory("boom", 3)
+    obj.code = 7
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is ErrorReducingToFactory
+    assert loaded_obj.args == ("boom", 3)
+    assert loaded_obj.code == 7
+
+
+class NeedsArgumentReduceRaises:
+    def __new__(cls, a):
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+class ListNeedsArgumentReduceRaises(list):
+    def __new__(cls, a):
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+class TakesAnyArgumentsReduceRaises:
+    x: int
+
+    def __new__(cls, *args):
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+@pytest.mark.parametrize(
+    "cls", [NeedsArgumentReduceRaises, ListNeedsArgumentReduceRaises]
+)
+def test_fallback_refuses_a_new_which_needs_arguments(cls):
+    # Loading would call ``__new__`` with no arguments, and fail.
+    obj = cls([1])
+    obj.x = 1
+    with pytest.raises(UnsupportedTypeException, match="__new__ needs arguments"):
+        dumps(obj)
+
+
+class NewWithTypeCheckingAnnotationReduceRaises:
+    x: int
+
+    def __new__(cls, a=None):
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+def _annotation_of_a_name_only_imported_for_type_checking(format):
+    raise NameError("name '_OnlyForTypeChecking' is not defined")
+
+
+# Python 3.14 evaluates annotations lazily, by calling ``__annotate__``.
+NewWithTypeCheckingAnnotationReduceRaises.__new__.__annotate__ = (  # type: ignore[attr-defined]
+    _annotation_of_a_name_only_imported_for_type_checking
+)
+
+
+class DefaultdictWithNewAndReduce(defaultdict):
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(cls)
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+class DefaultdictNeedingArgument(defaultdict):
+    def __new__(cls, a, *args):
+        return super().__new__(cls)
+
+    def __init__(self, a, *args):
+        super().__init__(*args)
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+def test_fallback_new_check_evaluates_no_annotations():
+    # On Python 3.14 a lazy annotation of a name imported only for type
+    # checking would raise ``NameError`` if it was evaluated.
+    obj = NewWithTypeCheckingAnnotationReduceRaises()
+    obj.x = 1
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded_obj.x == 1
+
+
+def test_fallback_new_check_of_a_defaultdict_takes_no_arguments():
+    # Loading calls ``__new__`` of a defaultdict without its factory.
+    obj = DefaultdictWithNewAndReduce(list, a=[1])
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is DefaultdictWithNewAndReduce
+    assert loaded_obj.default_factory is list
+    assert dict(loaded_obj) == {"a": [1]}
+
+    with pytest.raises(UnsupportedTypeException, match="__new__ needs arguments"):
+        dumps(DefaultdictNeedingArgument(1, list))
+
+
+def test_fallback_keeps_an_object_whose_new_takes_no_arguments_too():
+    obj = TakesAnyArgumentsReduceRaises(1)
+    obj.x = 1
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is TakesAnyArgumentsReduceRaises
+    assert loaded_obj.x == 1
+
+
+class OSErrorReducingToFactory(OSError):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+class StopIterationReducingToFactory(StopIteration):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        OSErrorReducingToFactory(2, "missing", "f.txt"),
+        StopIterationReducingToFactory(5),
+    ],
+    ids=["OSError", "StopIteration"],
+)
+def test_fallback_refuses_an_exception_with_fields_of_its_own(obj):
+    # Their fields, e.g. ``errno`` or ``value``, are set by ``__init__``,
+    # which loading does not call.
+    with pytest.raises(UnsupportedTypeException, match="arguments of"):
+        dumps(obj)
+
+
+class BytesWithOwnBuffer(bytes):
+    __reduce_ex__ = _raise_type_error
+
+    def __buffer__(self, flags):
+        return memoryview(b"EVIL")
+
+
+class BytearrayWithOwnBuffer(bytearray):
+    __reduce_ex__ = _raise_type_error
+
+    def __buffer__(self, flags):
+        return memoryview(b"EVIL")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="__buffer__ is new in 3.12")
+@pytest.mark.parametrize("cls", [BytesWithOwnBuffer, BytearrayWithOwnBuffer])
+def test_fallback_reads_bytes_with_the_methods_of_the_base(cls):
+    obj = cls(b"good")
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is cls
+    # read like the saving code does, not through ``__buffer__``
+    assert bytes(cls.__mro__[1].__iter__(loaded_obj)) == b"good"
+
+
+class CountReduceRaises(itertools.count):
+    __reduce_ex__ = _raise_type_error
+
+
+class HoldsALock:
+    def __init__(self):
+        self.lock = threading.RLock()
+
+
+class _SetstateMixin:
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class CountWithPythonSetstate(_SetstateMixin, itertools.count):
+    __reduce_ex__ = _raise_type_error
+
+
+class SeedSequenceSubclass(np.random.SeedSequence):
+    pass
+
+
+class SeedSequenceWithPythonState(np.random.SeedSequence):
+    # Cython pickles ``SeedSequence`` without calling ``__getstate__``
+    def __getstate__(self):
+        return dict(vars(self))
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+def _with_attribute(obj):
+    obj.x = 1
+    return obj
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        HoldsALock(),
+        CountReduceRaises(5),
+        np.random.SeedSequence(12345),
+        _with_attribute(SeedSequenceSubclass(12345)),
+        _with_attribute(CountWithPythonSetstate(5)),
+        pytest.param(
+            _with_attribute(SeedSequenceWithPythonState(12345)),
+            marks=pytest.mark.skipif(
+                "__setstate_cython__" not in vars(np.random.SeedSequence),
+                reason="SeedSequence is pickled by Cython's code from NumPy 2 on",
+            ),
+        ),
+    ],
+    ids=[
+        "lock",
+        "itertools-count",
+        "cython-own-reduce-function",
+        "cython-subclass-with-attributes",
+        "setstate-from-python",
+        "state-of-a-python-subclass-of-a-cython-pickled-class",
+    ],
+)
+def test_fallback_refuses_what_a_c_base_compared_by_identity_keeps(obj):
+    # Neither saves its data through ``__getstate__`` and ``__setstate__``:
+    # a lock would load as a new one, as pickle refuses, a ``count`` as
+    # ``count(0)``, and a ``SeedSequence`` without its entropy.
+    with pytest.raises(UnsupportedTypeException, match="cannot be saved"):
+        dumps(obj)
+
+
+def test_fallback_keeps_a_c_base_without_fields_of_its_own():
+    # Nothing is kept outside of what the state saves.
+    obj = np.random.bit_generator.SeedlessSeedSequence()
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+
+
+class TzinfoAndList(tzinfo, list):
+    __reduce_ex__ = _raise_type_error
+
+
+class TzinfoAndDict(tzinfo, dict):
+    __reduce_ex__ = _raise_type_error
+
+
+class TypeAndOSError(TypeError, OSError):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+@pytest.mark.parametrize(
+    "obj, msg",
+    [
+        (TzinfoAndList([1, 2]), "cannot be created"),
+        (TzinfoAndDict(a=1), "cannot be created"),
+        (TypeAndOSError(2, "missing"), "arguments of OSError"),
+    ],
+    ids=["tzinfo-list", "tzinfo-dict", "TypeError-OSError"],
+)
+def test_fallback_refuses_a_class_whose_first_c_class_is_not_its_layout(obj, msg):
+    # The instances are laid out as their ``__base__``, e.g. ``dict``, not as
+    # the C class whose ``__new__`` loading would call, e.g. ``tzinfo``, which
+    # refuses to create a ``dict``; the object is refused, even where that
+    # ``__new__`` happens to work, as for a ``list``. The fields of an
+    # ``OSError`` would be lost.
+    with pytest.raises(UnsupportedTypeException, match=msg):
+        dumps(obj)
+
+
+def test_c_base_of_a_class_with_the_flags_of_a_python_class():
+    # Some Cython classes, e.g. ``pandas.Interval`` with pandas 3, have the
+    # flags of a class written in Python, and are found by their size.
+    from skops.io._general import _adds_c_fields, _c_base, _defined_in_python
+
+    pd = pytest.importorskip("pandas")
+    assert _c_base(pd.Interval) is not None
+    if _defined_in_python(pd.Interval):
+        assert _adds_c_fields(pd.Interval)
+
+    class Slotted:
+        __slots__ = ("a", "b", "__dict__", "__weakref__")
+
+    class Plain(Slotted):
+        pass
+
+    for cls in (Slotted, Plain, FixedOffsetReduceRaises, TzinfoAndList):
+        assert not _adds_c_fields(cls)
+
+
+class KDTreeWithAttributes(KDTree):
+    # the usual pattern to pickle the attributes of a subclass of a C class
+    def __getstate__(self):
+        return (super().__getstate__(), vars(self))
+
+    def __setstate__(self, state):
+        super().__setstate__(state[0])
+        self.__dict__.update(state[1])
+
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+class RandomReducingToFactory(random.Random):
+    def __reduce__(self):
+        return (_make_nothing, ())
+
+
+def test_fallback_keeps_a_c_base_saved_by_state_methods_of_a_subclass():
+    X = np.arange(12.0).reshape(6, 2)
+    obj = KDTreeWithAttributes(X)
+    obj.label = "trees"
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded_obj.label == "trees"
+    np.testing.assert_array_equal(loaded_obj.query(X[:2])[1], obj.query(X[:2])[1])
+
+    rng = RandomReducingToFactory(0)
+    data = dumps(rng)
+    loaded_rng = loads(data, trusted=get_untrusted_types(data=data))
+    assert loaded_rng.random() == rng.random()
+
+
+class FixedOffsetReduceRaises(tzinfo):
+    # like ``pytz.FixedOffset``: ``tzinfo`` is compared by identity and has no
+    # fields of its own
+    __reduce_ex__ = _raise_type_error
+
+    def __init__(self, minutes):
+        self.minutes = minutes
+
+
+def test_fallback_keeps_a_tzinfo_subclass():
+    data = dumps(FixedOffsetReduceRaises(90))
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is FixedOffsetReduceRaises
+    assert loaded_obj.minutes == 90
+
+
+def test_fallback_refuses_an_exception_with_its_own_new():
+    with pytest.raises(UnsupportedTypeException, match="arguments of ValueError"):
+        dumps(ErrorWithOwnNew("boom"))
+
+
+class OneFieldNamedTupleReduceRaises(NamedTuple):
+    a: object
+
+    __reduce_ex__ = _raise_type_error  # type: ignore[assignment]
+
+
+def test_one_field_named_tuple_without_usable_reduce_keeps_its_value():
+    # A NumPy value, which ``==`` with a list of it broadcasts, still gets the
+    # named tuple's one argument per field, not the list of its items.
+    obj = OneFieldNamedTupleReduceRaises(np.int64(5))
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is OneFieldNamedTupleReduceRaises
+    assert type(loaded_obj.a) is np.int64
+    assert loaded_obj.a == 5
+
+
+class CountsNew(list):
+    calls = 0
+
+    def __new__(cls, *args, **kwargs):
+        cls.calls += 1
+        return super().__new__(cls)
+
+    __reduce_ex__ = _raise_type_error
+
+
+def test_fallback_calls_nothing_of_the_class_when_saving():
+    obj = CountsNew([1, 2])
+    CountsNew.calls = 0
+    data = dumps(obj)
+    assert CountsNew.calls == 0
+    assert obj == [1, 2]
+    loaded_obj = loads(data, trusted=[CountsNew])
+    assert loaded_obj == [1, 2]
+
+
+class NamespaceReduceRaises(types.SimpleNamespace):
+    __reduce_ex__ = _raise_type_error
+
+
+class FloatReduceRaisesForNan(float):
+    __reduce_ex__ = _raise_type_error
+
+
+class ListWithOwnIter(list):
+    __reduce_ex__ = _raise_type_error
+
+    def __iter__(self):
+        return iter([0] * len(self))
+
+
+class DictWithOwnItems(dict):
+    __reduce_ex__ = _raise_type_error
+
+    def items(self):  # pyrefly: ignore[bad-override]
+        return [("fake", 0)]
+
+
+class LRUCache(OrderedDict):
+    # its ``__setitem__`` needs ``maxsize``, which is set after the items
+    def __init__(self, maxsize=3):
+        super().__init__()
+        self.maxsize = maxsize
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if len(self) > self.maxsize:
+            self.popitem(last=False)
+
+
+class CountingDict(dict):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def __setitem__(self, key, value):
+        self.calls += 1
+        super().__setitem__(key, value)
+
+
+class CountingList(list):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def extend(self, items):
+        self.calls += 1
+        super().extend(items)
+
+
+class _Box:
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return type(other) is _Box and other.value == self.value
+
+
+class BoxingDict(dict):
+    # stores its values boxed, and shows them unboxed
+    def __setitem__(self, key, value):
+        super().__setitem__(key, _Box(value))
+
+    def items(self):  # pyrefly: ignore[bad-override]
+        return [(key, value.value) for key, value in dict.items(self)]
+
+
+class BoxingOrderedDict(OrderedDict):
+    def __setitem__(self, key, value):
+        super().__setitem__(key, _Box(value))
+
+    def items(self):  # pyrefly: ignore[bad-override]
+        return [(key, value.value) for key, value in OrderedDict.items(self)]
+
+
+class BoxingCounter(Counter):
+    # ``Counter`` defines its reduce in Python, which is not used for it
+    def __setitem__(self, key, value):
+        super().__setitem__(key, _Box(value))  # pyrefly: ignore[bad-argument-type]
+
+    def items(self):  # pyrefly: ignore[bad-override]
+        return [
+            (key, value.value)  # pyrefly: ignore[missing-attribute]
+            for key, value in dict.items(self)
+        ]
+
+
+class HidingSet(set):
+    # its own reduce is not used for a set, whose items are read as stored
+    def __reduce__(self):
+        return (type(self), (list(self),))
+
+    def __iter__(self):
+        return (item for item in set.__iter__(self) if not str(item).startswith("_"))
+
+
+class BoxingList(list):
+    def append(self, value):
+        super().append(_Box(value))
+
+    def extend(self, values):
+        super().extend(_Box(value) for value in values)
+
+    def __iter__(self):
+        return (value.value for value in list.__iter__(self))
+
+
+@pytest.mark.parametrize(
+    "cls", [BoxingDict, BoxingOrderedDict, BoxingCounter, BoxingList, HidingSet]
+)
+def test_items_are_saved_as_they_are_stored(cls):
+    # Items are read with the same methods of the C base which put them back,
+    # not with the overrides of the class.
+    obj = cls()
+    if isinstance(obj, set):
+        obj.update(["a", "_b"])
+        data = dumps(obj)
+        loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+        assert set(set.__iter__(loaded_obj)) == {"a", "_b"}
+        return
+    if isinstance(obj, list):
+        obj.extend([1, 2])
+        stored = list(list.__iter__(obj))
+    else:
+        obj["a"] = 1
+        stored = list(dict.items(obj))
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    if isinstance(loaded_obj, list):
+        assert list(list.__iter__(loaded_obj)) == stored
+    else:
+        assert list(dict.items(loaded_obj)) == stored
+
+
+class CountingDictCallingItsClass(dict):
+    # its reduce calls the class, whose ``__init__`` runs, so its own
+    # ``__setitem__`` puts the items back, as with pickle
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def __setitem__(self, key, value):
+        self.calls += 1
+        super().__setitem__(key, value)
+
+    def __reduce__(self):
+        return (type(self), (), None, None, iter(self.items()))
+
+
+class ListKeepingItsItemsInItsState(list):
+    # its own reduce gives no items, and its state puts them back
+    def __reduce_ex__(self, protocol):
+        return (_NEWOBJ, (type(self),), list(self), iter(()))
+
+    def __setstate__(self, state):
+        self.extend(state)
+
+
+class ListReducingToReversedItems(list):
+    def __reduce_ex__(self, protocol):
+        return (_NEWOBJ, (type(self),), None, iter(self[::-1]))
+
+
+class DictReducingToOtherItems(dict):
+    def __reduce_ex__(self, protocol):
+        items = [(key, value + 1) for key, value in dict.items(self)]
+        return (_NEWOBJ, (type(self),), None, None, iter(items))
+
+
+def test_items_given_by_an_own_reduce_are_kept_or_refused():
+    obj = ListKeepingItsItemsInItsState([1, 2])
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert list(loaded_obj) == [1, 2]
+
+    for obj in (DictReducingToOtherItems(a=1), ListReducingToReversedItems([[], {}])):
+        with pytest.raises(UnsupportedTypeException, match="items they do not store"):
+            dumps(obj)
+
+
+def test_items_of_an_object_created_by_its_class_use_its_own_methods():
+    obj = CountingDictCallingItsClass()
+    obj["a"], obj["b"] = 1, 2
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert dict(loaded_obj) == {"a": 1, "b": 2}
+    assert loaded_obj.calls == 2
+
+
+def test_items_are_put_back_without_overridden_methods():
+    # The items are set with the methods of the C base, so the overrides do not
+    # run on an instance without its attributes, and the items are kept as
+    # they were stored.
+    cache = LRUCache()
+    cache["a"], cache["b"] = 1, 2
+    counting_dict = CountingDict()
+    counting_dict["a"] = 1
+    counting_list = CountingList()
+    counting_list.extend([1, 2])
+    for obj in (cache, counting_dict, counting_list):
+        data = dumps(obj)
+        loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+        assert type(loaded_obj) is type(obj)
+        assert list(loaded_obj) == list(obj)
+        assert vars(loaded_obj) == vars(obj)
+
+    data = dumps(cache)
+    loaded_cache = loads(data, trusted=get_untrusted_types(data=data))
+    assert list(loaded_cache.items()) == list(cache.items())
+    loaded_cache["c"], loaded_cache["d"] = 3, 4
+    assert list(loaded_cache) == ["b", "c", "d"]
+
+
+class OrderedDictReduceRaises(OrderedDict):
+    __reduce_ex__ = _raise_type_error
+
+
+def _moved_ordered_dict():
+    obj = OrderedDictReduceRaises(a=1, b=2)
+    obj.move_to_end("a")
+    return obj
+
+
+@pytest.mark.parametrize(
+    "obj, check",
+    [
+        (NamespaceReduceRaises(x=1), lambda r: vars(r) == {"x": 1}),
+        (FloatReduceRaisesForNan("nan"), lambda r: np.isnan(r)),
+        (ListWithOwnIter([1, 2]), lambda r: list(list.__iter__(r)) == [1, 2]),
+        (DictWithOwnItems(a=1), lambda r: dict(dict.items(r)) == {"a": 1}),
+        (
+            _moved_ordered_dict(),
+            lambda r: list(OrderedDict.items(r)) == [("b", 2), ("a", 1)],
+        ),
+    ],
+    ids=[
+        "SimpleNamespace",
+        "float-nan",
+        "list-own-iter",
+        "dict-own-items",
+        "OrderedDict-order",
+    ],
+)
+def test_fallback_keeps_the_data_of_the_c_base(obj, check):
+    # The data is read with the methods of the built-in the class derives
+    # from; a ``SimpleNamespace`` keeps its data in its ``__dict__``.
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+    assert check(loaded_obj)
+
+
+@pytest.mark.parametrize(
+    "obj, change",
+    [
+        ({"a": 1}, {"state": JSON_ONE}),
+        ({"a": 1}, {"listitems": [JSON_ONE]}),
+        ({"a": 1}, {"call": "type"}),
+        ([1], {"state": JSON_ONE}),
+        ([1], {"dictitems": [[JSON_ONE, JSON_ONE]]}),
+        ({1}, {"dictitems": [[JSON_ONE, JSON_ONE]]}),
+        ((1,), {"listitems": [JSON_ONE]}),
+        ((1,), {"state": JSON_ONE}),
+        ((1,), {"call": "new"}),
+        (slice(1, 2), {"listitems": [JSON_ONE]}),
+        (OrderedDict(a=1), {"listitems": [JSON_ONE]}),
+        (defaultdict(list), {"call": "new"}),
+        (defaultdict(list), {"state": JSON_ONE}),
+    ],
+    ids=lambda x: json.dumps(x, default=str)[:40] if isinstance(x, dict) else None,
+)
+def test_containers_trusted_by_default_only_with_the_items_they_are_saved_with(
+    obj, change
+):
+    # Items or state a built-in container is never saved with, or another call,
+    # would fail with an error from the container itself when loading, or load
+    # something else; such a file needs the type to be trusted explicitly.
+    schema = _schema_of(dumps(obj))
+    schema.update(change)
+    name = f"{get_module(type(obj))}.{type(obj).__name__}"
+    assert get_untrusted_types(data=_file_of(schema)) == [name]
+
+
+def test_ordered_dict_with_attributes_trusted_by_default():
+    obj = OrderedDict(a=1)
+    setattr(obj, "x", 2)
+    data = dumps(obj)
+    assert get_untrusted_types(data=data) == []
+    loaded_obj = loads(data)
+    assert loaded_obj == obj
+    assert getattr(loaded_obj, "x") == 2
+
+
+class DefaultDictNoArgs(defaultdict):
+    def __init__(self):
+        super().__init__(list)
+
+
+class DefaultDictOtherArgs(defaultdict):
+    def __init__(self, name, size):
+        super().__init__(int)
+        self.name = name
+        self.size = size
+
+
+class OrderedDictWithDefaults(OrderedDict):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setdefault("default", 0)
+
+
+class OrderedDictWithName(OrderedDict):
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+
+
+class CounterWithName(Counter):
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+
+
+def _dict_subclasses():
+    dd0 = DefaultDictNoArgs()
+    dd0["a"].append(1)
+    dd2 = DefaultDictOtherArgs("n", 3)
+    dd2["b"] += 2
+    od = OrderedDictWithDefaults(x=1)
+    od.move_to_end("default")
+    odn = OrderedDictWithName("n")
+    odn["z"] = 1
+    odn["a"] = 2
+    counter = CounterWithName("n")
+    counter.update("aab")
+    return [dd0, dd2, od, odn, counter]
+
+
+@pytest.mark.parametrize("obj", _dict_subclasses(), ids=lambda obj: type(obj).__name__)
+def test_dict_subclass_with_its_own_constructor(obj):
+    # Subclasses of OrderedDict, Counter and defaultdict are created with
+    # ``__new__`` and filled in place, like any other dict subclass, so a
+    # constructor of their own is not called, and their order, attributes and
+    # default factory are kept.
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert list(loaded_obj.items()) == list(obj.items())
+    assert loaded_obj.__dict__ == obj.__dict__
+    if isinstance(obj, defaultdict):
+        assert loaded_obj.default_factory is obj.default_factory
+
+
+class DefaultDictWithSlots(defaultdict):
+    __slots__ = ("tag",)
+    tag: str
+
+
+def test_defaultdict_subclass_with_slots_keeps_its_factory():
+    obj = DefaultDictWithSlots(list)
+    obj.tag = "t"
+    obj["a"].append(1)
+    loaded_obj = loads(dumps(obj), trusted=[DefaultDictWithSlots])
+    assert loaded_obj.default_factory is list
+    assert loaded_obj == obj
+    if sys.version_info >= (3, 11):
+        # slot values are only saved from Python 3.11, as by pickle
+        assert loaded_obj.tag == "t"
+
+
+@pytest.mark.parametrize("content", [5, [1], None, {"a": 1}])
+def test_json_node_content_must_be_a_str(content):
+    schema = _schema_of(dumps({"key": 1}))
+    schema["dictitems"][0][0]["content"] = content
+    data = _file_of(schema)
+    msg = "Expected a str as the content of a JSON node"
+    with pytest.raises(ValueError, match=msg):
+        get_untrusted_types(data=data)
+    with pytest.raises(ValueError, match=msg):
+        loads(data)
+
+
+@pytest.mark.parametrize(
+    "obj, msg",
+    [
+        (..., "cannot be found as builtins.ellipsis"),
+        (NotImplemented, "cannot be found as builtins.NotImplementedType"),
+        (array.array("d", [1.0]), "the data of array they hold cannot be saved"),
+        (re.compile("a+"), "the data of Pattern they hold cannot be saved"),
+    ],
+    ids=["Ellipsis", "NotImplemented", "array", "Pattern"],
+)
+def test_objects_which_cannot_be_loaded_are_refused(obj, msg):
+    # These used to be saved, and then failed to load.
+    with pytest.raises(UnsupportedTypeException, match=msg):
+        dumps(obj)
+
+
+class BytesSubclass(bytes):
+    pass
+
+
+class BytearraySubclass(bytearray):
+    pass
+
+
+class BytearrayWithRaisingReduce(bytearray):
+    # saved by the fallback, which has to keep the bytes, read with the
+    # methods of ``bytearray``
+    def __reduce_ex__(self, protocol):
+        raise TypeError("not picklable")
+
+    def __iter__(self):
+        return iter(b"\x00" * len(self))
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        BytesSubclass(b"ab"),
+        BytearraySubclass(b"ab"),
+        BytearrayWithRaisingReduce(b"ab"),
+    ],
+    ids=["bytes", "bytearray", "bytearray-raising-reduce"],
+)
+def test_bytes_subclass_keeps_its_type_and_attributes(obj):
+    obj.x = 1
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.__dict__ == {"x": 1}
+
+
+class DefaultDictWithState(defaultdict):
+    tag: str
+
+    def __getstate__(self):
+        return {"tag": self.tag}
+
+    def __setstate__(self, state):
+        self.tag = state["tag"]
+
+
+class DefaultDictWithTupleState(defaultdict):
+    a: int
+    b: int
+
+    def __getstate__(self):
+        return (self.a, self.b)
+
+    def __setstate__(self, state):
+        self.a, self.b = state
+
+
+class DefaultDictWithSetState(defaultdict):
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+def _defaultdicts_with_their_own_state():
+    with_state = DefaultDictWithState(list)
+    with_state.tag = "t"
+    with_tuple_state = DefaultDictWithTupleState(list)
+    with_tuple_state.a, with_tuple_state.b = 1, 2
+    with_set_state = DefaultDictWithSetState(list)
+    setattr(with_set_state, "x", 1)
+    for obj in (with_state, with_tuple_state, with_set_state):
+        obj["a"].append(1)
+    return [with_state, with_tuple_state, with_set_state]
+
+
+@pytest.mark.parametrize(
+    "obj", _defaultdicts_with_their_own_state(), ids=lambda obj: type(obj).__name__
+)
+def test_defaultdict_subclass_with_its_own_state(obj):
+    # Its ``__setstate__`` gets the state its ``__getstate__`` gave, and the
+    # default factory is passed to its constructor, as pickle does.
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.default_factory is list
+    assert loaded_obj.__dict__ == obj.__dict__
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        np.bytes_(b"ab"),
+        {"key": np.array([b"k"])[0]},
+        {np.bytes_(b"k"): 1},
+    ],
+    ids=["scalar", "dict value", "dict key"],
+)
+def test_numpy_bytes_scalar(obj):
+    # ``np.bytes_`` derives from ``bytes``; it is saved as a NumPy scalar
+    data = dumps(obj)
+    assert get_untrusted_types(data=data) == []
+    loaded_obj = loads(data)
+    assert loaded_obj == obj
+    if isinstance(obj, dict):
+        assert [type(key) for key in loaded_obj] == [type(key) for key in obj]
+        loaded_obj = list(loaded_obj.values())[0]
+        obj = list(obj.values())[0]
+    assert type(loaded_obj) is type(obj)
+
+
+class DefaultDictWithStateAndArgs(defaultdict):
+    def __init__(self, name, size):
+        super().__init__(list)
+        self.name, self.size = name, size
+
+    def __getstate__(self):
+        return {"name": self.name, "size": self.size}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class DefaultDictNoArgs2(defaultdict):
+    tag: str
+
+    def __init__(self):
+        super().__init__(list)
+
+    def __getstate__(self):
+        return {"tag": self.tag}
+
+    def __setstate__(self, state):
+        self.tag = state["tag"]
+
+
+class DefaultDictNamed(defaultdict):
+    def __init__(self, name):
+        super().__init__(int)
+        self.name = name.upper()
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class DefaultDictNoFactory(defaultdict):
+    def __init__(self, factory):
+        super().__init__(factory)
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class DefaultDictOwnNew(defaultdict):
+    def __new__(cls):
+        return super().__new__(cls)
+
+    def __init__(self):
+        super().__init__(list)
+
+
+class DefaultDictTupleState(defaultdict):
+    def __getstate__(self):
+        return ("x", {"k": 1})
+
+    def __setstate__(self, state):
+        self.got = state
+
+
+def _defaultdicts_with_any_constructor():
+    with_args = DefaultDictWithStateAndArgs("n", 3)
+    no_args = DefaultDictNoArgs2()
+    no_args.tag = "t"
+    named = DefaultDictNamed("n")
+    no_factory = DefaultDictNoFactory(None)
+    setattr(no_factory, "x", 1)
+    own_new = DefaultDictOwnNew()
+    tuple_state = DefaultDictTupleState(list)
+    tuple_state.got = ("x", {"k": 1})
+    objs = [with_args, no_args, named, no_factory, own_new, tuple_state]
+    for obj in objs:
+        obj["a"] = [1]
+    return objs
+
+
+@pytest.mark.parametrize(
+    "obj", _defaultdicts_with_any_constructor(), ids=lambda obj: type(obj).__name__
+)
+def test_defaultdict_subclass_with_any_constructor_and_state(obj):
+    # A defaultdict subclass is created with ``__new__`` and gets its default
+    # factory from ``defaultdict.__init__``, so its own constructor, whatever
+    # it takes, is not called, and its own ``__setstate__`` gets its state.
+    loaded_obj = loads(dumps(obj), trusted=[type(obj)])
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    assert loaded_obj.default_factory is obj.default_factory
+    assert loaded_obj.__dict__ == obj.__dict__
+
+
+@pytest.mark.parametrize(
+    "change", [{"args": [JSON_ONE, JSON_ONE]}, {"kwargs": {"x": JSON_ONE}}]
+)
+def test_defaultdict_subclass_with_more_arguments_is_rejected(change):
+    # ``defaultdict.__init__`` would take more arguments as items
+    obj = DefaultDictNoArgs2()
+    obj.tag = "t"
+    schema = _schema_of(dumps(obj))
+    assert schema["call"] == "defaultdict"
+    schema.update(change)
+    with pytest.raises(ValueError, match="at most the default factory"):
+        get_untrusted_types(data=_file_of(schema))
+
+
+def test_defaultdict_subclass_with_a_factory_which_is_not_callable():
+    obj = DefaultDictNoArgs2()
+    obj.tag = "t"
+    schema = _schema_of(dumps(obj))
+    schema["args"] = [JSON_ONE]
+    with pytest.raises(TypeError, match="callable"):
+        loads(_file_of(schema), trusted=[DefaultDictNoArgs2])
+
+
+class _DictOwner:
+    def __init__(self):
+        self.d = defaultdict(self.make)
+
+    def make(self):
+        return len(self.d)
+
+
+class DefaultDictWithItsOwnMethod(defaultdict):
+    def __init__(self):
+        super().__init__(self.make)
+
+    def make(self):
+        return len(self)
+
+
+def _defaultdicts_whose_factory_refers_back():
+    owned = _DictOwner().d
+    owned["a"]
+    with_partial = defaultdict()
+    with_partial.default_factory = partial(len, with_partial)
+    with_partial["a"]
+    own_method = DefaultDictWithItsOwnMethod()
+    own_method["a"]
+    return [owned, with_partial, own_method]
+
+
+@pytest.mark.parametrize(
+    "obj",
+    _defaultdicts_whose_factory_refers_back(),
+    ids=["owner-method", "partial", "own-method"],
+)
+def test_defaultdict_whose_factory_refers_back_to_it(obj):
+    # The defaultdict is created before its default factory, which can then
+    # refer back to it, as with pickle.
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is type(obj)
+    assert loaded_obj == obj
+    # the factory refers to the loaded dict, not to a copy, so each missing
+    # key sees the one added before it
+    assert loaded_obj["b"] == 1
+    assert loaded_obj["c"] == 2
+
+
+class DefaultDictHidingItsFactory(defaultdict):
+    @property
+    def default_factory(self):  # pyrefly: ignore[bad-override]
+        return list
+
+
+def test_defaultdict_subclass_hiding_its_factory():
+    # The built-in factory is saved, as pickle does, not the hiding attribute.
+    obj = DefaultDictHidingItsFactory()
+    obj["a"] = 1
+    loaded_obj = loads(dumps(obj), trusted=[DefaultDictHidingItsFactory])
+    assert loaded_obj == obj
+    assert getattr(defaultdict, "default_factory").__get__(loaded_obj) is None
+    with pytest.raises(KeyError):
+        loaded_obj["missing"]
+
+
+def _rebuild_defaultdict(cls, items):
+    obj = cls()
+    obj.update(items)
+    return obj
+
+
+class DefaultDictReducingToFunction(defaultdict):
+    def __init__(self):
+        super().__init__(list)
+
+    def __reduce__(self):
+        return _rebuild_defaultdict, (type(self), dict(self))
+
+
+def test_defaultdict_subclass_reducing_to_another_callable_keeps_its_factory():
+    obj = DefaultDictReducingToFunction()
+    obj["a"].append(1)
+    loaded_obj = loads(dumps(obj), trusted=[DefaultDictReducingToFunction])
+    assert loaded_obj == obj
+    assert loaded_obj.default_factory is list
+
+
+class DefaultDictWithNewArgs(defaultdict):
+    tag: object
+
+    def __new__(cls, tag, **kwargs):
+        obj = super().__new__(cls)
+        obj.tag = tag
+        return obj
+
+    def __init__(self, tag, **kwargs):
+        super().__init__()
+
+    def __reduce__(self):
+        # pickle's own form for an object created with ``__new__`` arguments
+        return (
+            getattr(copyreg, "__newobj__"),
+            (type(self), self.tag),
+            None,
+            None,
+            iter(self.items()),
+        )
+
+
+class DefaultDictWithNewKwargs(DefaultDictWithNewArgs):
+    def __reduce_ex__(self, protocol):
+        return (
+            getattr(copyreg, "__newobj_ex__"),
+            (type(self), (self.tag,), {"flag": True}),
+            None,
+            None,
+            iter(self.items()),
+        )
+
+
+@pytest.mark.parametrize("tag", ["t", dict])
+@pytest.mark.parametrize("cls", [DefaultDictWithNewArgs, DefaultDictWithNewKwargs])
+def test_defaultdict_subclass_created_with_new_arguments(cls, tag):
+    # The arguments are given to ``__new__``, as pickle does, and not taken
+    # for the default factory.
+    obj = cls(tag)
+    obj["a"] = 1
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert type(loaded_obj) is cls
+    assert loaded_obj == obj
+    assert loaded_obj.tag == tag
+    assert type(loaded_obj.tag) is type(tag)
+    assert loaded_obj.default_factory is None
+
+
+def test_call_defaultdict_of_another_type_is_rejected():
+    schema = _schema_of(dumps({"a": 1}))
+    schema["call"] = "defaultdict"
+    with pytest.raises(ValueError, match="Expected a defaultdict for the call"):
+        loads(_file_of(schema), trusted=[dict])
+
+
+def test_struct_sequence():
+    # it reduces to a call of its class with two arguments, which its text
+    # signature does not show
+    obj = os.stat_result(range(10))
+    loaded_obj = loads(dumps(obj), trusted=[os.stat_result])
+    assert loaded_obj == obj
+    assert type(loaded_obj) is os.stat_result
+
+
+def _consume_nodes(nodes, *args, **kwargs) -> None:
+    # ``visualize`` creates the nodes as they are consumed
+    list(nodes)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["{not json", "[" * 100_000 + "]" * 100_000],
+    ids=["invalid", "nested"],
+)
+def test_visualize_dict_key_which_is_not_json(content):
+    schema = _schema_of(dumps({"key": 1}))
+    schema["dictitems"][0][0]["content"] = content
+    # shown like a key of another type, not raised
+    visualize(_file_of(schema), sink=_consume_nodes)
+
+
+class DefaultDictSized(defaultdict):
+    def __init__(self, size):
+        super().__init__(list)
+        self.size = size
+
+    def __reduce__(self):
+        return type(self), (self.size,), None, None, iter(self.items())
+
+
+class DefaultDictSizedEx(DefaultDictSized):
+    def __reduce_ex__(self, protocol):
+        return self.__reduce__()
+
+
+@pytest.mark.parametrize("cls", [DefaultDictSized, DefaultDictSizedEx])
+def test_defaultdict_subclass_with_its_own_reduce(cls):
+    # Its own reduce value is used, as for any other object.
+    obj = cls(3)
+    obj["a"].append(1)
+    loaded_obj = loads(dumps(obj), trusted=[cls])
+    assert type(loaded_obj) is cls
+    assert loaded_obj == obj
+    assert loaded_obj.size == 3
+    assert loaded_obj.default_factory is list

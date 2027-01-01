@@ -11,6 +11,48 @@ skops Changelog
 
 v0.17
 -----
+- Objects without a loader of their own, the built-in containers included, are
+  now saved the way pickle's reduce protocol describes them: as a call of
+  their class, or of its ``__new__``, with the arguments, items and state
+  pickle gives them, all through one ``ObjectNode``. A reduce value which calls
+  anything other than the object's own class is not used. This fixes
+  ``complex`` numbers, which were loaded as ``0j``, and ``collections.deque``
+  objects, which were loaded empty and without their ``maxlen``, without an
+  error. Dict keys of any type, e.g. tuples, ``bool`` or ``None``, are now
+  saved like any other object and keep their type, so keys such as ``1`` and
+  ``"1"`` or two NaN keys are no longer refused. Subclasses of ``int``,
+  ``float`` and ``str``, such as ``IntEnum`` members, used to be saved as JSON
+  and loaded as the built-in type, and subclasses of ``bytes`` and
+  ``bytearray`` lost their type too; they now keep their type and attributes.
+  Loading an ``int``, ``float`` or ``str`` subclass now requires its class to
+  be trusted. An object which is not
+  a dict or list and reduces with list or dict items to another callable, or
+  to a state setter, is refused instead of losing its items; so are a
+  ``property``, ``staticmethod`` and ``classmethod``, a 0-dimensional NumPy
+  array of dtype object, an object of a class implemented in C, e.g. in
+  Cython, which does not save its data through ``__getstate__`` and
+  ``__setstate__``, such as a ``threading`` lock, which pickle refuses too,
+  or a ``numpy.random.SeedSequence``,
+  and objects which used to be saved but failed to
+  load, such as ``...``, ``NotImplemented``, ``array.array`` and compiled
+  regular expressions, or loaded with another value, such as a ``deque``
+  subclass, a ``functools.partial`` subclass or a ``str`` subclass whose
+  ``__new__`` takes other arguments, when their reduce raises or calls
+  something other than their class. ``dict``, ``list``,
+  ``set``, ``tuple``, ``slice``, ``OrderedDict`` and ``defaultdict`` are
+  trusted by default as before, but only in the form skops saves them in,
+  e.g. a tuple created from a list whose items are in the file; a file which
+  creates them another way, e.g. passes a large NumPy array for a tuple to
+  iterate, or gives a list a state, requires them to be trusted explicitly.
+  scikit-learn estimators are likewise trusted
+  by default only if the file creates them with ``__new__`` and gives them
+  their state, which is how they are saved and all a file could do with them
+  before. The items of a ``dict``, ``list`` or ``set`` subclass are saved and
+  put back as its built-in base stores them, so that e.g. an overridden
+  ``__setitem__`` which needs the object's attributes does not run before they
+  are set, unless its reduce calls its class, whose ``__init__`` then runs; a
+  subclass whose own reduce gives items it does not store, e.g. with other
+  keys, is refused. :pr:`602` by `Adrin Jalali`_.
 - A NumPy scalar must now be loaded from a 0-dimensional array, as skops saves
   it. A crafted file could give a scalar type which is trusted by default, such
   as ``numpy.float64``, an array of any shape instead, of items of a zero-size
@@ -55,15 +97,13 @@ v0.17
   type, which is checked before any of them is called. A function named there,
   such as ``builtins.eval`` trusted by the user, or a type trusted by default
   such as ``tuple``, is refused instead of being called on a key taken from
-  the file. Both checks apply in the current and in older protocols. Saving a
-  dict that holds a ``property`` object as a value used to keep the key type
-  of that skipped entry, which paired the remaining key types with the wrong
-  keys on load; it no longer does. Saving a dict whose keys would be written
-  as the same JSON key, such as ``1`` and ``"1"``, ``True`` and ``"true"``, or
-  two NaN keys, now raises an ``UnsupportedTypeException`` instead of writing
-  a file that keeps only one of them. Files saved by earlier versions from a
-  dict holding a ``property`` value, or with such colliding keys, are now
-  refused when they are loaded. :pr:`547` and :pr:`570` by `Adrin Jalali`_.
+  the file. Both checks apply to files up to protocol 2; since protocol 3,
+  dict keys are saved like any other object, see :pr:`602`. Files saved by
+  earlier versions from a dict holding a ``property`` value, which used to keep
+  the key type of that skipped entry, or with keys written as the same JSON
+  key, such as ``1`` and ``"1"``, ``True`` and ``"true"``, or two NaN keys, are
+  now refused when they are loaded, since their key types no longer match
+  their entries. :pr:`547`, :pr:`570` and :pr:`602` by `Adrin Jalali`_.
 - Fix a regression since v0.12.0 where saving an object whose ``__reduce__``
   raises failed at dump time. ``__reduce__`` is called on every object to
   detect a plain constructor call, but Cython extension types with a
@@ -82,19 +122,25 @@ v0.17
     these, can now be saved and loaded. They used to fail with a
     ``RecursionError``; this affected for instance the discrete distributions
     of ``scipy.stats`` and fitted :class:`sklearn.cluster.Birch` models, which
-    is no longer listed as unsupported. Such a reference through any other
-    type, e.g. a tuple, raises an ``UnsupportedTypeException`` when saving.
+    is no longer listed as unsupported. Such a reference through the
+    constructor arguments of an object, e.g. in a tuple, raises an
+    ``UnsupportedTypeException`` when saving; one through the default factory
+    of a ``defaultdict`` (unless its class has a ``__reduce__`` of its own) or
+    the items of a
+    ``collections.deque`` is supported (:pr:`602`).
 
   - Container subclasses: subclasses of ``dict``, ``list`` and ``set`` are now
     saved and loaded the way pickle does it for dicts and lists. The instance
     is created with ``__new__`` and filled in place instead of through its
     constructor, so a subclass whose constructor requires arguments can now
     be loaded, and its instance attributes, which used to be dropped, are
-    saved and restored. Subclasses of ``set`` and of
-    ``collections.defaultdict`` are treated the same way, although pickle
-    builds them through their constructor, so that items which refer back to
-    the container can be loaded. Files written with an earlier protocol load
-    as before.
+    saved and restored. Subclasses of ``set`` are treated the same way,
+    although pickle builds them through their constructor, so that items which
+    refer back to the set can be loaded. Subclasses of
+    ``collections.defaultdict``, ``OrderedDict`` and ``Counter`` are created
+    the same way, and keep their default factory, order and attributes; pickle
+    drops the attributes of ``Counter`` and ``defaultdict`` subclasses
+    (:pr:`602`). Files written with an earlier protocol load as before.
 
   - Loading: bound methods inherited from a class defined in another module
     can now be loaded, they used to be rejected as corrupted. A file in which

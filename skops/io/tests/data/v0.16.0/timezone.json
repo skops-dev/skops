@@ -1,0 +1,54 @@
+{
+ "__class__": "timezone",
+ "__id__": 140490376695504,
+ "__loader__": "ConstructorFromReduceNode",
+ "__module__": "datetime",
+ "_skops_version": "0.16.0",
+ "content": {
+  "__class__": "tuple",
+  "__id__": 140490378476736,
+  "__loader__": "TupleNode",
+  "__module__": "builtins",
+  "content": [
+   {
+    "__class__": "timedelta",
+    "__id__": 140487185540288,
+    "__loader__": "ConstructorFromReduceNode",
+    "__module__": "datetime",
+    "content": {
+     "__class__": "tuple",
+     "__id__": 140487185838256,
+     "__loader__": "TupleNode",
+     "__module__": "builtins",
+     "content": [
+      {
+       "__class__": "str",
+       "__id__": 94798202640624,
+       "__loader__": "JsonNode",
+       "__module__": "builtins",
+       "content": "0",
+       "is_json": true
+      },
+      {
+       "__class__": "str",
+       "__id__": 140487185438000,
+       "__loader__": "JsonNode",
+       "__module__": "builtins",
+       "content": "7200",
+       "is_json": true
+      },
+      {
+       "__class__": "str",
+       "__id__": 94798202640624,
+       "__loader__": "JsonNode",
+       "__module__": "builtins",
+       "content": "0",
+       "is_json": true
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "protocol": 2
+}

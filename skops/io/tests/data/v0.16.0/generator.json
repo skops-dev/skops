@@ -1,0 +1,189 @@
+{
+ "__class__": "Generator",
+ "__id__": 140487185560992,
+ "__loader__": "RandomGeneratorNode",
+ "__module__": "numpy.random._generator",
+ "_skops_version": "0.16.0",
+ "content": {
+  "bit_generator": {
+   "__class__": "dict",
+   "__id__": 140487185921408,
+   "__loader__": "DictNode",
+   "__module__": "builtins",
+   "content": {
+    "bit_generator": {
+     "__class__": "str",
+     "__id__": 140487185541536,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "\"PCG64\"",
+     "is_json": true
+    },
+    "has_uint32": {
+     "__class__": "str",
+     "__id__": 94798202640624,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "0",
+     "is_json": true
+    },
+    "state": {
+     "__class__": "dict",
+     "__id__": 140487185770496,
+     "__loader__": "DictNode",
+     "__module__": "builtins",
+     "content": {
+      "inc": {
+       "__class__": "str",
+       "__id__": 140487185541824,
+       "__loader__": "JsonNode",
+       "__module__": "builtins",
+       "content": "332724090758049132448979897138935081983",
+       "is_json": true
+      },
+      "state": {
+       "__class__": "str",
+       "__id__": 140487185541296,
+       "__loader__": "JsonNode",
+       "__module__": "builtins",
+       "content": "274674114334540486603088602300644985544",
+       "is_json": true
+      }
+     },
+     "key_types": {
+      "__class__": "list",
+      "__id__": 140487189039040,
+      "__loader__": "ListNode",
+      "__module__": "builtins",
+      "content": [
+       {
+        "__class__": "str",
+        "__id__": 94798202448800,
+        "__loader__": "TypeNode",
+        "__module__": "builtins"
+       },
+       {
+        "__class__": "str",
+        "__id__": 94798202448800,
+        "__loader__": "TypeNode",
+        "__module__": "builtins"
+       }
+      ]
+     }
+    },
+    "uinteger": {
+     "__class__": "str",
+     "__id__": 94798202640624,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "0",
+     "is_json": true
+    }
+   },
+   "key_types": {
+    "__class__": "list",
+    "__id__": 140487185917696,
+    "__loader__": "ListNode",
+    "__module__": "builtins",
+    "content": [
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     },
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     },
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     },
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     }
+    ]
+   }
+  },
+  "seed_seq": {
+   "__class__": "dict",
+   "__id__": 140487199023360,
+   "__loader__": "DictNode",
+   "__module__": "builtins",
+   "content": {
+    "entropy": {
+     "__class__": "str",
+     "__id__": 94798202641968,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "42",
+     "is_json": true
+    },
+    "n_children_spawned": {
+     "__class__": "str",
+     "__id__": 94798202640624,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "0",
+     "is_json": true
+    },
+    "pool_size": {
+     "__class__": "str",
+     "__id__": 94798202640752,
+     "__loader__": "JsonNode",
+     "__module__": "builtins",
+     "content": "4",
+     "is_json": true
+    },
+    "spawn_key": {
+     "__class__": "tuple",
+     "__id__": 94798202717040,
+     "__loader__": "TupleNode",
+     "__module__": "builtins",
+     "content": []
+    }
+   },
+   "key_types": {
+    "__class__": "list",
+    "__id__": 140487185915200,
+    "__loader__": "ListNode",
+    "__module__": "builtins",
+    "content": [
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     },
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     },
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     },
+     {
+      "__class__": "str",
+      "__id__": 94798202448800,
+      "__loader__": "TypeNode",
+      "__module__": "builtins"
+     }
+    ]
+   }
+  }
+ },
+ "protocol": 2
+}

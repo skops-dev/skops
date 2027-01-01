@@ -5,6 +5,7 @@ import json
 import sys
 import warnings
 from functools import wraps
+from typing import Any
 from zipfile import ZipFile
 
 import numpy as np
@@ -13,7 +14,7 @@ from sklearn.base import BaseEstimator
 from sklearn.utils._testing import assert_allclose_dense_sparse
 
 from skops.io._protocol import PROTOCOL
-from skops.io._utils import LoadContext, SaveContext
+from skops.io._utils import LoadContext, SaveContext, get_module, get_state
 
 # TODO: Investigate why that seems to be an issue on MacOS (only observed with
 # Python 3.8)
@@ -361,3 +362,174 @@ def make_load_context() -> LoadContext:
     with ZipFile(buffer, "w"):
         pass
     return LoadContext(src=ZipFile(buffer, "r"), protocol=PROTOCOL)
+
+
+def get_state_v2(value, save_context: SaveContext) -> dict:
+    """Return the state of ``value`` as skops wrote it up to protocol 2.
+
+    Protocol 3 saves the built-in containers and other objects without a node
+    of their own through ``ObjectNode``. This writes them the way the nodes in
+    ``skops.io.old._general_v2`` read them, to test that such files still
+    load. NumPy arrays, functions and the other types with a ``get_state`` of
+    their own are written by the current ``get_state``; if what it writes
+    holds a protocol 3 ``ObjectNode``, e.g. the elements of an object array
+    or the owner of a bound method, the value is refused, and so are a few
+    types whose state changed otherwise, so a test cannot write a file
+    version 0.16.0 never wrote.
+    """
+    import operator
+    import pickle
+    from collections import defaultdict
+    from functools import partial
+    from zoneinfo import ZoneInfo
+
+    from skops.io._utils import _get_state
+
+    def state(**kwargs):
+        return {
+            "__class__": type(value).__name__,
+            "__module__": get_module(type(value)),
+            **kwargs,
+        }
+
+    if isinstance(value, (ZoneInfo, np.random.Generator, np.random.RandomState)):
+        raise NotImplementedError(
+            f"dumps_v2 cannot write {type(value).__name__} as protocol 2 did."
+        )
+
+    __id__ = save_context.memoize(value)
+    res: dict[str, Any]
+    if isinstance(value, defaultdict):
+        res = state(
+            __loader__="DefaultDictNode",
+            content={
+                "main": get_state_v2(dict(value), save_context),
+                "default_factory": get_state_v2(value.default_factory, save_context),
+            },
+        )
+    elif isinstance(value, dict):
+        content = {}
+        key_types = []
+        for key, item in value.items():
+            key_types.append(type(key))
+            if np.isscalar(key) and hasattr(key, "item"):
+                key = key.item()
+            content[key] = get_state_v2(item, save_context)
+        res = state(
+            __loader__="DictNode",
+            content=content,
+            key_types=get_state_v2(key_types, save_context),
+        )
+    elif isinstance(value, (list, set)):
+        res = state(
+            __loader__="ListNode" if isinstance(value, list) else "SetNode",
+            content=[get_state_v2(item, save_context) for item in value],
+        )
+    elif isinstance(value, tuple):
+        res = state(
+            __loader__="TupleNode",
+            content=[get_state_v2(item, save_context) for item in value],
+        )
+    elif isinstance(value, slice):
+        res = state(
+            __loader__="SliceNode",
+            content={"start": value.start, "stop": value.stop, "step": value.step},
+        )
+    elif isinstance(value, partial):
+        _, _, (func, args, kwds, namespace) = value.__reduce__()
+        res = state(
+            __loader__="PartialNode",
+            content={
+                "func": get_state_v2(func, save_context),
+                "args": get_state_v2(args, save_context),
+                "kwds": get_state_v2(kwds, save_context),
+                "namespace": get_state_v2(namespace, save_context),
+            },
+        )
+        res["__class__"] = "partial"
+    elif isinstance(
+        value, (operator.attrgetter, operator.itemgetter, operator.methodcaller)
+    ):
+        _, attrs = value.__reduce__()
+        res = state(
+            __loader__="OperatorFuncNode", attrs=get_state_v2(attrs, save_context)
+        )
+    elif type(value) in (str, int, float, bool, type(None)):
+        res = {
+            "__class__": "str",
+            "__module__": "builtins",
+            "__loader__": "JsonNode",
+            "content": json.dumps(value),
+            "is_json": True,
+        }
+    elif _get_state.dispatch(type(value)) is not _get_state.dispatch(object):
+        # e.g. functions, types, NumPy arrays and scalars
+        res = get_state(value, save_context)
+        if _holds_protocol_3_node(res):
+            raise NotImplementedError(
+                f"dumps_v2 cannot write {type(value).__name__} as protocol 2 did."
+            )
+    else:
+        try:
+            reduced = value.__reduce__()
+        except (TypeError, pickle.PicklingError):
+            reduced = ()
+        if (
+            len(reduced) >= 2
+            and reduced[0] is type(value)
+            and all(item is None for item in reduced[2:])
+        ):
+            res = state(
+                __loader__="ConstructorFromReduceNode",
+                content=get_state_v2(reduced[1], save_context),
+            )
+        else:
+            res = state(__loader__="ObjectNode")
+            attrs = value.__getstate__() if hasattr(value, "__getstate__") else None
+            if attrs is None:
+                attrs = getattr(value, "__dict__", None)
+            if attrs is not None:
+                res["content"] = get_state_v2(attrs, save_context)
+    res["__id__"] = __id__
+    return res
+
+
+def _holds_protocol_3_node(state) -> bool:
+    # Only protocol 3 writes an ``ObjectNode`` with a ``call`` entry.
+    if isinstance(state, dict):
+        if state.get("__loader__") == "ObjectNode" and "call" in state:
+            return True
+        return any(_holds_protocol_3_node(item) for item in state.values())
+    if isinstance(state, list):
+        return any(_holds_protocol_3_node(item) for item in state)
+    return False
+
+
+def dumps_v2(obj, protocol: int = 2) -> bytes:
+    """Return a skops file of ``obj`` as written up to protocol 2."""
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        save_context = SaveContext(zip_file=zip_file, protocol=protocol)
+        state = get_state_v2(obj, save_context)
+        state["protocol"] = protocol
+        state["_skops_version"] = "0.16.0"
+        zip_file.writestr("schema.json", json.dumps(state))
+    return buffer.getvalue()
+
+
+def replace_child(data: bytes, keys: list[str | int], new_state: dict | list) -> bytes:
+    """Return a copy of a skops dump with the node at ``keys`` replaced."""
+    src = ZipFile(io.BytesIO(data))
+    schema = json.loads(src.read("schema.json"))
+    parent = schema
+    for key in keys[:-1]:
+        parent = parent[key]
+    parent[keys[-1]] = new_state
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as out:
+        for name in src.namelist():
+            if name == "schema.json":
+                out.writestr(name, json.dumps(schema))
+            else:
+                out.writestr(name, src.read(name))
+    return buffer.getvalue()
