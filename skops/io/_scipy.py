@@ -32,7 +32,7 @@ def sparse_matrix_get_state(obj: Any, save_context: SaveContext) -> dict[str, An
     obj_id = save_context.memoize(obj)
     f_name = f"{obj_id}.npz"
     if f_name not in save_context.zip_file.namelist():
-        save_context.zip_file.writestr(f_name, data_buffer.getbuffer())
+        save_context.write_file(f_name, data_buffer.getbuffer())
 
     res["type"] = "scipy"
     res["file"] = f_name
