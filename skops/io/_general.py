@@ -4,7 +4,6 @@ import io
 import json
 import operator
 import pickle
-import uuid
 import zoneinfo
 from collections import defaultdict
 from functools import partial
@@ -875,8 +874,10 @@ class JsonNode(Node):
 
 
 def bytes_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
-    f_name = f"{uuid.uuid4()}.bin"
-    save_context.zip_file.writestr(f_name, obj)
+    obj_id = save_context.memoize(obj)
+    f_name = f"{obj_id}.bin"
+    if f_name not in save_context.zip_file.namelist():
+        save_context.write_file(f_name, obj)
     res = {
         "__class__": obj.__class__.__name__,
         "__module__": get_module(type(obj)),

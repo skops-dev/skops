@@ -33,7 +33,7 @@ from sklearn.ensemble import (
 from sklearn.exceptions import SkipTestWarning
 from sklearn.experimental import enable_halving_search_cv  # noqa
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.model_selection import (
     GridSearchCV,
     GroupKFold,
@@ -2200,3 +2200,82 @@ def test_method_defined_in_other_module():
     assert f"{__name__}.EstimatorInheritingMethods.get_params" in untrusted_types
     loaded = loads(dumped, trusted=untrusted_types)
     assert loaded() == method()
+
+
+def test_dumps_is_deterministic(monkeypatch, tmp_path):
+    # Saving the same object twice should produce identical bytes regardless of
+    # object memory addresses, wall-clock zip timestamps, or random filenames.
+    timestamps = iter(
+        [
+            (2026, 12, 4, 10, 55, 50, 4, 338, 0),
+            (2026, 12, 4, 10, 55, 52, 4, 338, 0),
+        ]
+    )
+    current = next(timestamps)
+
+    def fake_localtime(*args, **kwargs):
+        return current
+
+    monkeypatch.setattr("zipfile.time.localtime", fake_localtime)
+
+    model = LinearRegression().fit([[0.0], [1.0], [2.0]], [0.0, 1.0, 2.0])
+    first = dumps(model)
+    current = next(timestamps)
+    second = dumps(model)
+    assert first == second
+
+    loaded = loads(first)
+    np.testing.assert_allclose(loaded.coef_, model.coef_)
+
+    out_path = tmp_path / "model.skops"
+    dump(model, out_path)
+    assert out_path.read_bytes() == first
+
+    with ZipFile(io.BytesIO(first), "r") as archive:
+        for info in archive.infolist():
+            assert info.date_time == (1980, 1, 1, 0, 0, 0)
+
+    est_bytes = EstimatorWithBytes().fit(None, None)
+    assert dumps(est_bytes) == dumps(est_bytes)
+
+    shared_bytes = b"hello"
+    dumped_shared = dumps([shared_bytes, shared_bytes])
+    assert dumped_shared == dumps([shared_bytes, shared_bytes])
+    with ZipFile(io.BytesIO(dumped_shared), "r") as archive:
+        bin_files = [name for name in archive.namelist() if name.endswith(".bin")]
+        assert len(bin_files) == 1
+    loaded_shared = loads(dumped_shared)
+    assert loaded_shared[0] == shared_bytes
+    assert loaded_shared[0] is loaded_shared[1]
+
+    with suppress_spmatrix_deprecation():
+        mat = sparse.csr_matrix([[1.0, 0.0], [0.0, 2.0]])
+        assert dumps(mat) == dumps(mat)
+
+    dumped_compressed_1 = dumps(model, compression=ZIP_DEFLATED, compresslevel=9)
+    dumped_compressed_2 = dumps(model, compression=ZIP_DEFLATED, compresslevel=9)
+    assert dumped_compressed_1 == dumped_compressed_2
+    with ZipFile(io.BytesIO(dumped_compressed_1), "r") as archive:
+        for info in archive.infolist():
+            assert info.compress_type == ZIP_DEFLATED
+
+
+def test_save_context_memoize_sequential_ids():
+    ctx = make_save_context()
+    obj_a = [1, 2]
+    obj_b = [1, 2]
+
+    id_a = ctx.memoize(obj_a)
+    id_b = ctx.memoize(obj_b)
+    assert id_a == 1
+    assert id_b == 2
+    assert ctx.memoize(obj_a) == id_a
+
+    # Ephemeral objects keep distinct IDs while the context is alive.
+    id_ephemeral_1 = ctx.memoize([3, 4])
+    id_ephemeral_2 = ctx.memoize([5, 6])
+    assert id_ephemeral_1 == 3
+    assert id_ephemeral_2 == 4
+
+    ctx.clear_memo()
+    assert ctx.memoize(obj_a) == 1
