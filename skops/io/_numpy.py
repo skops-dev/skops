@@ -50,7 +50,7 @@ def ndarray_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
             obj_id = save_context.memoize(obj)
             f_name = f"{obj_id}.npy"
             if f_name not in save_context.zip_file.namelist():
-                save_context.zip_file.writestr(f_name, data_buffer.getbuffer())
+                save_context.write_file(f_name, data_buffer.getbuffer())
             res.update(type="numpy", file=f_name)
     except ValueError:
         # Couldn't save the numpy array with either method
