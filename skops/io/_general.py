@@ -190,6 +190,8 @@ class _Reduced:
     state: Any = None
     listitems: list[Any] | None = None
     dictitems: list[tuple[Any, Any]] | None = None
+    # whether the items were given by a reduce the class defines in Python
+    items_from_own_reduce: bool = False
 
 
 def _default_state(obj: Any) -> Any:
@@ -332,7 +334,15 @@ def _reduce(obj: Any) -> _Reduced | None:
         if func is cls:
             return _Reduced("type", args, {}, state, listitems, dictitems)
         if func is _NEWOBJ and args[:1] == (cls,):
-            return _Reduced("new", args[1:], {}, state, listitems, dictitems)
+            return _Reduced(
+                "new",
+                args[1:],
+                {},
+                state,
+                listitems,
+                dictitems,
+                items_from_own_reduce=_defines_own_reduce(cls),
+            )
         if (
             func is _NEWOBJ_EX
             and len(args) == 3
@@ -340,7 +350,15 @@ def _reduce(obj: Any) -> _Reduced | None:
             and isinstance(args[1], tuple)
             and isinstance(args[2], dict)
         ):
-            return _Reduced("new", args[1], args[2], state, listitems, dictitems)
+            return _Reduced(
+                "new",
+                args[1],
+                args[2],
+                state,
+                listitems,
+                dictitems,
+                items_from_own_reduce=_defines_own_reduce(cls),
+            )
     if (listitems or dictitems) and isinstance(obj, (dict, list)):
         # A dict or list (subclass) keeps its items in ``_fallback_reduce``.
         return None
@@ -527,6 +545,67 @@ def _add_c_base_value(obj: Any, base: type, reduced: _Reduced) -> None:
         )
 
 
+def _read_items_of_c_base(obj: Any, reduced: _Reduced) -> None:
+    # The items of a set, list or dict are put back with the methods of its C
+    # base, see ``ObjectNode``, so they are saved as the C base stores them,
+    # not as e.g. an overridden ``items`` shows them. Not for an object created
+    # by calling its class, whose ``__init__`` has run, and whose own methods
+    # are used, as by pickle. Items given by a reduce the class defines itself
+    # are kept, e.g. none if it keeps them in its state, but they must be ones
+    # the C base stores: in its order, for a list, and under the same key.
+    if reduced.call == "type" or not isinstance(obj, (set, list, dict)):
+        return
+    cls = type(obj)
+    base = _c_base(cls)
+    own = reduced.items_from_own_reduce
+    if reduced.listitems is not None and isinstance(obj, (set, list)):
+        builtin = set if isinstance(obj, set) else list
+        stored = list(_c_method(base, builtin, "__iter__")(obj))
+        if not own or isinstance(obj, set):
+            # a set is saved by ``_reduce_override``, not by its reduce
+            reduced.listitems = stored
+        else:
+            # each item the next one stored, possibly after skipped ones
+            remaining = iter(stored)
+            for item in reduced.listitems:
+                if not any(candidate is item for candidate in remaining):
+                    raise _items_not_stored(cls)
+    if reduced.dictitems is not None and isinstance(obj, dict):
+        stored_items = list(_c_method(base, dict, "items")(obj))
+        if not own:
+            reduced.dictitems = stored_items
+            return
+        by_key = {id(key): value for key, value in stored_items}
+        for key, value in reduced.dictitems:
+            if id(key) not in by_key or by_key[id(key)] is not value:
+                raise _items_not_stored(cls)
+
+
+def _defines_own_reduce(cls: type) -> bool:
+    # Whether a class written in Python defines the reduce of ``cls``.
+    return any(
+        _defined_in_python(klass)
+        and ("__reduce__" in vars(klass) or "__reduce_ex__" in vars(klass))
+        for klass in cls.__mro__
+    )
+
+
+def _items_not_stored(cls: type) -> UnsupportedTypeException:
+    return UnsupportedTypeException(
+        f"Objects of type {cls.__name__} are not supported, since their reduce"
+        " gives items they do not store, which skops would not put back as"
+        " they were."
+    )
+
+
+def _c_method(base: type | None, builtin: type, name: str) -> Any:
+    # The method ``name`` of the C ``base`` if it derives from ``builtin``,
+    # e.g. of ``OrderedDict`` for ``dict``, else of ``builtin``.
+    if base is not None and issubclass(base, builtin):
+        return getattr(base, name)
+    return getattr(builtin, name)
+
+
 def _state_saves_c_base(cls: type, base: type) -> bool:
     # Whether ``__getstate__`` and ``__setstate__``, as ``cls`` finds them, are
     # both defined by a C class other than ``object``, or by a subclass of the
@@ -662,6 +741,7 @@ def object_get_state(obj: Any, save_context: SaveContext) -> dict[str, Any]:
         # pickle then loses. Save them as their state, as for any other dict
         # or list subclass.
         reduced.state = _default_state(obj)
+    _read_items_of_c_base(obj, reduced)
 
     res["call"] = reduced.call
     # Constructor arguments are needed before the object exists, so they
@@ -907,19 +987,31 @@ class ObjectNode(Node):
             # to it, see ``Node.construct``.
             self._constructed = instance
 
+        # The items of a set, list or dict are put back with the methods of
+        # its C base, e.g. ``OrderedDict.__setitem__``, as they were stored:
+        # an override, e.g. of ``__setitem__`` in an LRU cache, would run on an
+        # instance whose attributes are not set yet.
+        base = _c_base(type(instance))
+        by_base = self.call != "type"
         if self.listitems:
             items = [item.construct() for item in self.listitems]
-            if isinstance(instance, set):
-                # The built-in ``set.update``, as the constructor would, so that
-                # an overridden ``update`` does not run on a bare instance.
+            if by_base and isinstance(instance, set):
                 set.update(instance, items)
+            elif by_base and isinstance(instance, list):
+                _c_method(base, list, "extend")(instance, items)
             elif hasattr(instance, "extend"):
                 instance.extend(items)
             else:
                 for item in items:
                     instance.append(item)  # pyrefly: ignore[missing-attribute]
-        for key, value in self.dictitems:
-            instance[key.construct()] = value.construct()
+        if self.dictitems:
+            setitem = (
+                _c_method(base, dict, "__setitem__")
+                if by_base and isinstance(instance, dict)
+                else type(instance).__setitem__
+            )
+            for key, value in self.dictitems:
+                setitem(instance, key.construct(), value.construct())
         _set_attrs(instance, self.state)
         return instance
 

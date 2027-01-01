@@ -47,7 +47,12 @@ v0.17
   scikit-learn estimators are likewise trusted
   by default only if the file creates them with ``__new__`` and gives them
   their state, which is how they are saved and all a file could do with them
-  before. :pr:`602` by `Adrin Jalali`_.
+  before. The items of a ``dict``, ``list`` or ``set`` subclass are saved and
+  put back as its built-in base stores them, so that e.g. an overridden
+  ``__setitem__`` which needs the object's attributes does not run before they
+  are set, unless its reduce calls its class, whose ``__init__`` then runs; a
+  subclass whose own reduce gives items it does not store, e.g. with other
+  keys, is refused. :pr:`602` by `Adrin Jalali`_.
 - A NumPy scalar must now be loaded from a 0-dimensional array, as skops saves
   it. A crafted file could give a scalar type which is trusted by default, such
   as ``numpy.float64``, an array of any shape instead, of items of a zero-size

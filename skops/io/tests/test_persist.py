@@ -78,7 +78,7 @@ from sklearn.utils.fixes import parse_version, sp_version
 import skops
 from skops.io import dump, dumps, get_untrusted_types, load, loads, visualize
 from skops.io._audit import NODE_TYPE_MAPPING, Node, get_tree
-from skops.io._general import object_get_state
+from skops.io._general import _NEWOBJ, object_get_state
 from skops.io._protocol import PROTOCOL
 from skops.io._sklearn import UNSUPPORTED_TYPES, loss_get_state
 from skops.io._trusted_types import (
@@ -3296,6 +3296,201 @@ class DictWithOwnItems(dict):
 
     def items(self):  # pyrefly: ignore[bad-override]
         return [("fake", 0)]
+
+
+class LRUCache(OrderedDict):
+    # its ``__setitem__`` needs ``maxsize``, which is set after the items
+    def __init__(self, maxsize=3):
+        super().__init__()
+        self.maxsize = maxsize
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if len(self) > self.maxsize:
+            self.popitem(last=False)
+
+
+class CountingDict(dict):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def __setitem__(self, key, value):
+        self.calls += 1
+        super().__setitem__(key, value)
+
+
+class CountingList(list):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def extend(self, items):
+        self.calls += 1
+        super().extend(items)
+
+
+class _Box:
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return type(other) is _Box and other.value == self.value
+
+
+class BoxingDict(dict):
+    # stores its values boxed, and shows them unboxed
+    def __setitem__(self, key, value):
+        super().__setitem__(key, _Box(value))
+
+    def items(self):  # pyrefly: ignore[bad-override]
+        return [(key, value.value) for key, value in dict.items(self)]
+
+
+class BoxingOrderedDict(OrderedDict):
+    def __setitem__(self, key, value):
+        super().__setitem__(key, _Box(value))
+
+    def items(self):  # pyrefly: ignore[bad-override]
+        return [(key, value.value) for key, value in OrderedDict.items(self)]
+
+
+class BoxingCounter(Counter):
+    # ``Counter`` defines its reduce in Python, which is not used for it
+    def __setitem__(self, key, value):
+        super().__setitem__(key, _Box(value))  # pyrefly: ignore[bad-argument-type]
+
+    def items(self):  # pyrefly: ignore[bad-override]
+        return [
+            (key, value.value)  # pyrefly: ignore[missing-attribute]
+            for key, value in dict.items(self)
+        ]
+
+
+class HidingSet(set):
+    # its own reduce is not used for a set, whose items are read as stored
+    def __reduce__(self):
+        return (type(self), (list(self),))
+
+    def __iter__(self):
+        return (item for item in set.__iter__(self) if not str(item).startswith("_"))
+
+
+class BoxingList(list):
+    def append(self, value):
+        super().append(_Box(value))
+
+    def extend(self, values):
+        super().extend(_Box(value) for value in values)
+
+    def __iter__(self):
+        return (value.value for value in list.__iter__(self))
+
+
+@pytest.mark.parametrize(
+    "cls", [BoxingDict, BoxingOrderedDict, BoxingCounter, BoxingList, HidingSet]
+)
+def test_items_are_saved_as_they_are_stored(cls):
+    # Items are read with the same methods of the C base which put them back,
+    # not with the overrides of the class.
+    obj = cls()
+    if isinstance(obj, set):
+        obj.update(["a", "_b"])
+        data = dumps(obj)
+        loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+        assert set(set.__iter__(loaded_obj)) == {"a", "_b"}
+        return
+    if isinstance(obj, list):
+        obj.extend([1, 2])
+        stored = list(list.__iter__(obj))
+    else:
+        obj["a"] = 1
+        stored = list(dict.items(obj))
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    if isinstance(loaded_obj, list):
+        assert list(list.__iter__(loaded_obj)) == stored
+    else:
+        assert list(dict.items(loaded_obj)) == stored
+
+
+class CountingDictCallingItsClass(dict):
+    # its reduce calls the class, whose ``__init__`` runs, so its own
+    # ``__setitem__`` puts the items back, as with pickle
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def __setitem__(self, key, value):
+        self.calls += 1
+        super().__setitem__(key, value)
+
+    def __reduce__(self):
+        return (type(self), (), None, None, iter(self.items()))
+
+
+class ListKeepingItsItemsInItsState(list):
+    # its own reduce gives no items, and its state puts them back
+    def __reduce_ex__(self, protocol):
+        return (_NEWOBJ, (type(self),), list(self), iter(()))
+
+    def __setstate__(self, state):
+        self.extend(state)
+
+
+class ListReducingToReversedItems(list):
+    def __reduce_ex__(self, protocol):
+        return (_NEWOBJ, (type(self),), None, iter(self[::-1]))
+
+
+class DictReducingToOtherItems(dict):
+    def __reduce_ex__(self, protocol):
+        items = [(key, value + 1) for key, value in dict.items(self)]
+        return (_NEWOBJ, (type(self),), None, None, iter(items))
+
+
+def test_items_given_by_an_own_reduce_are_kept_or_refused():
+    obj = ListKeepingItsItemsInItsState([1, 2])
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert list(loaded_obj) == [1, 2]
+
+    for obj in (DictReducingToOtherItems(a=1), ListReducingToReversedItems([[], {}])):
+        with pytest.raises(UnsupportedTypeException, match="items they do not store"):
+            dumps(obj)
+
+
+def test_items_of_an_object_created_by_its_class_use_its_own_methods():
+    obj = CountingDictCallingItsClass()
+    obj["a"], obj["b"] = 1, 2
+    data = dumps(obj)
+    loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+    assert dict(loaded_obj) == {"a": 1, "b": 2}
+    assert loaded_obj.calls == 2
+
+
+def test_items_are_put_back_without_overridden_methods():
+    # The items are set with the methods of the C base, so the overrides do not
+    # run on an instance without its attributes, and the items are kept as
+    # they were stored.
+    cache = LRUCache()
+    cache["a"], cache["b"] = 1, 2
+    counting_dict = CountingDict()
+    counting_dict["a"] = 1
+    counting_list = CountingList()
+    counting_list.extend([1, 2])
+    for obj in (cache, counting_dict, counting_list):
+        data = dumps(obj)
+        loaded_obj = loads(data, trusted=get_untrusted_types(data=data))
+        assert type(loaded_obj) is type(obj)
+        assert list(loaded_obj) == list(obj)
+        assert vars(loaded_obj) == vars(obj)
+
+    data = dumps(cache)
+    loaded_cache = loads(data, trusted=get_untrusted_types(data=data))
+    assert list(loaded_cache.items()) == list(cache.items())
+    loaded_cache["c"], loaded_cache["d"] = 3, 4
+    assert list(loaded_cache) == ["b", "c", "d"]
 
 
 class OrderedDictReduceRaises(OrderedDict):
