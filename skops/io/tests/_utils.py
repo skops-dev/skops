@@ -238,10 +238,9 @@ def assert_method_outputs_equal(estimator, loaded, X):
 def _unused_id(schema: dict) -> int:
     """Return an ``__id__`` which no node of ``schema`` uses.
 
-    The ``__id__`` of a node is the ``id()`` of the object at dump time. Some of
-    those objects were temporaries which have been freed since, so the ``id()``
-    of an object created after dumping can coincide with one of them. Two nodes
-    sharing an ``__id__`` are loaded as the same object.
+    Nodes built from a separate ``SaveContext`` start numbering from 1 and can
+    otherwise share an ``__id__`` with an existing node in ``schema``. Two
+    nodes sharing an ``__id__`` are loaded as the same object.
     """
     used: set[int] = set()
 
@@ -251,7 +250,7 @@ def _unused_id(schema: dict) -> int:
                 used.add(state["__id__"])
             for value in state.values():
                 collect(value)
-        elif isinstance(state, list):
+        elif isinstance(state, (list, tuple)):
             for value in state:
                 collect(value)
 
